@@ -75,6 +75,7 @@ from gmail.gmail_helpers import (
     _derive_reply_all_recipients,
     _derive_reply_headers,
     _derive_web_bodies,
+    _fetch_draft_context,
     _fetch_with_retry,
     _format_id_list,
     _generate_gmail_web_url,
@@ -3392,9 +3393,16 @@ async def draft_gmail_message(
     priority: Annotated[
         MessagePriority, Field(description=PRIORITY_DESCRIPTION)
     ] = "normal",
+    draft_id: Annotated[
+        Optional[str],
+        Field(
+            description="Set to an existing draft's ID to replace that draft's content instead of creating a new draft. The draft keeps its ID and thread; subject, to, cc, bcc and the reply headers carry over from the existing draft unless you pass new values. The body and attachments are replaced, so resend everything the draft should contain. Cannot be combined with forward_message_id.",
+        ),
+    ] = None,
 ) -> str:
     """
-    Creates a draft email in the user's Gmail account. Supports new, reply, and forward
+    Creates a draft email in the user's Gmail account, or replaces the content of
+    an existing draft when draft_id is set. Supports new, reply, and forward
     drafts with optional attachments. Supports Gmail's "Send As" feature to draft from
     configured alias addresses.
 
@@ -3461,9 +3469,12 @@ async def draft_gmail_message(
             values; when cc is omitted, the sender being replied to is added to the derived Cc
             unless they are already in To.
         priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
+        draft_id (Optional[str]): Existing draft to update in place. Gmail replaces the
+            draft's whole message, so the body (and any attachments) must be resent;
+            subject, recipients, thread and reply headers carry over when omitted.
 
     Returns:
-        str: Confirmation message with the created draft's ID.
+        str: Confirmation message with the created or updated draft's ID.
 
     Examples:
         # Create a new draft
@@ -3513,6 +3524,14 @@ async def draft_gmail_message(
             thread_id="thread_123"
         )
 
+        # Fix a typo in an existing draft, keeping its thread and recipients
+        draft_gmail_message(
+            draft_id="r-123",
+            body="<p>Corrected text.</p>",
+            body_format="html",
+            include_signature=False
+        )
+
         # Save a forward (with the original attachments) as a draft for review
         draft_gmail_message(
             to="user@example.com",
@@ -3521,6 +3540,25 @@ async def draft_gmail_message(
         )
     """
     _reject_entity_escaped_html_body(body, body_format)
+
+    if draft_id and forward_message_id:
+        raise UserInputError(
+            "'draft_id' and 'forward_message_id' cannot be combined: "
+            "update a forward draft by passing its full content with draft_id."
+        )
+
+    if draft_id:
+        existing = await _fetch_draft_context(service, draft_id)
+        carried = existing["headers"]
+        thread_id = thread_id or existing["thread_id"]
+        subject = subject if subject is not None else carried.get("Subject", "")
+        to = to if to is not None else carried.get("To")
+        cc = cc if cc is not None else carried.get("Cc")
+        bcc = bcc if bcc is not None else carried.get("Bcc")
+        # Keep the reply target the draft was written against; re-deriving it
+        # would move the draft onto whatever message arrived in the thread since.
+        in_reply_to = in_reply_to or carried.get("In-Reply-To")
+        references = references or carried.get("References")
 
     if forward_message_id:
         # Resolve and validate the identity, and take its Gmail-web From
@@ -3701,16 +3739,24 @@ async def draft_gmail_message(
     if thread_id and in_reply_to and references:
         draft_body["message"]["threadId"] = thread_id
 
-    # Create the draft
+    attachment_info = _format_attachment_result(
+        attached_count, requested_attachment_count
+    )
+    if draft_id:
+        updated_draft = await asyncio.to_thread(
+            service.users()
+            .drafts()
+            .update(userId="me", id=draft_id, body=draft_body)
+            .execute,
+            num_retries=GOOGLE_API_WRITE_RETRIES,
+        )
+        return f"Draft updated{attachment_info}! Draft ID: {updated_draft.get('id')}"
+
     created_draft = await asyncio.to_thread(
         service.users().drafts().create(userId="me", body=draft_body).execute,
         num_retries=GOOGLE_API_WRITE_RETRIES,
     )
-    draft_id = created_draft.get("id")
-    attachment_info = _format_attachment_result(
-        attached_count, requested_attachment_count
-    )
-    return f"Draft created{attachment_info}! Draft ID: {draft_id}"
+    return f"Draft created{attachment_info}! Draft ID: {created_draft.get('id')}"
 
 
 def _format_thread_content(

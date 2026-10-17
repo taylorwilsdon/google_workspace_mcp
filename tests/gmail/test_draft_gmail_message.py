@@ -2523,3 +2523,188 @@ async def test_draft_gmail_message_forward_honors_direction(monkeypatch):
 
     assert captured["direction"] == "rtl"
     assert captured["as_draft"] is True
+
+
+def _existing_draft_response(thread_id="thread123", **headers):
+    """drafts.get(format='metadata') response for an existing reply draft."""
+    return {
+        "id": "r-draft1",
+        "message": {
+            "id": "msg-draft1",
+            "threadId": thread_id,
+            "payload": {
+                "headers": [
+                    {"name": name.replace("_", "-"), "value": value}
+                    for name, value in headers.items()
+                ]
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_updates_in_place_keeping_thread():
+    mock_service = _mock_gmail_service()
+    drafts = mock_service.users.return_value.drafts.return_value
+    drafts.get.return_value.execute.return_value = _existing_draft_response(
+        Subject="Re: Meeting tomorrow",
+        To="recipient@example.com",
+        Cc="cc@example.com",
+        In_Reply_To="<msg2@example.com>",
+        References="<msg1@example.com> <msg2@example.com>",
+    )
+    drafts.update.return_value.execute.return_value = {"id": "r-draft1"}
+
+    result = await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        body="<p>Corrected text.</p>",
+        body_format="html",
+        draft_id="r-draft1",
+        include_signature=False,
+    )
+
+    assert result == "Draft updated! Draft ID: r-draft1"
+    drafts.create.assert_not_called()
+    drafts.get.assert_called_once_with(userId="me", id="r-draft1", format="metadata")
+    update_kwargs = drafts.update.call_args.kwargs
+    assert update_kwargs["id"] == "r-draft1"
+    message_body = update_kwargs["body"]["message"]
+    assert message_body["threadId"] == "thread123"
+    parsed = _parse_raw_message(message_body["raw"])
+    assert parsed["Subject"] == "Re: Meeting tomorrow"
+    assert parsed["To"] == "recipient@example.com"
+    assert parsed["Cc"] == "cc@example.com"
+    assert parsed["In-Reply-To"] == "<msg2@example.com>"
+    assert _unfold(parsed["References"]) == "<msg1@example.com> <msg2@example.com>"
+    raw_text = base64.urlsafe_b64decode(message_body["raw"]).decode(
+        "utf-8", errors="ignore"
+    )
+    assert "Corrected text." in raw_text
+    # The carried reply target is kept, so the thread is not re-read.
+    mock_service.users.return_value.threads.return_value.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_explicit_values_override_carried():
+    mock_service = _mock_gmail_service()
+    drafts = mock_service.users.return_value.drafts.return_value
+    drafts.get.return_value.execute.return_value = _existing_draft_response(
+        thread_id=None,
+        Subject="Old subject",
+        To="old@example.com",
+    )
+    drafts.update.return_value.execute.return_value = {"id": "r-draft1"}
+
+    await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        subject="New subject",
+        to="new@example.com",
+        body="Plain body",
+        draft_id="r-draft1",
+        include_signature=False,
+    )
+
+    message_body = drafts.update.call_args.kwargs["body"]["message"]
+    parsed = _parse_raw_message(message_body["raw"])
+    assert parsed["Subject"] == "New subject"
+    assert parsed["To"] == "new@example.com"
+    assert "threadId" not in message_body
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_rejects_forward():
+    mock_service = _mock_gmail_service()
+
+    with pytest.raises(UserInputError, match="cannot be combined"):
+        await _unwrap(draft_gmail_message)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            body="note",
+            draft_id="r-draft1",
+            forward_message_id="abc123",
+        )
+
+    mock_service.users.return_value.drafts.return_value.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_standalone_draft_stays_standalone():
+    # Gmail gives every draft a threadId, so a standalone draft still reaches the
+    # reply-context lookup; the only message there is the draft itself.
+    mock_service = _mock_gmail_service()
+    drafts = mock_service.users.return_value.drafts.return_value
+    drafts.get.return_value.execute.return_value = _existing_draft_response(
+        thread_id="thread-solo",
+        Subject="Hello",
+        To="recipient@example.com",
+    )
+    drafts.update.return_value.execute.return_value = {"id": "r-draft1"}
+    draft_itself = _thread_message("<draft-itself@example.com>", subject="Hello")
+    draft_itself["labelIds"] = ["DRAFT"]
+    mock_service.users().threads().get().execute.return_value = {
+        "messages": [draft_itself]
+    }
+
+    result = await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        body="Second version.",
+        draft_id="r-draft1",
+        include_signature=False,
+    )
+
+    assert result == "Draft updated! Draft ID: r-draft1"
+    drafts.create.assert_not_called()
+    parsed = _parse_raw_message(drafts.update.call_args.kwargs["body"]["message"]["raw"])
+    assert parsed["Subject"] == "Hello"
+    assert parsed["To"] == "recipient@example.com"
+    assert parsed["In-Reply-To"] is None
+    assert parsed["References"] is None
+    thread_gets = mock_service.users.return_value.threads.return_value.get.call_args_list
+    assert any(call.kwargs.get("id") == "thread-solo" for call in thread_gets)
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_resends_attachments_and_inline_images(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    attachment_path = tmp_path / "sample.txt"
+    attachment_path.write_text("hello attachment", encoding="utf-8")
+    mock_service = _mock_gmail_service()
+    drafts = mock_service.users.return_value.drafts.return_value
+    drafts.get.return_value.execute.return_value = _existing_draft_response(
+        thread_id=None,
+        Subject="With files",
+        To="recipient@example.com",
+    )
+    drafts.update.return_value.execute.return_value = {"id": "r-draft1"}
+
+    result = await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        body='<p>See <img src="cid:ii_test1"></p>',
+        body_format="html",
+        draft_id="r-draft1",
+        attachments=[
+            {"path": str(attachment_path)},
+            {
+                "content": base64.b64encode(b"\x89PNG fake").decode(),
+                "filename": "shot.png",
+                "mime_type": "image/png",
+                "content_id": "ii_test1",
+            },
+        ],
+        include_signature=False,
+    )
+
+    assert result == "Draft updated with 2 attachment(s)! Draft ID: r-draft1"
+    drafts.create.assert_not_called()
+    raw_bytes = base64.urlsafe_b64decode(
+        drafts.update.call_args.kwargs["body"]["message"]["raw"]
+    )
+    assert b"sample.txt" in raw_bytes
+    assert b"Content-ID: <ii_test1>" in raw_bytes
+    assert b"X-Attachment-Id: ii_test1" in raw_bytes

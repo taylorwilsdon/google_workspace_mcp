@@ -151,6 +151,7 @@ Create a draft. Same capabilities as send (including forwards and reply_all).
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
 | quote_original | boolean | no | false | Include original message as quoted reply (requires thread_id) |
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
+| draft_id | string | no | | Existing draft's ID (`r…`, not the message ID) to update in place; it keeps its ID and thread. Subject, to/cc/bcc and the reply headers carry over unless passed; body, attachments and priority are replaced, so resend them. Cannot be combined with forward_message_id |
 
 Operational Gmail settings errors such as rate limits abort draft creation instead of silently falling back to a potentially unintended sender.
 

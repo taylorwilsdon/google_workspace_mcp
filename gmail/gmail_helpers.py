@@ -2080,3 +2080,29 @@ def format_filter_apply_result(result: Mapping[str, Any], dry_run: bool) -> str:
             "Stopped at max_messages; raise it to process the remaining matches."
         )
     return "\n".join(lines)
+
+
+DRAFT_CARRIED_HEADERS = ("Subject", "To", "Cc", "Bcc", "In-Reply-To", "References")
+
+
+async def _fetch_draft_context(service, draft_id: str) -> Dict[str, Any]:
+    """Read the thread and the headers an update must keep from an existing draft.
+
+    Returns ``{"thread_id": ..., "headers": {name: value}}`` with only the
+    headers present on the draft. Gmail replaces a draft's whole message on
+    update, so anything the caller does not resend is lost unless carried over.
+    """
+    draft = await asyncio.to_thread(
+        service.users()
+        .drafts()
+        .get(userId="me", id=draft_id, format="metadata")
+        .execute
+    )
+    message = draft.get("message") or {}
+    wanted = {name.lower(): name for name in DRAFT_CARRIED_HEADERS}
+    headers: Dict[str, str] = {}
+    for header in (message.get("payload") or {}).get("headers", []):
+        canonical = wanted.get((header.get("name") or "").lower())
+        if canonical and header.get("value"):
+            headers[canonical] = header["value"]
+    return {"thread_id": message.get("threadId"), "headers": headers}
