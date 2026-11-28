@@ -292,7 +292,7 @@ Legacy OAuth 2.0 only -- disabled when OAuth 2.1 is enabled. In most cases, just
 ### Reply to an email
 1. `search_gmail_messages` -- find the email
 2. `get_gmail_message_content` -- read it (get `message_id` and `thread_id`)
-3. `send_gmail_message` -- reply using `thread_id`; omit reply headers to target the latest non-draft, non-trash message with an RFC `Message-ID`
+3. `send_gmail_message` -- reply using `thread_id`; omit reply headers to target the latest non-draft message outside Trash and Spam with an RFC `Message-ID`
 
 ### Find and share a file
 1. `search_drive_files` -- find the file
