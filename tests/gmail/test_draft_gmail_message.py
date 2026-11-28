@@ -457,7 +457,8 @@ async def test_draft_gmail_message_explicit_send_as_overrides_default():
 
 
 @pytest.mark.asyncio
-async def test_draft_gmail_message_explicit_send_as_skips_lookup_without_signature():
+async def test_draft_gmail_message_unlisted_alias_without_signature_gets_no_name():
+    """An alias with no Send-As entry never borrows another identity's name."""
     mock_service = _mock_gmail_service()
     mock_service.users().drafts().create().execute.return_value = {
         "id": "draft_explicit_alias_no_signature"
@@ -481,7 +482,7 @@ async def test_draft_gmail_message_explicit_send_as_skips_lookup_without_signatu
     parsed = _parse_raw_message(raw_message)
 
     assert parsed["From"] == "alias@example.com"
-    assert list_mock.call_count == 0
+    assert list_mock.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -729,9 +730,9 @@ async def test_send_gmail_message_skips_signature_when_disabled():
         include_signature=False,
     )
 
-    # When include_signature is False we must NOT call the settings endpoint
-    # at all (avoids requiring the gmail.settings.basic scope).
-    assert list_mock.call_count == 0
+    # Without a signature only the From display name is read; Gmail web
+    # always shows it (see the no-name-scope tests for the fallback).
+    assert list_mock.call_count == 1
 
     send_kwargs = (
         mock_service.users.return_value.messages.return_value.send.call_args.kwargs
@@ -2201,9 +2202,9 @@ async def test_forward_uses_send_as_display_name(tool, from_name, expected_from)
 
 
 @pytest.mark.asyncio
-async def test_send_forward_without_signature_skips_send_as_lookup():
-    """With signatures disabled the send-forward path never touches the
-    settings endpoint, matching the regular send path; From stays bare."""
+async def test_send_forward_without_signature_keeps_send_as_name():
+    """With signatures disabled the send-forward path still reads the Send-As
+    display name, matching the regular send path."""
     service = _mock_gmail_service()
     service.users().messages().get().execute.return_value = _thread_message(
         "original", text="Original body"
@@ -2219,8 +2220,8 @@ async def test_send_forward_without_signature_skips_send_as_lookup():
     )
 
     raw = service.users().messages().send.call_args.kwargs["body"]["raw"]
-    assert str(_parse_raw_message(raw)["From"]) == "user@example.com"
-    service.users().settings().sendAs().list.assert_not_called()
+    assert str(_parse_raw_message(raw)["From"]) == "Example User <user@example.com>"
+    service.users().settings().sendAs().list.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -2815,3 +2816,94 @@ async def test_reply_with_attachment_quotes_or_reports(
 
     assert ("Original line" in _reply_quote_html(service, tool)) is quoted
     assert result.endswith(f"with 1 attachment(s)! {_RESULT_ID[tool]}{note}")
+
+
+def _sent_or_drafted_from(service, tool):
+    users = service.users.return_value
+    if tool is send_gmail_message:
+        raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
+    else:
+        raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
+            "raw"
+        ]
+    return str(_parse_raw_message(raw)["From"])
+
+
+_SIGNATURE_OFF_CASES = pytest.mark.parametrize(
+    ("tool", "extra"),
+    [
+        (send_gmail_message, {}),
+        (send_gmail_message, {"from_email": "user@example.com"}),
+        (draft_gmail_message, {"from_email": "user@example.com"}),
+    ],
+    ids=["send", "send-alias", "draft-alias"],
+)
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+async def test_signature_off_still_writes_the_send_as_display_name(tool, extra):
+    """Regression: include_signature=False used to drop the From display name."""
+    service = _mock_gmail_service()
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Hello",
+        body="Hi",
+        include_signature=False,
+        **extra,
+    )
+
+    assert _sent_or_drafted_from(service, tool) == "Example User <user@example.com>"
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+@pytest.mark.parametrize(
+    "error",
+    [
+        HttpError(httplib2.Response({"status": 403}), b"insufficient scope"),
+        HttpError(httplib2.Response({"status": 500}), b"backend error"),
+        RuntimeError("settings down"),
+    ],
+    ids=["403", "500", "other"],
+)
+async def test_signature_off_unreadable_send_as_leaves_from_bare(tool, extra, error):
+    """The name is cosmetic: no settings access never fails the message."""
+    service = _mock_gmail_service()
+    service.users().settings().sendAs().list().execute.side_effect = error
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Hello",
+        body="Hi",
+        include_signature=False,
+        **extra,
+    )
+
+    assert _sent_or_drafted_from(service, tool) == "user@example.com"
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+async def test_signature_off_with_from_name_skips_the_settings_lookup(tool, extra):
+    service = _mock_gmail_service()
+    service.users().settings().sendAs().list.reset_mock()
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Hello",
+        body="Hi",
+        include_signature=False,
+        from_name="Ada Sender",
+        **extra,
+    )
+
+    assert _sent_or_drafted_from(service, tool) == "Ada Sender <user@example.com>"
+    service.users().settings().sendAs().list.assert_not_called()

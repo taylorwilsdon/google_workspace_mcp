@@ -106,6 +106,7 @@ from gmail.gmail_helpers import (
     send_message_once,
     thread_message_status,
     update_gmail_filter,
+    _send_as_display_name,
 )
 from gmail.gmail_web_mime import TextDirection
 
@@ -2768,7 +2769,7 @@ async def send_gmail_message(
               - 'mime_type' (optional): MIME type (defaults to 'application/octet-stream')
         cc (Optional[str]): Optional CC email address.
         bcc (Optional[str]): Optional BCC email address.
-        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'.
+        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'; when omitted, the sender's Gmail Send-As display name is used, as in Gmail web (the bare address if it cannot be read).
         from_email (Optional[str]): Optional 'Send As' alias email address. The alias must be
             configured in Gmail settings (Settings > Accounts > Send mail as). If not provided,
             the email will be sent from the authenticated user's primary email address.
@@ -2900,17 +2901,19 @@ async def send_gmail_message(
         logger.info(
             f"[send_gmail_message] Forwarding message '{forward_message_id}' for '{user_google_email}'"
         )
-        # An explicit alias is always validated. Otherwise the Send-As
-        # displayName is only looked up when signatures are enabled, so the
-        # settings endpoint stays optional, as on a regular send.
-        if from_email or (include_signature and not from_name):
+        # An explicit alias is always validated. Otherwise only the Send-As
+        # displayName is needed, and an unreadable settings endpoint leaves
+        # From bare, as on a regular send.
+        if from_email:
             _, sender_display_name, _ = await _get_send_as_identity_and_signature(
                 service,
-                from_email=from_email or user_google_email,
+                from_email=from_email,
                 fallback_email=user_google_email,
-                require_match=bool(from_email),
+                require_match=True,
             )
             from_name = from_name or sender_display_name or None
+        elif not from_name:
+            from_name = await _send_as_display_name(service, user_google_email) or None
         return await _forward_gmail_message_impl(
             service=service,
             message_id=forward_message_id,
@@ -2953,11 +2956,14 @@ async def send_gmail_message(
     )
 
     # The Send-As entry carries both the signature and the displayName Gmail web
-    # renders in the From line. With signatures disabled the settings endpoint
-    # is never touched and From stays the bare address unless from_name is given.
+    # renders in the From line. With signatures disabled only the name is read,
+    # and an unreadable settings endpoint leaves From as the bare address.
     sender_email = from_email or user_google_email
     sender_display_name = signature_html = ""
-    if include_signature:
+    if not include_signature:
+        if not from_name:
+            sender_display_name = await _send_as_display_name(service, sender_email)
+    else:
         (
             _,
             sender_display_name,
@@ -3434,7 +3440,7 @@ async def draft_gmail_message(
         to (Optional[str]): Optional recipient email address. Can be left empty for drafts.
         cc (Optional[str]): Optional CC email address.
         bcc (Optional[str]): Optional BCC email address.
-        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'.
+        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'; when omitted, the sender's Gmail Send-As display name is used, as in Gmail web (the bare address if it cannot be read).
         from_email (Optional[str]): Optional 'Send As' alias email address. The alias must be
             configured in Gmail settings (Settings > Accounts > Send mail as). If not provided,
             the draft uses the account's default Send As address, then the primary or first
@@ -3585,12 +3591,15 @@ async def draft_gmail_message(
         f"[draft_gmail_message] Invoked. Email: '{user_google_email}', subject_len={len(subject) if subject else 0}"
     )
 
-    # Prepare the email message. An explicit alias needs no settings lookup when
-    # its signature is disabled. Otherwise resolve the identity, signature and
-    # Gmail-web From displayName together so Gmail's default sender and its
-    # signature stay aligned.
+    # Prepare the email message. An explicit alias with its signature disabled
+    # needs only its From displayName, which degrades to none when unreadable.
+    # Otherwise resolve the identity, signature and Gmail-web From displayName
+    # together so Gmail's default sender and its signature stay aligned.
     if from_email and not include_signature:
-        sender_email, sender_display_name, resolved_signature_html = from_email, "", ""
+        sender_email, resolved_signature_html = from_email, ""
+        sender_display_name = (
+            "" if from_name else await _send_as_display_name(service, from_email)
+        )
     else:
         (
             sender_email,
