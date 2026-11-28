@@ -1433,6 +1433,36 @@ def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
     return plain, html_body
 
 
+def _web_quote_attribution(
+    target: Mapping[str, Any],
+) -> Optional[tuple[str, str, datetime]]:
+    """Return the (name, email, date) of Gmail's reply attribution, or None if unparseable."""
+    parent_name, parent_email = parseaddr(target.get("from") or "")
+    parent_dt = _parse_message_date(target.get("date") or "")
+    if "@" not in parent_email or parent_dt is None:
+        return None
+    return parent_name.strip() or parent_email, parent_email, parent_dt
+
+
+def _resolve_reply_quote(
+    target: Optional[Mapping[str, Any]], require_attribution: bool
+) -> tuple[Optional[Mapping[str, Any]], str]:
+    """Return the parent to quote, or None and a tool-result note saying why not.
+
+    ``require_attribution`` also drops a parent with no parseable From address
+    or Date; without it, the quote keeps a reduced attribution line.
+    """
+    if target is None:
+        reason = "the message being replied to could not be loaded from the thread"
+    elif target.get("body_error"):
+        reason = f"its body could not be fetched ({target['body_error']})"
+    elif require_attribution and _web_quote_attribution(target) is None:
+        reason = "it has no parseable From address or Date header"
+    else:
+        return target, ""
+    return None, f" Note: the original message was not quoted because {reason}."
+
+
 def _build_web_reply_bodies(
     new_plain: str, new_html: str, target: Mapping[str, Any]
 ) -> tuple[str, str]:
@@ -1440,7 +1470,8 @@ def _build_web_reply_bodies(
 
     ``target`` is the parent message from the thread reply context. When it
     lacks a usable sender address or date, the quote is still appended and the
-    attribution leaves out what is missing.
+    attribution leaves out what is missing. Callers that want such a parent
+    dropped instead filter it out first (see ``_resolve_reply_quote``).
     """
     raw_from = (target.get("from") or "").strip()
     parent_name, parent_email = parseaddr(raw_from)
