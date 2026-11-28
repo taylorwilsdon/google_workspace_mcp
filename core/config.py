@@ -44,6 +44,16 @@ USER_GOOGLE_EMAIL = (
     None if is_oauth21_enabled() else os.getenv("USER_GOOGLE_EMAIL", None)
 )
 
+
+def get_gmail_timezone() -> str | None:
+    """The account owner's IANA zone for quoted and forwarded Gmail times, if set.
+
+    Reads GMAIL_TIMEZONE (e.g. ``Asia/Jerusalem``). Unset or blank returns None,
+    and the Date header's own offset is kept.
+    """
+    return os.getenv("GMAIL_TIMEZONE", "").strip() or None
+
+
 # Re-export OAuth functions for backward compatibility
 __all__ = [
     "WORKSPACE_MCP_PORT",

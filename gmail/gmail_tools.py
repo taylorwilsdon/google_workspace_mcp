@@ -15,8 +15,9 @@ import html
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Annotated, Optional, List, Dict, Literal, Any, Union
+from typing import Annotated, Optional, List, Dict, Literal, Any, Tuple, Union
 from urllib.parse import unquote, urlparse, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -42,7 +43,7 @@ from core.file_limits import (
     get_max_file_bytes,
 )
 from core.gcs_attachment_storage import gcs_files_enabled
-from core.config import get_transport_mode
+from core.config import get_gmail_timezone, get_transport_mode
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
@@ -63,6 +64,7 @@ from auth.scopes import (
     has_required_scopes,
 )
 from gmail.gmail_helpers import (
+    _parse_message_date,
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
     GMAIL_METADATA_HEADERS,
     PRIORITY_DESCRIPTION,
@@ -753,6 +755,34 @@ def _build_quoted_reply_body(
     quoted_lines = "\n".join(f"> {line}" for line in orig_text.splitlines())
 
     return f"{reply_body}{sig_block}\n\n{attribution}\n{quoted_lines}"
+
+
+_TIMEZONE_FALLBACK_NOTE = (
+    " Note: the quoted or forwarded message's time is shown in its sender's time "
+    "zone because {reason}. Set GMAIL_TIMEZONE to an IANA zone such as "
+    "'Europe/London' to show it in your own, as Gmail web does."
+)
+
+
+def _resolve_display_timezone() -> Tuple[Optional[ZoneInfo], str]:
+    """Return the account owner's zone for quoted and forwarded times, and a note.
+
+    Gmail web shows a quoted or forwarded message's time in the reader's own
+    zone, configured here as GMAIL_TIMEZONE. When it is unset or not an IANA
+    zone, the zone is None (the Date header's own offset is kept, the previous
+    behavior) and the note says how to fix it; the send or draft never fails
+    over this.
+    """
+    configured = get_gmail_timezone()
+    if not configured:
+        return None, _TIMEZONE_FALLBACK_NOTE.format(reason="GMAIL_TIMEZONE is not set")
+    try:
+        return ZoneInfo(configured), ""
+    except (ZoneInfoNotFoundError, ValueError):
+        logger.warning("Ignoring GMAIL_TIMEZONE=%r: not an IANA time zone", configured)
+        return None, _TIMEZONE_FALLBACK_NOTE.format(
+            reason=f"GMAIL_TIMEZONE={configured!r} is not a recognized time zone"
+        )
 
 
 def _format_attachment_result(attached_count: int, requested_count: int) -> str:
@@ -3026,6 +3056,12 @@ async def send_gmail_message(
         if thread_id and quote_original
         else (None, "")
     )
+    # Only the attachment-free path renders a parsed, convertible quote time.
+    display_tz, tz_note = (
+        _resolve_display_timezone()
+        if quote_target and not resolved_attachments
+        else (None, "")
+    )
     if resolved_attachments:
         if quote_target:
             send_body_content = _build_quoted_reply_body(
@@ -3068,6 +3104,7 @@ async def send_gmail_message(
             references=references,
             direction=direction,
             reply_target=quote_target,
+            display_tz=display_tz,
             priority=priority,
         )
         thread_id_final, attached_count, attachment_errors = thread_id, 0, []
@@ -3096,8 +3133,8 @@ async def send_gmail_message(
         attachment_info = _format_attachment_result(
             attached_count, requested_attachment_count
         )
-        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}"
-    return f"Email sent! Message ID: {message_id}{quote_note}"
+        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}{tz_note}"
+    return f"Email sent! Message ID: {message_id}{quote_note}{tz_note}"
 
 
 # Internal implementation function for testing
@@ -3213,13 +3250,21 @@ async def _forward_gmail_message_impl(
 
     attachments_to_send.extend(await _resolve_url_attachments(attachments) or [])
 
+    forward_headers = _extract_headers(payload, ["Subject", "From", "Date", "To"])
+    # An unparseable Date is shown verbatim, so there is no time to convert.
+    display_tz, tz_note = (
+        _resolve_display_timezone()
+        if _parse_message_date(forward_headers.get("Date", ""))
+        else (None, "")
+    )
     forward_subject, forward_plain, forward_html = _build_forward_content(
-        _extract_headers(payload, ["Subject", "From", "Date", "To"]),
+        forward_headers,
         _extract_message_bodies(payload),
         forward_message,
         forward_message_format,
         subject,
         direction,
+        display_tz,
     )
 
     # --- Prepare and send the message ---
@@ -3278,12 +3323,12 @@ async def _forward_gmail_message_impl(
             num_retries=GOOGLE_API_WRITE_RETRIES,
         )
         draft_id = created_draft.get("id")
-        return f"Forward draft created{attachment_info}! Draft ID: {draft_id}"
+        return f"Forward draft created{attachment_info}! Draft ID: {draft_id}{tz_note}"
 
     # Send the message
     sent_message = await send_message_once(service, send_body)
     sent_message_id = sent_message.get("id")
-    return f"Email forwarded{attachment_info}! Message ID: {sent_message_id}"
+    return f"Email forwarded{attachment_info}! Message ID: {sent_message_id}{tz_note}"
 
 
 @server.tool(
@@ -3653,6 +3698,12 @@ async def draft_gmail_message(
         if thread_id and quote_original
         else (None, "")
     )
+    # Only the attachment-free path renders a parsed, convertible quote time.
+    display_tz, tz_note = (
+        _resolve_display_timezone()
+        if quote_target and not resolved_attachments
+        else (None, "")
+    )
     if resolved_attachments:
         if quote_target:
             draft_body = _build_quoted_reply_body(
@@ -3695,6 +3746,7 @@ async def draft_gmail_message(
             references=references,
             direction=direction,
             reply_target=quote_target,
+            display_tz=display_tz,
             priority=priority,
         )
         attached_count, attachment_errors = 0, []
@@ -3726,7 +3778,7 @@ async def draft_gmail_message(
     attachment_info = _format_attachment_result(
         attached_count, requested_attachment_count
     )
-    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}"
+    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}{tz_note}"
 
 
 def _format_thread_content(
