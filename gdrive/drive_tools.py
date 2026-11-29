@@ -54,12 +54,13 @@ from core.utils import (
     sniff_inline_image_mime_type,
     svg_content,
     OfficeXmlExtractionError,
+    NotARegularFileError,
     OfficeXmlTooLargeError,
     UserInputError,
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
-    validate_file_path,
+    open_validated_file,
 )
 from core.server import server
 from core.telemetry import record_degraded_failure
@@ -1263,35 +1264,29 @@ async def create_drive_file(
 
             # Validate path safety and verify file exists
             try:
-                path_obj = validate_file_path(file_path)
-            except (OSError, ValueError) as exc:
-                raise ValueError(
-                    f"Local file could not be accessed ({type(exc).__name__})."
-                ) from None
-            if not path_obj.exists():
-                extra = (
-                    " The server is running via streamable-http, so file:// URLs must point to files inside the container or remote host."
-                    if running_streamable
-                    else ""
-                )
-                raise Exception(f"Local file does not exist.{extra}")
-            if not path_obj.is_file():
+                handle = open_validated_file(file_path)
+            except NotARegularFileError:
                 extra = (
                     " In streamable-http/Docker deployments, mount the file into the container or provide an HTTP(S) URL."
                     if running_streamable
                     else ""
                 )
-                raise Exception(f"Local path is not a file.{extra}")
+                raise Exception(f"Local path is not a file.{extra}") from None
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"Local file could not be accessed ({type(exc).__name__})."
+                ) from None
 
             logger.info("[create_drive_file] Reading local file")
 
             # Read file and upload
-            try:
-                file_data = await asyncio.to_thread(path_obj.read_bytes)
-            except OSError as exc:
-                raise OSError(
-                    f"Failed to read local file ({type(exc).__name__})."
-                ) from None
+            with handle:
+                try:
+                    file_data = await asyncio.to_thread(handle.read)
+                except OSError as exc:
+                    raise OSError(
+                        f"Failed to read local file ({type(exc).__name__})."
+                    ) from None
             total_bytes = len(file_data)
             logger.info(f"[create_drive_file] Read {total_bytes} bytes from local file")
 
