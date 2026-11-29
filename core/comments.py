@@ -54,7 +54,7 @@ async def _manage_comment_dispatch(
     anchor_text = anchor_text or None
     tab_id = tab_id or None
     if anchor_text is not None and not anchor_text.strip():
-        raise ValueError("anchor_text must not be empty")
+        raise UserInputError("anchor_text must not be empty")
     if cell and action_lower in ("reply", "resolve", "update", "delete"):
         raise ValueError("cell is only supported for the create action")
     if (anchor_text or tab_id) and action_lower in (
@@ -63,11 +63,11 @@ async def _manage_comment_dispatch(
         "update",
         "delete",
     ):
-        raise ValueError(
+        raise UserInputError(
             "anchor_text and tab_id are only supported for the create action"
         )
     if tab_id and not anchor_text:
-        raise ValueError("tab_id requires anchor_text")
+        raise UserInputError("tab_id requires anchor_text")
     if action_lower == "create":
         if not comment_content:
             raise ValueError("comment_content is required for create action")

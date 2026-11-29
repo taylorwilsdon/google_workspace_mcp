@@ -445,7 +445,7 @@ class TestManageDocumentCommentAnchorText:
         drive = Mock()
         docs = Mock()
 
-        with pytest.raises(ValueError, match="anchor_text must not be empty"):
+        with pytest.raises(UserInputError, match="anchor_text must not be empty"):
             await manage_comment(
                 drive,
                 docs,
@@ -516,7 +516,7 @@ class TestManageDocumentCommentAnchorText:
     @pytest.mark.parametrize("action", ["reply", "resolve", "update", "delete"])
     @pytest.mark.asyncio
     async def test_anchor_text_rejected_outside_create(self, manage_comment, action):
-        with pytest.raises(ValueError, match="only supported for the create"):
+        with pytest.raises(UserInputError, match="only supported for the create"):
             await manage_comment(
                 Mock(),
                 Mock(),
@@ -532,7 +532,7 @@ class TestManageDocumentCommentAnchorText:
     async def test_tab_id_rejected_outside_create(
         self, manage_comment: Callable[..., object]
     ) -> None:
-        with pytest.raises(ValueError, match="only supported for the create"):
+        with pytest.raises(UserInputError, match="only supported for the create"):
             await manage_comment(
                 Mock(),
                 Mock(),
@@ -546,7 +546,7 @@ class TestManageDocumentCommentAnchorText:
 
     @pytest.mark.asyncio
     async def test_tab_id_requires_anchor_text(self, manage_comment):
-        with pytest.raises(ValueError, match="tab_id requires anchor_text"):
+        with pytest.raises(UserInputError, match="tab_id requires anchor_text"):
             await manage_comment(
                 Mock(),
                 Mock(),
