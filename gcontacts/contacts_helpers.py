@@ -17,10 +17,11 @@ from typing import Any, Dict, List, Optional
 from googleapiclient.errors import HttpError
 
 from core.utils import (
+    NotARegularFileError,
     UserInputError,
     check_path_segment,
     local_file_access_enabled,
-    validate_file_path,
+    open_validated_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,11 +68,10 @@ def _prepare_contact_photo(
 
     if file_path is not None:
         try:
-            path = validate_file_path(file_path)
-            if not path.is_file():
-                raise UserInputError("Contact photo must be a regular file.")
-            with path.open("rb") as image:
+            with open_validated_file(file_path) as image:
                 photo = image.read(_MAX_CONTACT_PHOTO_BYTES + 1)
+        except NotARegularFileError:
+            raise UserInputError("Contact photo must be a regular file.") from None
         except (OSError, ValueError) as exc:
             raise UserInputError(f"Cannot read contact photo: {exc}") from exc
     elif photo_base64 is not None:

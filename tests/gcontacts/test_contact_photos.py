@@ -13,6 +13,7 @@ from googleapiclient.errors import HttpError
 
 from core.utils import UserInputError
 from gcontacts.contacts_tools import manage_contact as wrapped_manage_contact
+from tests.conftest import FileRace
 from tests.gdrive.test_local_file_access import _run_subprocess
 
 manage_contact = inspect.unwrap(
@@ -186,10 +187,10 @@ async def test_other_actions_reject_photo_input_before_mutation(
 ) -> None:
     """Reject photo inputs on unrelated actions without reading files or mutating contacts."""
     value = PHOTO_BASE64 if source == "photo_base64" else str(photo)
-    with patch("gcontacts.contacts_helpers.validate_file_path") as validate:
+    with patch("gcontacts.contacts_helpers.open_validated_file") as opened:
         with pytest.raises(UserInputError, match="only.*set_photo"):
             await _call(people, action, **{source: value})
-    validate.assert_not_called()
+    opened.assert_not_called()
     people.get.assert_not_called()
     _assert_no_mutation(people)
 
@@ -225,6 +226,17 @@ async def test_path_outside_allowlist_is_rejected(
     with patch("core.utils._get_allowed_file_dirs", return_value=[]):
         with pytest.raises(UserInputError):
             await _call(people, file_path=str(photo))
+    _assert_no_mutation(people)
+
+
+@pytest.mark.asyncio
+async def test_photo_swapped_for_outside_link_is_rejected(
+    people: MagicMock, file_race: FileRace
+) -> None:
+    """Refuse a photo replaced by a link to an outside file after validation."""
+    path = file_race.link_out("avatar.png")
+    with pytest.raises(UserInputError, match="Cannot read contact photo"):
+        await _call(people, file_path=str(path))
     _assert_no_mutation(people)
 
 
@@ -276,7 +288,7 @@ async def test_large_file_is_rejected(people: MagicMock, photo: Path) -> None:
 async def test_file_read_stops_past_the_limit(people: MagicMock, photo: Path) -> None:
     """Bound a photo file read to one byte beyond the allowed size."""
     opened = mock_open(read_data=b"x")
-    with patch("pathlib.Path.open", opened):
+    with patch("gcontacts.contacts_helpers.open_validated_file", opened):
         await _call(people, file_path=str(photo))
     opened.return_value.read.assert_called_once_with(MAX_BYTES + 1)
 
