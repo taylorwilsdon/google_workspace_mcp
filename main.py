@@ -2,6 +2,7 @@ import io
 import argparse
 import asyncio
 import errno
+import ipaddress
 import json
 import logging
 import os
@@ -227,7 +228,7 @@ def resolve_bind_host_for_transport(transport: str) -> str:
         return host
 
     if configured_host:
-        if configured_host not in {"localhost", "127.0.0.1", "::1"}:
+        if configured_host not in _LOOPBACK_HOSTS:
             add_startup_notice(
                 f"Legacy streamable-http mode has no MCP-level auth provider and is "
                 f"bound to {configured_host} because WORKSPACE_MCP_HOST was explicitly "
@@ -379,6 +380,46 @@ def _http_port_conflict(host: str, port: int) -> str | None:
                 return str(e)
             skipped = str(e)
     return None if bound else skipped
+
+
+def _systemd_activation_sockets() -> list[socket.socket] | None:
+    """Return the listening sockets systemd passed via sd_listen_fds(3), or None."""
+    listen_pid = os.environ.get("LISTEN_PID")
+    listen_fds = os.environ.get("LISTEN_FDS")
+    if not listen_pid or not listen_fds:
+        return None
+    try:
+        pid_matches = int(listen_pid) == os.getpid()
+        fd_count = int(listen_fds)
+    except ValueError:
+        return None
+    if not pid_matches:
+        logger.warning(
+            "Ignoring systemd socket activation: LISTEN_PID=%s is not this process "
+            "(pid %d). uvx and uv run start the server as a child; point ExecStart= "
+            "at an installed workspace-mcp executable.",
+            listen_pid,
+            os.getpid(),
+        )
+        return None
+    if fd_count <= 0:
+        return None
+    os.environ.pop("LISTEN_PID", None)
+    os.environ.pop("LISTEN_FDS", None)
+    sockets = [socket.socket(fileno=fd) for fd in range(3, 3 + fd_count)]
+    for sock in sockets:
+        sock.set_inheritable(False)
+    return sockets
+
+
+def _non_loopback_addresses(sockets: list[socket.socket]) -> list[str]:
+    """Return the non-loopback IP addresses the sockets listen on."""
+    addresses = [
+        sock.getsockname()[0]
+        for sock in sockets
+        if sock.family in (socket.AF_INET, socket.AF_INET6)
+    ]
+    return [a for a in addresses if not ipaddress.ip_address(a).is_loopback]
 
 
 def configure_safe_logging():
@@ -1089,14 +1130,29 @@ def main():
         ui.blank()
 
         if args.transport == "streamable-http":
-            # Check port availability before starting HTTP server
-            conflict = _http_port_conflict(host, port)
-            if conflict is not None:
-                fatal(
-                    ui,
-                    f"Cannot start HTTP server on {_format_address(host, port)}",
-                    conflict,
-                )
+            activation_sockets = _systemd_activation_sockets()
+
+            if activation_sockets is None:
+                # Check port availability before starting HTTP server
+                conflict = _http_port_conflict(host, port)
+                if conflict is not None:
+                    fatal(
+                        ui,
+                        f"Cannot start HTTP server on {_format_address(host, port)}",
+                        conflict,
+                    )
+            elif (
+                host in _LOOPBACK_HOSTS and not get_oauth_config().is_oauth21_enabled()
+            ):
+                exposed = _non_loopback_addresses(activation_sockets)
+                if exposed:
+                    fatal(
+                        ui,
+                        f"Refusing socket activation on {', '.join(exposed)}",
+                        "Legacy streamable-http mode has no MCP-level auth provider. "
+                        "Use ListenStream=127.0.0.1:<port>, set WORKSPACE_MCP_HOST "
+                        "explicitly for a trusted network, or set MCP_ENABLE_OAUTH21=true.",
+                    )
 
             server.run(
                 transport="streamable-http",
@@ -1104,6 +1160,7 @@ def main():
                 port=port,
                 stateless_http=is_stateless_mode() or stateless_http,
                 show_banner=False,
+                sockets=activation_sockets,
             )
         else:
             if http_port is not None:
