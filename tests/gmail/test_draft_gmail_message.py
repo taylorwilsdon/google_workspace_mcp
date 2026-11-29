@@ -2657,12 +2657,16 @@ async def test_draft_gmail_message_draft_id_standalone_draft_stays_standalone():
 
     assert result == "Draft updated! Draft ID: r-draft1"
     drafts.create.assert_not_called()
-    parsed = _parse_raw_message(drafts.update.call_args.kwargs["body"]["message"]["raw"])
+    parsed = _parse_raw_message(
+        drafts.update.call_args.kwargs["body"]["message"]["raw"]
+    )
     assert parsed["Subject"] == "Hello"
     assert parsed["To"] == "recipient@example.com"
     assert parsed["In-Reply-To"] is None
     assert parsed["References"] is None
-    thread_gets = mock_service.users.return_value.threads.return_value.get.call_args_list
+    thread_gets = (
+        mock_service.users.return_value.threads.return_value.get.call_args_list
+    )
     assert any(call.kwargs.get("id") == "thread-solo" for call in thread_gets)
 
 
