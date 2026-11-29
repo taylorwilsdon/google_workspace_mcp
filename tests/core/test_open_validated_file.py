@@ -10,6 +10,11 @@ from core.utils import NotARegularFileError, open_validated_file
 from tests.conftest import FileRace
 
 
+needs_descriptor_paths = pytest.mark.skipif(
+    not core.utils._DESCRIPTOR_PATHS, reason="needs a descriptor path lookup"
+)
+
+
 def test_reads_file_inside_allowed_dir(file_race: FileRace) -> None:
     path = file_race.allowed / "note.txt"
     path.write_bytes(b"inside")
@@ -58,6 +63,7 @@ def test_refuses_final_component_swapped_for_allowed_link(
         open_validated_file(str(path))
 
 
+@needs_descriptor_paths
 def test_refuses_intermediate_directory_swapped_for_outside_link(
     file_race: FileRace,
 ) -> None:
@@ -103,6 +109,7 @@ def test_reports_directory_the_platform_cannot_open(
         open_validated_file(str(file_race.allowed))
 
 
+@needs_descriptor_paths
 def test_fails_closed_when_descriptor_path_is_unknown(
     file_race: FileRace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -126,6 +133,7 @@ def test_fails_closed_when_descriptor_path_is_unknown(
     assert len(closed) == 1
 
 
+@needs_descriptor_paths
 def test_descriptor_path_is_the_real_path(tmp_path: Path) -> None:
     target = tmp_path / "target.txt"
     target.write_bytes(b"x")
@@ -139,6 +147,7 @@ def test_descriptor_path_is_the_real_path(tmp_path: Path) -> None:
         os.close(fd)
 
 
+@needs_descriptor_paths
 def test_reads_through_differently_cased_allowed_dir(
     file_race: FileRace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
