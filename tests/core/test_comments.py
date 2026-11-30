@@ -409,7 +409,7 @@ class TestReadCommentsImplPagination:
             mock_service, "document", "doc1", max_comments=10
         )
 
-        assert "Found 6 comments" in result
+        assert "Found 6 comments in document doc1:" in result
         assert mock_service.comments.return_value.list.call_count == 2
 
     @pytest.mark.asyncio
@@ -428,10 +428,37 @@ class TestReadCommentsImplPagination:
             mock_service, "document", "doc1", max_comments=5
         )
 
-        assert "Found 5 comments" in result
+        assert (
+            "Found the first 5 comments in document doc1 "
+            "(limit 5; pass a larger max_comments for more):" in result
+        )
         calls = mock_service.comments.return_value.list.call_args_list
         assert calls[0].kwargs["pageSize"] == 5  # min(100, 5)
         assert calls[1].kwargs["pageSize"] == 2  # min(100, 5-3)
+
+    @pytest.mark.asyncio
+    async def test_limit_reached_with_a_token_left(self):
+        """A token left when the limit is reached means more may follow."""
+        page = [_make_comment(f"c{i}") for i in range(3)]
+        mock_service = _mock_service_pages([(page, "token2")])
+
+        result = await _read_comments_impl(
+            mock_service, "document", "doc1", max_comments=3
+        )
+
+        assert "Found the first 3 comments" in result
+
+    @pytest.mark.asyncio
+    async def test_page_cut_to_the_limit_without_a_token(self):
+        """Comments dropped to fit max_comments count as more, token or not."""
+        page = [_make_comment(f"c{i}") for i in range(3)]
+        mock_service = _mock_service_pages([(page, None)])
+
+        result = await _read_comments_impl(
+            mock_service, "document", "doc1", max_comments=2
+        )
+
+        assert "Found the first 2 comments" in result
 
 
 class TestCommentToolsFactory:
