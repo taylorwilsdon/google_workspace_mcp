@@ -1636,6 +1636,12 @@ def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
     return metadata
 
 
+def _one_line(value: str) -> str:
+    if not isinstance(value, str):
+        return str(value)
+    return value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
 def _format_gmail_results_plain(
     messages: list,
     query: str,
@@ -1698,9 +1704,9 @@ def _format_gmail_results_plain(
             else:
                 lines.extend(
                     [
-                        f"     Subject: {headers.get('Subject', '(no subject)')}",
-                        f"     From: {headers.get('From', '(unknown sender)')}",
-                        f"     Date: {headers.get('Date', '(unknown date)')}",
+                        f"     Subject: {_one_line(headers.get('Subject', '(no subject)'))}",
+                        f"     From: {_one_line(headers.get('From', '(unknown sender)'))}",
+                        f"     Date: {_one_line(headers.get('Date', '(unknown date)'))}",
                     ]
                 )
                 if headers.get("Labels"):

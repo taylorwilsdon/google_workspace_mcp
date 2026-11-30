@@ -567,3 +567,15 @@ def test_format_event_time_preserves_non_google_formats(boundary):
     value = next(iter(boundary.values()))
 
     assert _format_event_time({"start": boundary}, "start") == value
+
+
+@pytest.mark.asyncio
+@all_get_paths
+async def test_a_title_with_a_line_break_stays_on_one_line(read):
+    item = {**ORDINARY_MEETING, "summary": "Weekly\r\nsync"}
+
+    result = await read(item)
+
+    assert "Weekly sync" in result
+    assert "Weekly\n" not in result
+    assert "\nsync" not in result

@@ -114,6 +114,12 @@ async def list_calendars(
     return text_output
 
 
+def _one_line(value: str) -> str:
+    if not isinstance(value, str):
+        return str(value)
+    return value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
 @server.tool(
     title="Get Events",
     annotations=ToolAnnotations(
@@ -266,7 +272,7 @@ async def get_events(
     # Handle returning detailed output for a single event when requested
     if event_id and detailed:
         item = items[0]
-        summary = item.get("summary", "No Title")
+        summary = _one_line(item.get("summary", "No Title"))
         start = _format_event_time(item, "start")
         end = _format_event_time(item, "end")
         link = item.get("htmlLink", "No Link")
@@ -289,7 +295,7 @@ async def get_events(
     # Handle multiple events or single event with basic output
     event_details_list = []
     for item in items:
-        summary = item.get("summary", "No Title")
+        summary = _one_line(item.get("summary", "No Title"))
         start_time = _format_event_time(item, "start")
         end_time = _format_event_time(item, "end")
         link = item.get("htmlLink", "No Link")

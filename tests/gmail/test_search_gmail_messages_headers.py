@@ -423,3 +423,27 @@ async def test_include_headers_without_label_ids_adds_no_labels_line():
 
     assert "Subject: Example subject" in result
     assert "Labels:" not in result
+
+
+@pytest.mark.asyncio
+async def test_include_headers_keeps_a_folded_header_on_one_line():
+    service = _build_service(
+        list_response=_list_response(["msg-1"]),
+        message_responses={
+            ("msg-1", "metadata"): _metadata_response(
+                "msg-1",
+                headers=_headers(
+                    Subject="Line one\nline two",
+                    From="Ann\r\n<ann@example.com>",
+                    Date="Tue, 17 Nov 2026 10:00:00 +0000",
+                ),
+            ),
+        },
+    )
+
+    result = await _run_search(service, include_headers=True)
+
+    assert "     Subject: Line one line two\n" in result
+    assert "     From: Ann <ann@example.com>\n" in result
+    assert "\nline two" not in result
+    assert "\n<ann@example.com>" not in result
