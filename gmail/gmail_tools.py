@@ -63,6 +63,8 @@ from auth.scopes import (
     has_required_scopes,
 )
 from gmail.gmail_helpers import (
+    list_gmail_drafts_page,
+    send_or_delete_gmail_drafts,
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
     GMAIL_METADATA_HEADERS,
     PRIORITY_DESCRIPTION,
@@ -3398,9 +3400,16 @@ async def draft_gmail_message(
     priority: Annotated[
         MessagePriority, Field(description=PRIORITY_DESCRIPTION)
     ] = "normal",
+    draft_id: Annotated[
+        Optional[str],
+        Field(
+            description="Optional ID of an existing draft to overwrite instead of creating a new one. The whole draft is replaced, so pass every field again; for a reply draft, pass thread_id again or the draft leaves its thread. Not compatible with forward_message_id.",
+        ),
+    ] = None,
 ) -> str:
     """
-    Creates a draft email in the user's Gmail account. Supports new, reply, and forward
+    Creates a draft email in the user's Gmail account, or overwrites the draft
+    given by draft_id. Supports new, reply, and forward
     drafts with optional attachments. Supports Gmail's "Send As" feature to draft from
     configured alias addresses.
 
@@ -3415,7 +3424,7 @@ async def draft_gmail_message(
     scheduled. To deliver at a chosen time, create a draft with
     draft_gmail_message. An external scheduler must retain the message data to
     create and send a new message via send_gmail_message then, or call
-    users.drafts.send with the draft ID returned by draft_gmail_message.
+    manage_gmail_draft(action="send") with the draft ID returned by draft_gmail_message.
     Alternatively, let the user schedule the draft in the Gmail UI.
 
     Args:
@@ -3469,9 +3478,11 @@ async def draft_gmail_message(
             values; when cc is omitted, the sender being replied to is added to the derived Cc
             unless they are already in To.
         priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
+        draft_id (Optional[str]): ID of an existing draft to overwrite (users.drafts.update).
+            The whole draft is replaced. Not compatible with forward_message_id.
 
     Returns:
-        str: Confirmation message with the created draft's ID.
+        str: Confirmation message with the created or updated draft's ID.
 
     Examples:
         # Create a new draft
@@ -3529,6 +3540,12 @@ async def draft_gmail_message(
         )
     """
     _reject_entity_escaped_html_body(body, body_format)
+
+    if draft_id and forward_message_id:
+        raise UserInputError(
+            "'draft_id' cannot be combined with 'forward_message_id'. Create a new "
+            "forward draft, then delete the old one with manage_gmail_draft."
+        )
 
     if forward_message_id:
         # Resolve and validate the identity, and take its Gmail-web From
@@ -3713,16 +3730,24 @@ async def draft_gmail_message(
     if thread_id and in_reply_to and references:
         draft_body["message"]["threadId"] = thread_id
 
-    # Create the draft
-    created_draft = await asyncio.to_thread(
-        service.users().drafts().create(userId="me", body=draft_body).execute,
-        num_retries=GOOGLE_API_WRITE_RETRIES,
-    )
-    draft_id = created_draft.get("id")
     attachment_info = _format_attachment_result(
         attached_count, requested_attachment_count
     )
-    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}"
+    drafts = service.users().drafts()
+    if draft_id:
+        saved = await asyncio.to_thread(
+            drafts.update(userId="me", id=draft_id, body=draft_body).execute,
+            num_retries=GOOGLE_API_WRITE_RETRIES,
+        )
+        return (
+            f"Draft updated{attachment_info}! Draft ID: {saved.get('id')}{quote_note}"
+        )
+
+    created_draft = await asyncio.to_thread(
+        drafts.create(userId="me", body=draft_body).execute,
+        num_retries=GOOGLE_API_WRITE_RETRIES,
+    )
+    return f"Draft created{attachment_info}! Draft ID: {created_draft.get('id')}{quote_note}"
 
 
 def _format_thread_content(
@@ -4893,3 +4918,62 @@ async def batch_modify_gmail_message_labels(
         lines.append("")
         lines.append(thread_report)
     return "\n".join(lines)
+
+
+@server.tool(
+    title="Manage Gmail Drafts",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("manage_gmail_draft", service_type="gmail")
+@require_google_service("gmail", GMAIL_COMPOSE_SCOPE)
+async def manage_gmail_draft(
+    service,
+    user_google_email: str,
+    action: Annotated[
+        Literal["list", "send", "delete"],
+        Field(
+            description="'list' lists drafts with Draft ID, Message ID, Thread ID, headers and snippet. 'send' sends each draft as it is and removes it from Drafts. 'delete' deletes each draft permanently (it does not go to the trash)."
+        ),
+    ],
+    draft_ids: Annotated[
+        Optional[StringList],
+        Field(
+            description="Draft IDs (not message IDs). Required for 'send' and 'delete'."
+        ),
+    ] = None,
+    query: Annotated[
+        Optional[str],
+        Field(
+            description="For 'list': Gmail search query filtering drafts, e.g. 'older_than:14d' or 'to:bob@example.com'."
+        ),
+    ] = None,
+    page_size: Annotated[
+        int, Field(description="For 'list': drafts per page, 1 to 25.")
+    ] = 10,
+    page_token: Annotated[
+        Optional[str],
+        Field(description="For 'list': token from a previous response."),
+    ] = None,
+) -> str:
+    """
+    Lists, sends or permanently deletes existing Gmail drafts, addressed by
+    draft ID. To read a draft's body, pass its Message ID to
+    get_gmail_message_content; to change its content, call draft_gmail_message
+    with draft_id.
+
+    Returns:
+        str: For 'list', one block per draft and a next page token when more
+        remain. For 'send' and 'delete', a summary and one line per draft.
+    """
+    if action == "list":
+        if draft_ids:
+            raise UserInputError("'draft_ids' is not used by action='list'.")
+        return await list_gmail_drafts_page(service, query, page_size, page_token)
+    if not draft_ids:
+        raise UserInputError(f"action='{action}' requires draft_ids.")
+    return await send_or_delete_gmail_drafts(service, action, list(draft_ids))

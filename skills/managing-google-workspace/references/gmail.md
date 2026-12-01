@@ -4,7 +4,7 @@ MCP tools for Gmail message search, sending, drafting, labels, and filters. All 
 
 ## Contents
 - Search & Read: search_gmail_messages, get_gmail_message_content, get_gmail_messages_content_batch, get_gmail_thread_content, get_gmail_threads_content_batch, get_gmail_attachment_content
-- Send & Draft: send_gmail_message, draft_gmail_message
+- Send & Draft: send_gmail_message, draft_gmail_message, manage_gmail_draft
 - Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels
 - Filter Management: list_gmail_filters, manage_gmail_filter
 - Tips
@@ -151,8 +151,21 @@ Create a draft. Same capabilities as send (including forwards and reply_all).
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
 | quote_original | boolean | no | false | Quote the message being replied to, as Gmail web does (requires thread_id); if the quote cannot be built the result says why |
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
+| draft_id | string | no | | Overwrite this existing draft instead of creating one. Replaces the whole draft: pass every field again, and `thread_id` for a reply. Not with `forward_message_id` |
 
 Operational Gmail settings errors such as rate limits abort draft creation instead of silently falling back to a potentially unintended sender.
+
+### manage_gmail_draft
+List drafts, or send or permanently delete them by draft ID. Read a draft's body with `get_gmail_message_content` on its Message ID; change it with `draft_gmail_message` (`draft_id`).
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| action | string | yes | | "list", "send" or "delete" |
+| draft_ids | array | for send/delete | | Draft IDs, not message IDs |
+| query | string | no | | For "list": Gmail query, e.g. `older_than:14d` |
+| page_size | integer | no | 10 | For "list": 1 to 25 |
+| page_token | string | no | | For "list": token from a previous response |
 
 ---
 
