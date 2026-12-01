@@ -373,3 +373,77 @@ async def test_download_url_stateless_mode_ignores_declared_size_of_exports(
     assert "exported to application/pdf" in text.text
     assert resource.resource.uri == "gdrive://doc123/Notes.pdf"
     assert base64.b64decode(resource.resource.blob) == b"%PDF-1.7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
+async def test_download_url_return_base64_includes_standard_base64(
+    mock_resolve, storage, transport
+):
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+    payload = b"\xfb\xff video-bytes"
+
+    with (
+        _patch_downloader(payload),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.get_transport_mode", return_value=transport),
+        patch(
+            "gdrive.drive_tools.get_attachment_url",
+            return_value="http://localhost:8000/attachments/x",
+        ),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+            return_base64=True,
+        )
+
+    encoded = base64.b64encode(payload).decode("ascii")
+    assert "standard base64" in result
+    assert result.rstrip().endswith(encoded)
+    assert base64.b64decode(result.rstrip().splitlines()[-1]) == payload
+
+
+@pytest.mark.asyncio
+async def test_download_url_return_base64_respects_inline_limit(
+    mock_resolve, storage, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", "4")
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.get_transport_mode", return_value="stdio"),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+            return_base64=True,
+        )
+
+    assert "Saved to:" in result
+    assert "Base64 content omitted: 11 bytes is over the 4-byte inline limit" in result
+
+
+@pytest.mark.asyncio
+async def test_download_url_omits_base64_by_default(mock_resolve, storage):
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.get_transport_mode", return_value="stdio"),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+    assert "standard base64" not in result
