@@ -23,6 +23,7 @@ Search messages by query. Returns message IDs, thread IDs, and Gmail web links.
 | page_size | integer | no | 10 | Max results per page |
 | page_token | any | no | | Pagination token |
 | include_headers | boolean | no | false | Also return Subject, From, Date and label IDs per result; costs one metadata read per result |
+| group_by_thread | boolean | no | false | One result per conversation (threads.list); with `include_headers`, adds message count, subject, last sender, last date, labels. page_size and page_token then count threads |
 
 ### get_gmail_message_content
 Get full content of a single message (subject, sender, recipients, date, Message-ID, body).

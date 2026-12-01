@@ -8,6 +8,7 @@ import binascii
 import codecs
 import contextlib
 import hashlib
+import html
 import itertools
 import logging
 import re
@@ -2105,3 +2106,91 @@ def format_filter_apply_result(result: Mapping[str, Any], dry_run: bool) -> str:
             "Stopped at max_messages; raise it to process the remaining matches."
         )
     return "\n".join(lines)
+
+
+THREAD_SEARCH_HEADERS = ("Subject", "From", "Date")
+
+
+def _thread_message_headers(message: Mapping[str, Any]) -> Dict[str, str]:
+    """Return the first Subject, From and Date headers of a thread message."""
+    wanted = {name.lower(): name for name in THREAD_SEARCH_HEADERS}
+    found: Dict[str, str] = {}
+    for header in (message.get("payload") or {}).get("headers") or []:
+        name = wanted.get((header.get("name") or "").lower())
+        if name and name not in found:
+            found[name] = header.get("value", "")
+    return found
+
+
+async def search_gmail_threads_page(
+    service,
+    query: str,
+    page_size: int,
+    page_token: Optional[str],
+    include_headers: bool,
+    user_google_email: Optional[str],
+) -> str:
+    """Search Gmail conversations (users.threads.list) and format one page.
+
+    With include_headers, each thread is read once in metadata format to add
+    its message count, subject, last sender, last date and labels.
+    """
+    params: Dict[str, Any] = {"userId": "me", "q": query, "maxResults": page_size}
+    if page_token:
+        params["pageToken"] = page_token
+    response = await asyncio.to_thread(service.users().threads().list(**params).execute)
+    threads = (response or {}).get("threads") or []
+    next_page_token = (response or {}).get("nextPageToken")
+    if not threads:
+        lines = [f"No threads found for query: '{query}'"]
+        if next_page_token:
+            lines.append(f"Next page token: {next_page_token}")
+        return "\n".join(lines)
+
+    lines = [f"Found {len(threads)} threads matching '{query}':", "", "THREADS:"]
+    for index, thread in enumerate(threads, 1):
+        thread_id = thread.get("id") or "unknown"
+        lines.append(f"  {index}. Thread ID: {thread_id}")
+        if include_headers and thread_id != "unknown":
+            _, detail, error = await _fetch_with_retry(
+                lambda thread_id=thread_id: (
+                    service.users()
+                    .threads()
+                    .get(
+                        userId="me",
+                        id=thread_id,
+                        format="metadata",
+                        metadataHeaders=list(THREAD_SEARCH_HEADERS),
+                    )
+                ),
+                thread_id,
+                "thread",
+                "search_gmail_messages",
+            )
+            messages = (detail or {}).get("messages") or []
+            if error is not None or not messages:
+                lines.append("     Headers: unavailable (metadata fetch failed)")
+            else:
+                first = _thread_message_headers(messages[0])
+                last = _thread_message_headers(messages[-1])
+                labels = sorted(
+                    {label for msg in messages for label in msg.get("labelIds") or []}
+                )
+                lines.append(f"     Messages: {len(messages)}")
+                lines.append(f"     Subject: {first.get('Subject', '(no subject)')}")
+                lines.append(f"     Last From: {last.get('From', 'unknown')}")
+                lines.append(f"     Last Date: {last.get('Date', 'unknown')}")
+                lines.append(f"     Last Message ID: {messages[-1].get('id')}")
+                if labels:
+                    lines.append(f"     Labels: {', '.join(labels)}")
+        if thread.get("snippet"):
+            lines.append(f"     Snippet: {html.unescape(thread['snippet'])}")
+        if thread_id != "unknown":
+            url = _generate_gmail_web_url(
+                thread_id, user_google_email=user_google_email
+            )
+            lines.append(f"     Thread Link: {url}")
+        lines.append("")
+    if next_page_token:
+        lines.append(f"Next page token: {next_page_token}")
+    return "\n".join(lines).rstrip()
