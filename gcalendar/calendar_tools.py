@@ -8,7 +8,7 @@ import datetime
 import logging
 import asyncio
 import uuid
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Literal, Optional, Dict, Any, Union
 
 import pytz
 from googleapiclient.errors import HttpError
@@ -16,6 +16,7 @@ from googleapiclient.errors import HttpError
 from auth.service_decorator import require_google_service
 from core.utils import handle_http_errors, StringList, StringOrDictList, UserInputError
 from gcalendar.calendar_helpers import (
+    _apply_event_list_order_and_types,
     _apply_transparency_if_valid,
     _apply_visibility_if_valid,
     _build_attachment_entries,
@@ -138,6 +139,19 @@ async def get_events(
     include_attachments: bool = False,
     single_events: bool = True,
     page_token: Optional[str] = None,
+    event_types: Optional[
+        List[
+            Literal[
+                "default",
+                "birthday",
+                "focusTime",
+                "fromGmail",
+                "outOfOffice",
+                "workingLocation",
+            ]
+        ]
+    ] = None,
+    order_by: Optional[Literal["startTime", "updated"]] = None,
 ) -> str:
     """
     Retrieves events from a specified Google Calendar. Can retrieve a single event by ID or multiple events within a time range.
@@ -154,6 +168,8 @@ async def get_events(
         query (Optional[str]): A keyword to search for within event fields (summary, description, location). Ignored if event_id is provided.
         detailed (bool): Whether to return detailed event information including description, location, colour (colorId), attendees, and attendee details (response status, organizer, optional flags). Recurring instances also report the parent series ID needed to edit the whole series; recurring masters report their raw RFC5545 recurrence rules; and events that are not ordinary confirmed meetings report their event type (outOfOffice, workingLocation, focusTime) and status. Custom reminders (an empty list means none), non-default visibility and transparency are reported too; events using the calendar's default reminders omit the Reminders line. Defaults to False.
         include_attachments (bool): Whether to include attachment information in detailed event output. When True, shows attachment details (fileId, fileUrl, mimeType, title) for events that have attachments. Only applies when detailed=True. Set this to True when you need to view or access files that have been attached to calendar events, such as meeting documents, presentations, or other shared files. Defaults to False.
+        event_types (Optional[List[str]]): Only return events of these types: 'default', 'birthday', 'focusTime', 'fromGmail', 'outOfOffice', 'workingLocation'. Omit for every type. Ignored if event_id is provided.
+        order_by (Optional[str]): 'startTime' (the default when single_events=True; requires single_events=True) or 'updated' (last modification time, ascending). Ignored if event_id is provided.
         single_events (bool): Whether to expand recurring series into individual instances. Defaults to True for backwards compatibility. Set to False with detailed=True to retrieve recurring master events and their exact RFC5545 recurrence rules instead of inferring cadence from expanded instances.
 
     Returns:
@@ -231,8 +247,9 @@ async def get_events(
         # The Calendar API only permits start-time ordering when recurring
         # series are expanded. Unexpanded results retain the API's stable
         # default ordering and expose the master event's recurrence array.
-        if single_events:
-            request_params["orderBy"] = "startTime"
+        _apply_event_list_order_and_types(
+            request_params, single_events, order_by, event_types
+        )
 
         if query:
             request_params["q"] = query

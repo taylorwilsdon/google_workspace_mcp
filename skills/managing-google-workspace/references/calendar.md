@@ -49,6 +49,8 @@ Retrieve events from a calendar. Fetch a single event by ID, list events in a ti
 | include_attachments | boolean | no | false | Show attachment details (fileId, fileUrl, mimeType, title). Only applies when `detailed=true` |
 | single_events | boolean | no | true | Expand recurring events into instances. When false, an omitted `time_min` leaves the lower bound unset |
 | page_token | string | no | | Token from a previous response's `Next page token`. Requires `time_min` when `single_events=true`. Ignored when `event_id` is set |
+| event_types | array | no | | Only these types: `default`, `birthday`, `focusTime`, `fromGmail`, `outOfOffice`, `workingLocation`. Ignored when `event_id` is set |
+| order_by | string | no | startTime | `startTime` (requires `single_events=true`) or `updated` (last modification, ascending). Ignored when `event_id` is set |
 
 Both tools append `Next page token: <token>` to the response when more pages remain. Pass it
 back as `page_token` to continue, keeping all other query parameters unchanged.
