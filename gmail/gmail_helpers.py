@@ -8,6 +8,7 @@ import binascii
 import codecs
 import contextlib
 import hashlib
+import html
 import itertools
 import logging
 import re
@@ -463,6 +464,17 @@ def _normalize_email(address: str) -> str:
     local, _, domain = addr.partition("@")
     local = local.split("+", 1)[0]
     return f"{local}@{domain}"
+
+
+def _clean_gmail_snippet(snippet: Optional[str]) -> str:
+    """Return Gmail's message snippet as one line of plain text ("" when absent).
+
+    Gmail sends snippets HTML-escaped (``&#39;``, ``&amp;``); whitespace is collapsed
+    so the snippet cannot break the line-based search output.
+    """
+    if not snippet:
+        return ""
+    return " ".join(html.unescape(snippet).split())
 
 
 def _new_attachment_id() -> str:
