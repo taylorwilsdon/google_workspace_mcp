@@ -6,6 +6,7 @@ Separated from service_decorator.py to avoid circular imports.
 """
 
 import logging
+from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -365,7 +366,7 @@ def get_scopes_for_tools(enabled_tools=None):
     return list(set(scopes))
 
 
-def get_disallowed_scopes(granted_scopes) -> list[str]:
+def get_disallowed_scopes(granted_scopes: Optional[Iterable[str]]) -> list[str]:
     """
     Returns the granted scopes that --read-only or --permissions mode rejects.
 
