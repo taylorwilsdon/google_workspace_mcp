@@ -67,7 +67,6 @@ from core.telemetry import record_degraded_failure
 from core.config import get_transport_mode
 from gdrive.drive_helpers import (
     base64_block_for_file,
-    base64_content_block,
     DRIVE_QUERY_PATTERNS,
     FOLDER_MIME_TYPE,
     GOOGLE_APPS_MIME_PREFIX,
@@ -631,7 +630,7 @@ async def get_drive_file_download_url(
                       For Sheets: supports 'csv', 'pdf', or 'xlsx' (default).
         return_base64: When True, also includes the file as standard base64 in the
             response, for clients that cannot reach the local path or download URL.
-            Capped at WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES (default 10 MiB).
+            Ignored in stateless mode, where the file is already embedded. Capped at WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES (default 10 MiB).
 
     Returns:
         str: File metadata with either a local file path or download URL. In
@@ -767,8 +766,6 @@ async def get_drive_file_download_url(
             summary += (
                 f"\n\nNote: Google native file exported to {output_mime_type} format."
             )
-        if return_base64:
-            summary += "\n" + "\n".join(base64_content_block(payload))
         logger.info(
             f"[get_drive_file_download_url] Returned {size_kb:.1f} KB inline (stateless mode)"
         )
