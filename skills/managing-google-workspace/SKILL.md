@@ -148,7 +148,7 @@ For parameters: [references/calendar.md](references/calendar.md)
 | Batch update (multiple ops, native status dropdowns) | `batch_update_doc` |
 | Headers/footers | `update_doc_headers_footers` |
 | Manage tabs | `manage_doc_tab` |
-| Export to PDF | `export_doc_to_pdf` |
+| Export to PDF (whole doc or one tab) | `export_doc_to_pdf` |
 | List docs in folder | `list_docs_in_folder` |
 | Search docs | `search_docs` |
 | Comments | `manage_document_comment` / `list_document_comments` |
@@ -178,6 +178,7 @@ For parameters: [references/docs.md](references/docs.md)
 | Manage named ranges | `manage_named_range` |
 | List spreadsheets | `list_spreadsheets` |
 | Comments | `manage_spreadsheet_comment` / `list_spreadsheet_comments` |
+| Export a sheet or spreadsheet to PDF with page setup | `export_doc_to_pdf` (`sheet_name`, `page_setup`) |
 
 For parameters: [references/sheets.md](references/sheets.md)
 
