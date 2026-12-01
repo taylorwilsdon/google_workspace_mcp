@@ -607,11 +607,14 @@ class SecureFastMCP(FastMCP):
         elif _user_email_is_pinned():
             # The parameter is hidden from clients; one sent anyway (for example
             # from a schema cached before pinning) is replaced, never honoured.
-            # The camelCase spelling goes too, or CamelCaseArgumentsMiddleware
-            # would leave it beside the injected key and validation would fail.
-            for key in ("user_google_email", "userGoogleEmail"):
-                requested = arguments.get(key)
-                if requested and requested != USER_GOOGLE_EMAIL:
+            # Every spelling CamelCaseArgumentsMiddleware maps onto it goes too,
+            # or it would stay beside the injected key and fail validation.
+            for key, requested in arguments.items():
+                if (
+                    to_snake_case(key) == "user_google_email"
+                    and requested
+                    and requested != USER_GOOGLE_EMAIL
+                ):
                     logger.warning(
                         "[%s] Ignoring %s %r: pinned to %s",
                         name,
@@ -622,9 +625,11 @@ class SecureFastMCP(FastMCP):
             arguments = {
                 key: value
                 for key, value in arguments.items()
-                if key not in ("user_google_email", "userGoogleEmail")
+                if to_snake_case(key) != "user_google_email"
             }
-            arguments["user_google_email"] = USER_GOOGLE_EMAIL
+            tool = await self.get_tool(name)
+            if tool and "user_google_email" in tool.parameters.get("properties", {}):
+                arguments["user_google_email"] = USER_GOOGLE_EMAIL
         elif (
             not is_oauth21_enabled()
             and USER_GOOGLE_EMAIL

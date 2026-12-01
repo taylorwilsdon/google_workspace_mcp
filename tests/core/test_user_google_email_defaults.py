@@ -642,7 +642,11 @@ def _echo_server():
     def echo_email(user_google_email: str, query: str = "q") -> str:
         return f"{user_google_email}:{query}"
 
+    def echo_query(query: str) -> str:
+        return query
+
     server.tool()(echo_email)
+    server.tool()(echo_query)
     return server
 
 
@@ -737,13 +741,24 @@ def test_pin_flag_tolerates_surrounding_whitespace(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pinned_email_replaces_camel_case_email(monkeypatch):
+@pytest.mark.parametrize("key", ["userGoogleEmail", "UserGoogleEmail"])
+async def test_pinned_email_replaces_camel_case_email(monkeypatch, key):
     _pinned(monkeypatch)
     server = _echo_server()
 
     result = await server.call_tool(
         "echo_email",
-        {"query": "inbox", "userGoogleEmail": "guessed@example.com"},
+        {"query": "inbox", key: "guessed@example.com"},
     )
 
     assert _result_text(result) == "configured@example.com:inbox"
+
+
+@pytest.mark.asyncio
+async def test_pinned_email_is_not_injected_into_tool_without_it(monkeypatch):
+    _pinned(monkeypatch)
+    server = _echo_server()
+
+    result = await server.call_tool("echo_query", {"query": "hello"})
+
+    assert _result_text(result) == "hello"
