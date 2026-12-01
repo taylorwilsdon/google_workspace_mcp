@@ -38,6 +38,17 @@ class _OAuthStore:
         raise AssertionError("a rejected credential must not reach the session store")
 
 
+class _McpSessionStore:
+    def __init__(self, session_credentials):
+        self._session_credentials = session_credentials
+
+    def get_user_by_mcp_session(self, mcp_session_id):  # noqa: ARG002
+        return "user@example.com"
+
+    def get_credentials_by_mcp_session(self, mcp_session_id):  # noqa: ARG002
+        return self._session_credentials
+
+
 class _Flow:
     def __init__(self, credentials):
         self.credentials = credentials
@@ -77,6 +88,20 @@ def credential_store_with(monkeypatch):
     return install
 
 
+@pytest.fixture
+def mcp_session_with(monkeypatch, credential_store_with):
+    """OAuth 2.1 session credentials, with an empty credential store behind them."""
+
+    def install(session_credentials):
+        credential_store_with(None)
+        monkeypatch.setattr(
+            "auth.google_auth.get_oauth21_session_store",
+            lambda: _McpSessionStore(session_credentials),
+        )
+
+    return install
+
+
 @pytest.mark.usefixtures("gmail_read_only_permissions")
 def test_get_credentials_rejects_stored_write_scopes(credential_store_with):
     credential_store_with(_credentials([GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE]))
@@ -112,6 +137,34 @@ def test_get_credentials_ignores_extra_scopes_in_full_mode(credential_store_with
     )
 
     assert result is stored
+
+
+@pytest.mark.usefixtures("gmail_read_only_permissions")
+def test_get_credentials_rejects_session_write_scopes(mcp_session_with):
+    mcp_session_with(_credentials([GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE]))
+
+    result = get_credentials(
+        user_google_email="user@example.com",
+        required_scopes=[GMAIL_READONLY_SCOPE],
+        session_id="mcp-session",
+    )
+
+    assert result is None
+
+
+@pytest.mark.usefixtures("gmail_read_only_permissions")
+def test_get_credentials_accepts_session_allowed_scopes(mcp_session_with):
+    """Only the session branch can return these: the credential store is empty."""
+    session_credentials = _credentials([GMAIL_READONLY_SCOPE])
+    mcp_session_with(session_credentials)
+
+    result = get_credentials(
+        user_google_email="user@example.com",
+        required_scopes=[GMAIL_READONLY_SCOPE],
+        session_id="mcp-session",
+    )
+
+    assert result is session_credentials
 
 
 @pytest.mark.asyncio
