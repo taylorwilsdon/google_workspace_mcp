@@ -245,7 +245,7 @@ Export a Google Doc or Google Sheet to PDF and save it to Drive: the whole file,
 | tab_id | string | no | | Docs only: export one tab; IDs from `inspect_doc_structure` |
 | sheet_name | string | no | | Sheets only: export one sheet by name |
 | gid | integer | no | | Sheets only: export one sheet by ID, instead of `sheet_name` |
-| page_setup | object | no | (Google defaults) | Sheets only: `size`, `portrait`, `fit` (`width`/`height`/`page`/`none`), `gridlines`, `sheet_names`, `print_title`, `page_numbers`, `range` (A1), `margins` (inches: `top`/`bottom`/`left`/`right`) |
+| page_setup | object | no | (Google defaults) | Sheets only: `size`, `portrait`, `fit` (`width`/`height`/`page`/`none`), `gridlines`, `sheet_names`, `print_title`, `page_numbers`, `range` (A1), `margins` (inches: `top`/`bottom`/`left`/`right`), `repeat_frozen_rows` |
 | replace_existing | boolean | no | false | Overwrite a same-named PDF in the folder instead of adding a duplicate |
 
 Tab, sheet and page-setup exports use Google's undocumented `docs.google.com` export URLs; a response that is not a PDF is reported as an error.

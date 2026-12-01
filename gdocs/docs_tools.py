@@ -2426,7 +2426,7 @@ async def export_doc_to_pdf(
         tab_id: Docs only. Export just this tab (e.g. "t.abc123"); find IDs with inspect_doc_structure
         sheet_name: Sheets only. Export just the sheet with this name
         gid: Sheets only. Export just the sheet with this ID, instead of sheet_name
-        page_setup: Sheets only. Any of size ("letter", "a4", ...), portrait (bool), fit ("width", "height", "page", "none"), gridlines, sheet_names, print_title, page_numbers (bools), range (A1, needs a sheet), margins ({"top", "bottom", "left", "right"} in inches). Omitted keys keep Google's defaults
+        page_setup: Sheets only. Any of size ("letter", "a4", ...), portrait (bool), fit ("width", "height", "page", "none"), gridlines, sheet_names, print_title, page_numbers (bools), range (A1, needs a sheet), margins ({"top", "bottom", "left", "right"} in inches), repeat_frozen_rows (bool). Omitted keys keep Google's defaults
         replace_existing: If a PDF named pdf_filename already exists in the folder, overwrite its content instead of creating a duplicate
 
     Returns:

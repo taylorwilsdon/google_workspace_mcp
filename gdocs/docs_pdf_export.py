@@ -30,7 +30,6 @@ SHEET_MIME_TYPE = "application/vnd.google-apps.spreadsheet"
 
 _FIT_SCALE = {"none": 1, "width": 2, "height": 3, "page": 4}
 _MARGIN_SIDES = ("top", "bottom", "left", "right")
-_RETRY_STATUSES = {429, 500, 502, 503, 504}
 _RETRY_DELAY_SECONDS = 2.0
 
 
@@ -46,6 +45,7 @@ class SheetPageSetup(TypedDict, total=False):
     page_numbers: bool
     range: str  # A1 range on the exported sheet, e.g. "A1:D29"
     margins: dict[str, float]  # inches: top, bottom, left, right
+    repeat_frozen_rows: bool
 
 
 def _iter_tabs(tabs: list[dict[str, Any]]):
@@ -112,8 +112,8 @@ def build_sheet_export_url(
     for side in _MARGIN_SIDES:
         if side in margins:
             params.append((f"{side}_margin", str(float(margins[side]))))
-    # Without this, frozen rows repeat on every page.
-    params.append(("fzr", "false"))
+    if "repeat_frozen_rows" in setup:
+        params.append(("fzr", _bool(setup["repeat_frozen_rows"])))
     return (
         f"https://docs.google.com/spreadsheets/d/{quote(spreadsheet_id, safe='')}"
         f"/export?{urlencode(params)}"
@@ -181,7 +181,7 @@ async def fetch_pdf(drive_service, url: str, file_name: str) -> bytes:
     """Download ``url`` with the caller's token and insist on a PDF back.
 
     On an auth problem Google answers 200 with an HTML sign-in page, so the
-    body is checked rather than the status. One retry on 429/5xx.
+    body is checked rather than the status. One retry on 429 or any 5xx.
     """
     token = _credentials(drive_service).token
     headers = {"Authorization": f"Bearer {token}"}
@@ -192,7 +192,8 @@ async def fetch_pdf(drive_service, url: str, file_name: str) -> bytes:
             )
             break
         except httpx.HTTPStatusError as e:
-            if attempt == 1 and e.response.status_code in _RETRY_STATUSES:
+            status = e.response.status_code
+            if attempt == 1 and (status == 429 or 500 <= status <= 599):
                 await asyncio.sleep(_RETRY_DELAY_SECONDS)
                 continue
             raise UserInputError(
@@ -225,18 +226,27 @@ async def find_existing_pdf(
         f"and '{escape_drive_query_value(folder_id or 'root')}' in parents "
         "and mimeType = 'application/pdf' and trashed = false"
     )
-    result = await asyncio.to_thread(
-        drive_service.files()
-        .list(
-            q=query,
-            fields="files(id)",
-            pageSize=2,
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True,
+    # Drive may return a short or empty page with more to come, so follow
+    # nextPageToken until the search ends or a second match turns up.
+    files: list[dict] = []
+    page_token = None
+    while True:
+        result = await asyncio.to_thread(
+            drive_service.files()
+            .list(
+                q=query,
+                fields="nextPageToken, files(id)",
+                pageSize=2,
+                pageToken=page_token,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute
         )
-        .execute
-    )
-    files = result.get("files", [])
+        files.extend(result.get("files", []))
+        page_token = result.get("nextPageToken")
+        if len(files) > 1 or not page_token:
+            break
     if len(files) > 1:
         raise UserInputError(
             f"More than one '{pdf_filename}' in the folder; replace_existing "

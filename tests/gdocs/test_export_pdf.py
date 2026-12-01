@@ -71,6 +71,7 @@ def test_sheet_url_maps_page_setup():
             "page_numbers": False,
             "range": "A1:D29",
             "margins": {"top": 0.5, "left": 0.25},
+            "repeat_frozen_rows": False,
         },
     )
     assert url.startswith("https://docs.google.com/spreadsheets/d/S/export?")
@@ -95,7 +96,6 @@ def test_sheet_url_sends_only_given_options():
     assert _query(build_sheet_export_url("S", 0, None)) == {
         "format": "pdf",
         "gid": "0",
-        "fzr": "false",
     }
 
 
@@ -175,10 +175,11 @@ async def test_fetch_pdf_rejects_sign_in_page():
 
 
 @pytest.mark.asyncio
-async def test_fetch_pdf_retries_once_on_5xx():
+@pytest.mark.parametrize("status", [429, 501, 503])
+async def test_fetch_pdf_retries_once_on_429_and_5xx(status):
     request = httpx.Request("GET", "https://x")
     error = httpx.HTTPStatusError(
-        "boom", request=request, response=httpx.Response(503, request=request)
+        "boom", request=request, response=httpx.Response(status, request=request)
     )
     download = AsyncMock(side_effect=[error, PDF])
     with (
@@ -277,3 +278,23 @@ async def test_parameters_checked_against_file_type(mime, kwargs, message):
             document_id="X",
             **kwargs,
         )
+
+
+@pytest.mark.asyncio
+async def test_find_existing_pdf_follows_pages():
+    from gdocs.docs_pdf_export import find_existing_pdf
+
+    drive = MagicMock()
+    drive.files().list().execute.side_effect = [
+        {"files": [], "nextPageToken": "p2"},
+        {"files": [{"id": "A"}], "nextPageToken": "p3"},
+        {"files": [{"id": "B"}]},
+    ]
+    with pytest.raises(UserInputError, match="More than one"):
+        await find_existing_pdf(drive, "x.pdf", "F")
+
+    drive.files().list().execute.side_effect = [
+        {"files": [], "nextPageToken": "p2"},
+        {"files": [{"id": "A"}]},
+    ]
+    assert await find_existing_pdf(drive, "x.pdf", "F") == "A"
