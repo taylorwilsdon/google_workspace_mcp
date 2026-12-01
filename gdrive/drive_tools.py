@@ -630,7 +630,7 @@ async def get_drive_file_download_url(
                       For Sheets: supports 'csv', 'pdf', or 'xlsx' (default).
         return_base64: When True, also includes the file as standard base64 in the
             response, for clients that cannot reach the local path or download URL.
-            Ignored in stateless mode, where the file is already embedded. Capped at WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES (default 10 MiB).
+            Ignored in stateless mode without GCS file staging, where the file is already embedded. Capped at WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES (default 10 MiB).
 
     Returns:
         str: File metadata with either a local file path or download URL. In
