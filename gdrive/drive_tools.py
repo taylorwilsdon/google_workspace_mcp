@@ -793,7 +793,8 @@ async def get_drive_file_download_url(
             base64_lines = await asyncio.to_thread(
                 base64_block_for_file, tmp_path, get_stateless_inline_max_bytes()
             )
-        except Exception:
+        except BaseException:
+            # Includes cancellation: the temp file is not in storage yet.
             tmp_path.unlink(missing_ok=True)
             raise
 
