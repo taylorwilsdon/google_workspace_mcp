@@ -162,6 +162,8 @@ For parameters: [references/docs.md](references/docs.md)
 |------|------|
 | Read cell values | `read_sheet_values` |
 | Write/append/clear values | `modify_sheet_values` |
+| Append rows below existing data | `modify_sheet_values` (`append`) |
+| Clear several ranges at once | `modify_sheet_values` (`clear_ranges`) |
 | Insert smart chips | `modify_sheet_values` (`chips`) |
 | Copy/paste a range with formulas and formatting | `modify_sheet_values` (`source_range`) |
 | Load rows from a local CSV/TSV file into an existing sheet | `modify_sheet_values` (`file_path`) |
