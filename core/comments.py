@@ -423,6 +423,12 @@ async def _read_comments_impl(
 
         output.append("")  # Empty line between comments
 
+    if page_token:
+        output.append(
+            f"Showing the first {len(comments)} comments; more are available. "
+            "Increase max_comments to retrieve them."
+        )
+
     return "\n".join(output)
 
 

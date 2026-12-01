@@ -429,9 +429,23 @@ class TestReadCommentsImplPagination:
         )
 
         assert "Found 5 comments" in result
+        assert "Showing the first 5 comments; more are available" in result
         calls = mock_service.comments.return_value.list.call_args_list
         assert calls[0].kwargs["pageSize"] == 5  # min(100, 5)
         assert calls[1].kwargs["pageSize"] == 2  # min(100, 5-3)
+
+    @pytest.mark.asyncio
+    async def test_no_truncation_notice_when_all_returned(self):
+        """No notice when the last page was reached, even at exactly max_comments."""
+        comments = [_make_comment(f"c{i}") for i in range(5)]
+        mock_service = _mock_service_pages([(comments, None)])
+
+        result = await _read_comments_impl(
+            mock_service, "document", "doc1", max_comments=5
+        )
+
+        assert "Found 5 comments" in result
+        assert "more are available" not in result
 
 
 class TestCommentToolsFactory:
