@@ -1058,10 +1058,11 @@ async def test_list_script_processes():
 
 
 @pytest.mark.asyncio
-async def test_list_script_processes_shows_the_next_page_token():
+@pytest.mark.parametrize("processes", [[{"functionName": "myFunction"}], []])
+async def test_list_script_processes_shows_the_next_page_token(processes):
     mock_service = Mock()
     mock_service.processes().list().execute.return_value = {
-        "processes": [{"functionName": "myFunction"}],
+        "processes": processes,
         "nextPageToken": "page2",
     }
 
