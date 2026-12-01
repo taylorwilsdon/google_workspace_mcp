@@ -171,6 +171,13 @@ Check free/busy status for one or more calendars over a time interval.
 | calendar_ids | any | no | | Calendar IDs to query. Defaults to primary calendar if omitted |
 | group_expansion_max | integer | no | | Max members per group (max 100) |
 | calendar_expansion_max | integer | no | | Max calendars to query (max 50) |
+| suggest_duration_minutes | integer | no | | Meeting length; when set, appends up to `max_suggestions` slots free in every readable calendar (add attendee emails to `calendar_ids`) |
+| timezone | string | no | calendar time zone when suggesting, else UTC | IANA name; also applies to offset-free `time_min`/`time_max` |
+| working_hours_start | string | no | "09:00" | HH:MM, suggestions only |
+| working_hours_end | string | no | "18:00" | HH:MM, suggestions only |
+| include_weekends | boolean | no | false | Suggestions only |
+| slot_step_minutes | integer | no | 30 | Slot start granularity |
+| max_suggestions | integer | no | 10 | |
 
 ---
 

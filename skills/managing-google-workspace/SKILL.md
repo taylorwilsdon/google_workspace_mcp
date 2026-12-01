@@ -126,6 +126,7 @@ For parameters: [references/drive.md](references/drive.md)
 | Out of office (auto-decline) | `manage_out_of_office` |
 | Focus time (auto-decline, DND) | `manage_focus_time` |
 | Check availability | `query_freebusy` |
+| Suggest meeting slots | `query_freebusy` (`suggest_duration_minutes`) |
 
 For parameters: [references/calendar.md](references/calendar.md)
 
