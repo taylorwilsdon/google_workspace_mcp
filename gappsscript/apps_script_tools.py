@@ -917,28 +917,34 @@ async def _list_script_processes_impl(
     user_google_email: str,
     page_size: int = 50,
     script_id: Optional[str] = None,
+    page_token: Optional[str] = None,
 ) -> str:
     """Internal implementation for list_script_processes."""
     logger.info(
         f"[list_script_processes] Email: {user_google_email}, PageSize: {page_size}"
     )
 
+    request_params: dict[str, Any] = {"pageSize": page_size}
+    if page_token:
+        request_params["pageToken"] = page_token
+
     if script_id:
         # processes.list() has no top-level scriptId parameter; the
         # script-scoped endpoint takes it directly.
         response = await asyncio.to_thread(
             service.processes()
-            .listScriptProcesses(scriptId=script_id, pageSize=page_size)
+            .listScriptProcesses(scriptId=script_id, **request_params)
             .execute
         )
     else:
         response = await asyncio.to_thread(
-            service.processes().list(pageSize=page_size).execute
+            service.processes().list(**request_params).execute
         )
 
     processes = response.get("processes", [])
+    next_page_token = response.get("nextPageToken")
 
-    if not processes:
+    if not processes and not next_page_token:
         return "No recent script executions found."
 
     output = ["Recent script executions:", ""]
@@ -954,6 +960,9 @@ async def _list_script_processes_impl(
         output.append(f"   Started: {start_time}")
         output.append(f"   Duration: {duration}")
         output.append("")
+
+    if next_page_token:
+        output.append(f"Next page token: {next_page_token}")
 
     logger.info(f"[list_script_processes] Found {len(processes)} processes")
     return "\n".join(output)
@@ -1314,6 +1323,7 @@ async def get_script_activity(
     script_id: Optional[str] = None,
     page_size: int = 50,
     metrics_granularity: str = "DAILY",
+    page_token: Optional[str] = None,
 ) -> str:
     """
     Read execution activity for scripts: recent processes or aggregate metrics.
@@ -1322,7 +1332,8 @@ async def get_script_activity(
         - "processes": List recent execution processes. Without script_id, lists
           the user's own recent runs; with script_id, lists all processes for
           that script visible to the user (including runs by others). Optional
-          page_size.
+          page_size and page_token; the output ends with a "Next page token"
+          line when more results remain.
         - "metrics": Get aggregate execution metrics (active users, total and
           failed executions) for one script. Requires script_id; optional
           metrics_granularity ("DAILY" or "WEEKLY").
@@ -1335,6 +1346,8 @@ async def get_script_activity(
             processes).
         page_size: Number of results for processes (default: 50).
         metrics_granularity: Granularity for metrics - "DAILY" or "WEEKLY".
+        page_token: Token from a previous processes response's "Next page token"
+            line, to fetch the next page (processes only).
 
     Returns:
         str: Formatted process list or metrics data.
@@ -1342,7 +1355,7 @@ async def get_script_activity(
     action = action.lower().strip()
     if action == "processes":
         return await _list_script_processes_impl(
-            service, user_google_email, page_size, script_id
+            service, user_google_email, page_size, script_id, page_token
         )
     elif action == "metrics":
         if not script_id:

@@ -1091,6 +1091,29 @@ async def test_list_script_processes_against_discovery_schema(
 
 
 @pytest.mark.asyncio
+async def test_list_script_processes_pagination():
+    """A next-page token is surfaced and page_token is forwarded to the API."""
+    mock_service = Mock()
+    mock_service.processes().list().execute.return_value = {
+        "processes": [{"functionName": "myFunction"}],
+        "nextPageToken": "tok2",
+    }
+
+    result = await _list_script_processes_impl(
+        service=mock_service,
+        user_google_email="test@example.com",
+        page_size=1,
+        page_token="tok1",
+    )
+
+    assert "Next page token: tok2" in result
+    assert mock_service.processes().list.call_args.kwargs == {
+        "pageSize": 1,
+        "pageToken": "tok1",
+    }
+
+
+@pytest.mark.asyncio
 async def test_delete_script_project():
     """Test deleting a script project"""
     mock_service = Mock()

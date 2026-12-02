@@ -143,6 +143,7 @@ Read execution activity: recent processes or aggregate metrics.
 | action | string | yes | | `processes` or `metrics` |
 | script_id | string | for metrics | | Optional filter for `processes`; required for `metrics` |
 | page_size | integer | no | 50 | processes only |
+| page_token | string | no | | Token from a previous `processes` response's `Next page token` line (processes only) |
 | metrics_granularity | string | no | "DAILY" | `DAILY` or `WEEKLY` (metrics only) |
 
 ---
