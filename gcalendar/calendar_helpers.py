@@ -1321,3 +1321,136 @@ async def _manage_calendar_acl(
     if action == "update_sharing":
         return f"Updated sharing on calendar '{calendar_id}':\n{_format_acl_rule(rule)}"
     return f"Removed sharing rule '{rule_id}' from calendar '{calendar_id}'."
+
+
+def _parse_working_hour(value: str, param_name: str) -> datetime.time:
+    """Parse an HH:MM working-hours bound."""
+    try:
+        return datetime.time.fromisoformat(value.strip())
+    except (AttributeError, ValueError):
+        raise UserInputError(f"{param_name} must be HH:MM, got '{value}'.")
+
+
+def _ceil_to_slot_step(
+    moment: datetime.datetime, tz: datetime.tzinfo, step_minutes: int
+) -> datetime.datetime:
+    """Round moment up to the next multiple of step_minutes after local midnight."""
+    local = moment.astimezone(tz)
+    midnight = datetime.datetime.combine(local.date(), datetime.time(0), tzinfo=tz)
+    elapsed = (local - midnight).total_seconds() / 60
+    steps = -(-elapsed // step_minutes)
+    return midnight + datetime.timedelta(minutes=steps * step_minutes)
+
+
+def _parse_rfc3339(value: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def compute_free_slots(
+    busy_periods: List[tuple],
+    range_start: datetime.datetime,
+    range_end: datetime.datetime,
+    tz: datetime.tzinfo,
+    day_start: datetime.time,
+    day_end: datetime.time,
+    include_weekends: bool,
+    duration: datetime.timedelta,
+    step_minutes: int,
+    max_slots: int,
+) -> List[tuple]:
+    """Return non-overlapping (start, end) slots inside working hours that avoid busy_periods.
+
+    Slots start on step_minutes boundaries in tz, earliest first.
+    """
+    busy = sorted(busy_periods)
+    slots: List[tuple] = []
+    day = range_start.astimezone(tz).date()
+    last_day = range_end.astimezone(tz).date()
+    while day <= last_day and len(slots) < max_slots:
+        if include_weekends or day.weekday() < 5:
+            window_start = max(
+                datetime.datetime.combine(day, day_start, tzinfo=tz), range_start
+            )
+            window_end = min(
+                datetime.datetime.combine(day, day_end, tzinfo=tz), range_end
+            )
+            cursor = _ceil_to_slot_step(window_start, tz, step_minutes)
+            while cursor + duration <= window_end and len(slots) < max_slots:
+                slot_end = cursor + duration
+                blocking = next(
+                    (b for b in busy if b[0] < slot_end and b[1] > cursor), None
+                )
+                if blocking:
+                    cursor = _ceil_to_slot_step(blocking[1], tz, step_minutes)
+                    continue
+                slots.append((cursor, slot_end))
+                cursor = _ceil_to_slot_step(slot_end, tz, step_minutes)
+        day += datetime.timedelta(days=1)
+    return slots
+
+
+def format_slot_suggestions(
+    freebusy_result: Dict[str, Any],
+    time_min: str,
+    time_max: str,
+    timezone: str,
+    duration_minutes: int,
+    working_hours_start: str,
+    working_hours_end: str,
+    include_weekends: bool,
+    step_minutes: int,
+    max_suggestions: int,
+) -> List[str]:
+    """Format the free slots common to every readable calendar of a freebusy result."""
+    if duration_minutes <= 0 or step_minutes <= 0 or max_suggestions <= 0:
+        raise UserInputError(
+            "suggest_duration_minutes, slot_step_minutes and max_suggestions must be positive."
+        )
+    try:
+        tz = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise UserInputError(f"Unknown time zone '{timezone}'.")
+    day_start = _parse_working_hour(working_hours_start, "working_hours_start")
+    day_end = _parse_working_hour(working_hours_end, "working_hours_end")
+    if day_end <= day_start:
+        raise UserInputError("working_hours_end must be after working_hours_start.")
+
+    busy: List[tuple] = []
+    ignored: List[str] = []
+    for cal_id, cal_data in (freebusy_result.get("calendars") or {}).items():
+        if cal_data.get("errors"):
+            ignored.append(cal_id)
+            continue
+        busy.extend(
+            (_parse_rfc3339(p["start"]), _parse_rfc3339(p["end"]))
+            for p in cal_data.get("busy") or []
+        )
+
+    slots = compute_free_slots(
+        busy,
+        _parse_rfc3339(time_min),
+        _parse_rfc3339(time_max),
+        tz,
+        day_start,
+        day_end,
+        include_weekends,
+        datetime.timedelta(minutes=duration_minutes),
+        step_minutes,
+        max_suggestions,
+    )
+    days = "every day" if include_weekends else "weekdays"
+    lines = [
+        f"Suggested free {duration_minutes}-minute slots "
+        f"({working_hours_start}-{working_hours_end} {timezone}, {days}):"
+    ]
+    for start, end in slots:
+        local_start = start.astimezone(tz)
+        lines.append(
+            f"  - {local_start.strftime('%a %Y-%m-%d %H:%M')}-"
+            f"{end.astimezone(tz).strftime('%H:%M')} (start: {local_start.isoformat()})"
+        )
+    if not slots:
+        lines.append("  No free slot found.")
+    if ignored:
+        lines.append("  Ignored, free/busy not readable: " + ", ".join(sorted(ignored)))
+    return lines

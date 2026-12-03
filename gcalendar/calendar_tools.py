@@ -16,6 +16,7 @@ from googleapiclient.errors import HttpError
 from auth.service_decorator import require_google_service
 from core.utils import handle_http_errors, StringList, StringOrDictList, UserInputError
 from gcalendar.calendar_helpers import (
+    format_slot_suggestions,
     _apply_transparency_if_valid,
     _apply_visibility_if_valid,
     _build_attachment_entries,
@@ -2084,9 +2085,17 @@ async def query_freebusy(
     calendar_ids: Optional[StringList] = None,
     group_expansion_max: Optional[int] = None,
     calendar_expansion_max: Optional[int] = None,
+    suggest_duration_minutes: Optional[int] = None,
+    timezone: Optional[str] = None,
+    working_hours_start: str = "09:00",
+    working_hours_end: str = "18:00",
+    include_weekends: bool = False,
+    slot_step_minutes: int = 30,
+    max_suggestions: int = 10,
 ) -> str:
     """
-    Returns free/busy information for a set of calendars.
+    Returns free/busy information for a set of calendars, and optionally suggests
+    meeting slots that are free in all of them.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
@@ -2095,6 +2104,13 @@ async def query_freebusy(
         calendar_ids (Optional[List[str]]): List of calendar identifiers to query. If not provided, queries the primary calendar. Use 'primary' for the user's primary calendar or specific calendar IDs obtained from `list_calendars`.
         group_expansion_max (Optional[int]): Maximum number of calendar identifiers to be provided for a single group. Optional. An error is returned for a group with more members than this value. Maximum value is 100.
         calendar_expansion_max (Optional[int]): Maximum number of calendars for which FreeBusy information is to be provided. Optional. Maximum value is 50.
+        suggest_duration_minutes (Optional[int]): Meeting length in minutes. When set, the response ends with up to max_suggestions non-overlapping slots, earliest first, that are free in every readable calendar (add attendees' emails to calendar_ids) and fall within working hours. Calendars whose free/busy cannot be read are listed and ignored.
+        timezone (Optional[str]): IANA time zone (e.g. 'Europe/Paris') for working hours, suggested slots, and offset-free time_min/time_max. Defaults to the user's calendar time zone when suggesting slots, UTC otherwise.
+        working_hours_start (str): Earliest slot start, HH:MM. Defaults to '09:00'. Used only with suggest_duration_minutes.
+        working_hours_end (str): Latest slot end, HH:MM. Defaults to '18:00'. Used only with suggest_duration_minutes.
+        include_weekends (bool): Also suggest Saturday and Sunday slots. Defaults to False.
+        slot_step_minutes (int): Slots start on multiples of this many minutes after midnight. Defaults to 30.
+        max_suggestions (int): Maximum number of suggested slots. Defaults to 10.
 
     Returns:
         str: A formatted response showing free/busy information for each requested calendar, including busy time periods.
@@ -2103,9 +2119,15 @@ async def query_freebusy(
         f"[query_freebusy] Invoked. Email: '{user_google_email}', time_min: '{time_min}', time_max: '{time_max}'"
     )
 
+    if suggest_duration_minutes is not None and not timezone:
+        setting = await asyncio.to_thread(
+            lambda: service.settings().get(setting="timezone").execute()
+        )
+        timezone = setting.get("value") or "UTC"
+
     # Format time parameters
-    formatted_time_min = _correct_time_format_for_api(time_min, "time_min", None)
-    formatted_time_max = _correct_time_format_for_api(time_max, "time_max", None)
+    formatted_time_min = _correct_time_format_for_api(time_min, "time_min", timezone)
+    formatted_time_max = _correct_time_format_for_api(time_max, "time_max", timezone)
 
     # Default to primary calendar if no calendar IDs provided
     if not calendar_ids:
@@ -2173,6 +2195,22 @@ async def query_freebusy(
                 output_lines.append(f"    - {start} to {end}")
 
         output_lines.append("")
+
+    if suggest_duration_minutes is not None:
+        output_lines.extend(
+            format_slot_suggestions(
+                freebusy_result,
+                time_min_result,
+                time_max_result,
+                timezone,
+                suggest_duration_minutes,
+                working_hours_start,
+                working_hours_end,
+                include_weekends,
+                slot_step_minutes,
+                max_suggestions,
+            )
+        )
 
     result_text = "\n".join(output_lines)
     logger.info(
