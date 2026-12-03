@@ -35,6 +35,7 @@ from core.utils import (
 )
 from core.server import server
 from core.comments import create_comment_tools
+from gdocs.docs_comments import insert_anchored_comment
 
 # Import helper functions for document operations
 from gdocs.docs_helpers import (
@@ -1579,6 +1580,14 @@ async def batch_update_doc(
       insert_person    - required: email (str)
                          optional: index (int), end_of_segment, tab_id, segment_id
                          Inserts an @mention person smart chip.
+      create_dropdown_definition - required: title, options (2-50 choices)
+                        optional: dropdown_definition_id, tab_id
+                        Each choice: display_value; optional option_id, text_color,
+                        background_color (six-digit hex). IDs may be server-generated.
+      insert_dropdown  - required: dropdown_definition_id and one insertion location
+                        optional: selected_option_id (defaults to first option),
+                        tab_id, segment_id; supports semantic anchors.
+                        Definition and chip must be in the same tab.
       insert_date      - required: date (str, YYYY-MM-DD or ISO 8601 with a time zone)
                          optional: index (int), end_of_segment, tab_id, segment_id,
                          date_format, time_format, timezone
@@ -1713,6 +1722,11 @@ async def batch_update_doc(
             parts.append(
                 f" Revision: {revision_before or 'unknown'} -> "
                 f"{revision_after or 'unknown'}."
+            )
+
+        if metadata.get("dropdown_results"):
+            parts.append(
+                f"\nDropdown results: {json.dumps(metadata['dropdown_results'])}\n"
             )
 
         # Reporting what the edited range now looks like lets the caller confirm
@@ -2867,8 +2881,11 @@ async def get_doc_as_markdown(
             - "none": No comments included
         include_resolved: Whether to include resolved comments (default: False)
         suggestions_view_mode: How to render suggestions in the returned content:
-            - "DEFAULT_FOR_CURRENT_ACCESS": Default based on user's access level
-            - "SUGGESTIONS_INLINE": Suggested changes appear inline in the document
+            - "DEFAULT_FOR_CURRENT_ACCESS": SUGGESTIONS_INLINE with edit access,
+              PREVIEW_WITHOUT_SUGGESTIONS with view-only access
+            - "SUGGESTIONS_INLINE": Suggested changes appear inline, marked as
+              {++inserted text++} and {--deleted text--} with a legend at the top;
+              suggested text formatting is shown as if accepted
             - "PREVIEW_SUGGESTIONS_ACCEPTED": Preview as if all suggestions were accepted
             - "PREVIEW_WITHOUT_SUGGESTIONS": Preview as if all suggestions were rejected
         tab_id: Optional ID of a single tab to read (from inspect_doc_structure).
@@ -3274,7 +3291,9 @@ async def manage_doc_tab(
 
 
 # Create comment management tools for documents
-_comment_tools = create_comment_tools("document", "document_id")
+_comment_tools = create_comment_tools(
+    "document", "document_id", insert_anchored_comment=insert_anchored_comment
+)
 
 # Extract and register the functions
 list_document_comments = _comment_tools["list_comments"]
