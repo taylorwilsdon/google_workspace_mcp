@@ -7,6 +7,8 @@ import logging
 import os
 import posixpath
 import re
+import stat
+import sys
 import tempfile
 import urllib.parse
 import zipfile
@@ -16,7 +18,21 @@ import functools
 import inspect
 
 from pathlib import Path
-from typing import Annotated, Any, List, NamedTuple, Optional, TypeGuard, Union
+from typing import (
+    Annotated,
+    Any,
+    BinaryIO,
+    List,
+    NamedTuple,
+    Optional,
+    TypeGuard,
+    Union,
+)
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from pydantic import BeforeValidator
 from defusedxml import DefusedXmlException, ElementTree as ET
@@ -95,6 +111,10 @@ class UserInputError(Exception):
     """Raised for user-facing input/validation errors that shouldn't be retried."""
 
     pass
+
+
+class NotARegularFileError(OSError):
+    """Raised when a validated local path is not a regular file."""
 
 
 _PATH_SEGMENT_PATTERN = re.compile(r"(?!\.+\Z)[A-Za-z0-9._-]+")
@@ -325,6 +345,11 @@ def validate_file_path(file_path: str) -> Path:
         )
         raise FileNotFoundError(f"Path does not exist: {resolved}.{hint}")
 
+    return _check_resolved_path(resolved)
+
+
+def _check_resolved_path(resolved: Path, on_disk: bool = False) -> Path:
+    """Return ``resolved`` if the local file policy allows it, else raise ValueError."""
     # Block sensitive file patterns regardless of allowlist
     resolved_str = str(resolved)
     file_name = resolved.name.lower()
@@ -412,7 +437,7 @@ def validate_file_path(file_path: str) -> Path:
 
     for allowed in allowed_dirs:
         try:
-            resolved.relative_to(allowed)
+            resolved.relative_to(_on_disk_dir(allowed) if on_disk else allowed)
             return resolved
         except ValueError:
             continue
@@ -422,6 +447,54 @@ def validate_file_path(file_path: str) -> Path:
         f"path is outside permitted directories ({', '.join(str(d) for d in allowed_dirs)}). "
         "Set ALLOWED_FILE_DIRS to adjust."
     )
+
+
+_VALIDATED_OPEN_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_DESCRIPTOR_PATHS = hasattr(fcntl, "F_GETPATH") or sys.platform.startswith("linux")
+
+
+def _descriptor_path(fd: int) -> str:
+    """Return the real path of an open descriptor, raising OSError if unknown."""
+    if hasattr(fcntl, "F_GETPATH"):
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def _on_disk_dir(directory: Path) -> Path:
+    """Return ``directory`` spelled as the filesystem stores it."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return directory
+    try:
+        return Path(_descriptor_path(fd))
+    finally:
+        os.close(fd)
+
+
+def _open_validated(path: str, flags: int) -> int:
+    """Opener that re-runs the local file policy on the file actually opened."""
+    try:
+        fd = os.open(path, flags | _VALIDATED_OPEN_FLAGS)
+    except PermissionError:
+        # Windows cannot open a directory, so it never reaches the fstat check.
+        if os.path.isdir(path):
+            raise NotARegularFileError(f"Path is not a file: {path}") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotARegularFileError(f"Path is not a file: {path}")
+        if _DESCRIPTOR_PATHS:
+            _check_resolved_path(Path(_descriptor_path(fd)), on_disk=True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_validated_file(file_path: str) -> BinaryIO:
+    """Open a validated path for binary reading; ``name`` is its resolved path."""
+    return open(str(validate_file_path(file_path)), "rb", opener=_open_validated)
 
 
 def check_credentials_directory_permissions(credentials_dir: str = None) -> None:

@@ -1,3 +1,5 @@
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +44,29 @@ def _patch_common_decorator_state(monkeypatch):
     monkeypatch.setattr(
         service_decorator, "_detect_oauth_version", lambda *args, **kwargs: False
     )
+
+
+@pytest.fixture
+def no_automatic_gc():
+    gc.disable()
+    yield
+    gc.enable()
+
+
+def _authenticate_cyclic_services(monkeypatch) -> list[weakref.ref]:
+    """Authenticate with self-referencing services; return weak references to them."""
+    refs = []
+
+    async def fake_authenticate_service(*args, **kwargs):
+        service = _FakeService("cyclic", [])
+        service.cycle = service
+        refs.append(weakref.ref(service))
+        return service, "user@example.com"
+
+    monkeypatch.setattr(
+        service_decorator, "_authenticate_service", fake_authenticate_service
+    )
+    return refs
 
 
 @pytest.mark.asyncio
@@ -220,3 +245,46 @@ async def test_require_multiple_services_collects_after_partial_auth_failure(
     _pooled(events)
 
     assert events == ["close:drive", "collect"]
+
+
+@pytest.mark.asyncio
+async def test_require_google_service_frees_client_before_returning(
+    monkeypatch, no_automatic_gc
+):
+    _patch_common_decorator_state(monkeypatch)
+    refs = _authenticate_cyclic_services(monkeypatch)
+
+    @service_decorator.require_google_service("gmail", "gmail_read")
+    async def sample_tool(service, user_google_email: str):
+        return "ok"
+
+    assert await sample_tool(user_google_email="user@example.com") == "ok"
+    assert [ref() for ref in refs] == [None]
+
+
+@pytest.mark.asyncio
+async def test_require_multiple_services_frees_clients_before_returning(
+    monkeypatch, no_automatic_gc
+):
+    _patch_common_decorator_state(monkeypatch)
+    refs = _authenticate_cyclic_services(monkeypatch)
+
+    @service_decorator.require_multiple_services(
+        [
+            {
+                "service_type": "drive",
+                "scopes": "drive_read",
+                "param_name": "drive_service",
+            },
+            {
+                "service_type": "docs",
+                "scopes": "docs_read",
+                "param_name": "docs_service",
+            },
+        ]
+    )
+    async def sample_tool(drive_service, docs_service, user_google_email: str):
+        return "ok"
+
+    assert await sample_tool(user_google_email="user@example.com") == "ok"
+    assert [ref() for ref in refs] == [None, None]

@@ -3,9 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastmcp import Client
+from fastmcp.exceptions import NotFoundError, ToolError
 
 import auth.service_decorator as service_decorator
 import core.server as server_module
+from core.camel_case_middleware import CamelCaseArgumentsMiddleware
 from core.server import SecureFastMCP
 
 
@@ -106,6 +109,90 @@ async def test_call_tool_injects_default_email_before_validation(monkeypatch):
     result = await server.call_tool("echo_email", None)
 
     assert _result_text(result) == "configured@example.com"
+
+
+def _legacy_server(monkeypatch: pytest.MonkeyPatch) -> SecureFastMCP:
+    """Build a legacy-mode server with a configured default and two sample tools."""
+    monkeypatch.setattr(server_module, "USER_GOOGLE_EMAIL", "configured@example.com")
+    monkeypatch.setattr(server_module, "is_oauth21_enabled", lambda: False)
+    monkeypatch.setattr(server_module, "is_trust_gateway_identity", lambda: False)
+
+    server = SecureFastMCP(name="test_server")
+    server.add_middleware(CamelCaseArgumentsMiddleware())
+
+    def echo_email(user_google_email: str) -> str:
+        """Echo the email.
+
+        Args:
+            user_google_email (str): The user's Google email address. Required.
+        """
+        return user_google_email
+
+    def echo_query(query: str) -> str:
+        return query
+
+    server.tool()(echo_email)
+    server.tool()(echo_query)
+    return server
+
+
+@pytest.mark.asyncio
+async def test_call_tool_skips_default_for_tool_without_email_parameter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with Client(_legacy_server(monkeypatch)) as client:
+        result = await client.call_tool("echo_query", {"query": "hello"})
+
+    assert _result_text(result) == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["userGoogleEmail", "UserGoogleEmail"])
+async def test_call_tool_keeps_camel_case_email(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    async with Client(_legacy_server(monkeypatch)) as client:
+        result = await client.call_tool("echo_email", {key: "sent@example.com"})
+
+    assert _result_text(result) == "sent@example.com"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_keeps_explicit_different_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with Client(_legacy_server(monkeypatch)) as client:
+        result = await client.call_tool(
+            "echo_email", {"user_google_email": "other@example.com"}
+        )
+
+    assert _result_text(result) == "other@example.com"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_unknown_tool_raises_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _legacy_server(monkeypatch)
+
+    with pytest.raises(NotFoundError, match="Unknown tool: 'missing_tool'"):
+        await server.call_tool("missing_tool", {})
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="Unknown tool: 'missing_tool'"):
+            await client.call_tool("missing_tool", {})
+
+
+@pytest.mark.asyncio
+async def test_list_tools_describes_configured_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with Client(_legacy_server(monkeypatch)) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+
+    schema = tools["echo_email"].input_schema["properties"]["user_google_email"]
+    assert "configured@example.com" in schema["description"]
+    assert "Required" not in schema["description"]
 
 
 @pytest.mark.asyncio
