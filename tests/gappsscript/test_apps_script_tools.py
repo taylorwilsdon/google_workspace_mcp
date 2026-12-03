@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import get_type_hints
+from typing import Any, Dict, List, Optional, get_type_hints
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
@@ -1059,7 +1059,9 @@ async def test_list_script_processes():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("processes", [[{"functionName": "myFunction"}], []])
-async def test_list_script_processes_shows_the_next_page_token(processes):
+async def test_list_script_processes_shows_the_next_page_token(
+    processes: List[Dict[str, Any]],
+) -> None:
     mock_service = Mock()
     mock_service.processes().list().execute.return_value = {
         "processes": processes,
@@ -1094,8 +1096,11 @@ async def test_list_script_processes_shows_the_next_page_token(processes):
     ],
 )
 async def test_list_script_processes_against_discovery_schema(
-    script_id, page_token, expected_path, expected_query
-):
+    script_id: Optional[str],
+    page_token: Optional[str],
+    expected_path: str,
+    expected_query: str,
+) -> None:
     """Build the service from the real Script API v1 discovery document so an
     invalid kwarg raises TypeError here, which a Mock service would accept."""
     fixture_path = os.path.join(
