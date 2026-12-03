@@ -2,6 +2,7 @@
 
 import sys
 import os
+from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
@@ -611,7 +612,7 @@ class TestTables:
         assert "| Alice | 30 |" in md
 
 
-def _numbered_list_doc(items):
+def _numbered_list_doc(items: list[tuple[str, int]]) -> dict[str, Any]:
     """Build a doc with one numbered list from (text, nesting level) pairs."""
     content = [{"sectionBreak": {"sectionStyle": {}}}]
     for text, level in items:
@@ -649,7 +650,7 @@ class TestLists:
         assert "- Item one" in md
         assert "- Item two" in md
 
-    def test_nested_numbering_restarts_under_each_parent(self):
+    def test_nested_numbering_restarts_under_each_parent(self) -> None:
         doc = _numbered_list_doc(
             [
                 ("First step", 0),
@@ -672,6 +673,14 @@ class TestLists:
             "   2. Detail D\n"
             "      1. Sub detail\n"
         )
+
+    def test_other_list_item_does_not_restart_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("First step", 0), ("Detail A", 1), ("Other list", 0), ("Detail B", 1)]
+        )
+        doc["lists"]["kix.num002"] = doc["lists"]["kix.num001"]
+        doc["body"]["content"][3]["paragraph"]["bullet"]["listId"] = "kix.num002"
+        assert "   2. Detail B\n" in convert_doc_to_markdown(doc)
 
 
 CHECKLIST_DOC = {
