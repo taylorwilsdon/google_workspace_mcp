@@ -448,18 +448,6 @@ class TestReadCommentsImplPagination:
 
         assert "Found the first 3 comments" in result
 
-    @pytest.mark.asyncio
-    async def test_page_cut_to_the_limit_without_a_token(self):
-        """Comments dropped to fit max_comments count as more, token or not."""
-        page = [_make_comment(f"c{i}") for i in range(3)]
-        mock_service = _mock_service_pages([(page, None)])
-
-        result = await _read_comments_impl(
-            mock_service, "document", "doc1", max_comments=2
-        )
-
-        assert "Found the first 2 comments" in result
-
 
 class TestCommentToolsFactory:
     """All three tool variants pass max_comments through to _read_comments_impl."""

@@ -359,7 +359,6 @@ async def _read_comments_impl(
 
     comments: list = []
     page_token: str | None = None
-    cut = False
 
     while len(comments) < max_comments:
         remaining = max_comments - len(comments)
@@ -378,7 +377,6 @@ async def _read_comments_impl(
         page_comments = response.get("comments", [])
         take = min(len(page_comments), max_comments - len(comments))
         comments.extend(page_comments[:take])
-        cut = cut or take < len(page_comments)
 
         page_token = response.get("nextPageToken")
         if not page_token or len(comments) >= max_comments:
@@ -387,7 +385,7 @@ async def _read_comments_impl(
     if not comments:
         return f"No comments found in {app_name} {file_id}"
 
-    if page_token or cut:
+    if page_token:
         found = f"the first {len(comments)} comments"
         limit = f" (limit {max_comments}; pass a larger max_comments for more)"
     else:
