@@ -113,7 +113,7 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | bcc | string | no | | |
 | from_name | string | no | | Display name, e.g. "John Doe" |
 | from_email | string | no | | Send As alias (must be configured in Gmail settings) |
-| thread_id | string | no | | Thread ID for replies; defaults to its latest non-draft, non-trash message with an RFC `Message-ID` |
+| thread_id | string | no | | Thread ID for replies; defaults to its latest non-draft message outside Trash and Spam with an RFC `Message-ID` |
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit to reply to the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
@@ -143,7 +143,7 @@ Create a draft. Same capabilities as send (including forwards and reply_all).
 | bcc | string | no | | |
 | from_name | string | no | | Display name |
 | from_email | string | no | Gmail default | Send As alias; when omitted, resolves `isDefault`, then `isPrimary`, then the first Send-As entry, and finally the authenticated email if no usable entry is available |
-| thread_id | string | no | | For reply drafts; defaults to its latest non-draft, non-trash message with an RFC `Message-ID` |
+| thread_id | string | no | | For reply drafts; defaults to its latest non-draft message outside Trash and Spam with an RFC `Message-ID` |
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit for the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
 | attachments | array | no | | Same format as send |
@@ -252,7 +252,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 
 ### Threading and Replies
 - Every search result returns both a `message_id` and a `thread_id`. Use the thread_id to read the full conversation.
-- For a normal reply, pass `thread_id` and omit `in_reply_to` and `references`. The server targets the latest non-draft, non-trash message with an RFC `Message-ID` and derives both RFC reply headers through it.
+- For a normal reply, pass `thread_id` and omit `in_reply_to` and `references`. The server targets the latest non-draft message outside Trash and Spam with an RFC `Message-ID` and derives both RFC reply headers through it. When every message in the thread is in Trash or Spam there is nothing to reply to (as in Gmail web), so the call fails; restore a message or pass its `Message-ID` as `in_reply_to`.
 - Set `in_reply_to` only when deliberately replying to a specific older message. Use that message's RFC `Message-ID` header, not its Gmail API message ID; `references` can still be omitted and derived automatically.
 - Keep the subject consistent with the thread, normally prefixed with `Re: `.
 
