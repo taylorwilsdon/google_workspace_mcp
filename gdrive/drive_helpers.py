@@ -1736,3 +1736,16 @@ async def _import_with_conversion(
 
     logger.info(f"[{tool_name}] Success. Link: {link}")
     return confirmation
+
+
+def base64_block_for_file(path: Path, max_bytes: int) -> List[str]:
+    """The file as standard base64 result lines, or a note if over max_bytes."""
+    size = path.stat().st_size
+    if size > max_bytes:
+        return [
+            f"\n⚠️ Base64 content omitted: {size} bytes is over the "
+            f"{max_bytes}-byte inline limit (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, "
+            "or WORKSPACE_MCP_MAX_FILE_BYTES if lower)."
+        ]
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return [f"\n📦 Base64 content ({len(encoded)} chars, standard base64):", encoded]

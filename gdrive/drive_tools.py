@@ -92,6 +92,7 @@ from gdrive.drive_helpers import (
     _splice_content,
     _stream_url_with_validation,
     _use_resumable_upload,
+    base64_block_for_file,
     build_drive_list_params,
     check_public_link_permission,
     flag_incomplete_search,
@@ -600,6 +601,7 @@ async def get_drive_file_download_url(
     user_google_email: str,
     file_id: str,
     export_format: Optional[str] = None,
+    return_base64: bool = False,
 ) -> str:
     """
     Downloads a Google Drive file and saves it to local disk.
@@ -626,6 +628,10 @@ async def get_drive_file_download_url(
                       If not specified, uses sensible defaults (PDF for Docs/Slides, XLSX for Sheets,
                       PNG for Drawings).
                       For Sheets: supports 'csv', 'pdf', or 'xlsx' (default).
+        return_base64: Also return the file as standard base64, up to
+            WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, for clients that cannot reach
+            the path or URL. Ignored in stateless mode without file storage, which
+            already embeds the file.
 
     Returns:
         str: File metadata with either a local file path or download URL. In
@@ -634,7 +640,7 @@ async def get_drive_file_download_url(
         schema is unchanged.
     """
     logger.info(
-        f"[get_drive_file_download_url] Invoked. File ID: '{file_id}', Export format: {export_format}"
+        f"[get_drive_file_download_url] Invoked. File ID: '{file_id}', Export format: {export_format}, return_base64: {return_base64}"
     )
 
     # Resolve shortcuts and get file metadata
@@ -730,8 +736,8 @@ async def get_drive_file_download_url(
             file_name, file_id, declared_size, output_mime_type, inline_max_bytes
         )
 
-    # Stream the download straight to disk. Outside the capped stateless inline
-    # return, the payload is never held in memory as a whole.
+    # Stream the download straight to disk. Outside the capped inline returns
+    # (stateless, return_base64), the payload is never held in memory as a whole.
     tmp_path = await _download_file_to_temp(service, file_id, export_mime_type)
     size_bytes = tmp_path.stat().st_size
     size_kb = size_bytes / 1024 if size_bytes else 0
@@ -779,6 +785,16 @@ async def get_drive_file_download_url(
             structured_content={"result": summary},
         )
 
+    base64_lines: list[str] = []
+    if return_base64:
+        try:
+            base64_lines = await asyncio.to_thread(
+                base64_block_for_file, tmp_path, get_stateless_inline_max_bytes()
+            )
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     # Move the download into attachment storage and return its path/URL
     try:
         storage = get_attachment_storage()
@@ -814,6 +830,7 @@ async def get_drive_file_download_url(
             result_lines.append(
                 f"\nNote: Google native file exported to {output_mime_type} format."
             )
+        result_lines.extend(base64_lines)
 
         logger.info(
             f"[get_drive_file_download_url] Successfully saved {size_kb:.1f} KB file to {result.path}"
