@@ -1738,21 +1738,14 @@ async def _import_with_conversion(
     return confirmation
 
 
-def base64_content_block(data: bytes) -> List[str]:
-    """Result lines carrying ``data`` as standard base64, labeled like Gmail's."""
-    encoded = base64.b64encode(data).decode("ascii")
-    return [f"\n📦 Base64 content ({len(encoded)} chars, standard base64):", encoded]
-
-
 def base64_block_for_file(path: Path, max_bytes: int) -> List[str]:
-    """``base64_content_block`` for a downloaded file, or a note when it is too big.
-
-    ``max_bytes`` 0 means nothing is inlined.
-    """
+    """The file as standard base64 result lines, or a note if over max_bytes."""
     size = path.stat().st_size
     if size > max_bytes:
         return [
             f"\n⚠️ Base64 content omitted: {size} bytes is over the "
-            f"{max_bytes}-byte inline limit (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES)."
+            f"{max_bytes}-byte inline limit (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, "
+            "or WORKSPACE_MCP_MAX_FILE_BYTES if lower)."
         ]
-    return base64_content_block(path.read_bytes())
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return [f"\n📦 Base64 content ({len(encoded)} chars, standard base64):", encoded]

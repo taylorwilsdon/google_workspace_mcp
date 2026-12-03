@@ -66,7 +66,6 @@ from core.server import server
 from core.telemetry import record_degraded_failure
 from core.config import get_transport_mode
 from gdrive.drive_helpers import (
-    base64_block_for_file,
     DRIVE_QUERY_PATTERNS,
     FOLDER_MIME_TYPE,
     GOOGLE_APPS_MIME_PREFIX,
@@ -93,6 +92,7 @@ from gdrive.drive_helpers import (
     _splice_content,
     _stream_url_with_validation,
     _use_resumable_upload,
+    base64_block_for_file,
     build_drive_list_params,
     check_public_link_permission,
     flag_incomplete_search,
@@ -628,9 +628,10 @@ async def get_drive_file_download_url(
                       If not specified, uses sensible defaults (PDF for Docs/Slides, XLSX for Sheets,
                       PNG for Drawings).
                       For Sheets: supports 'csv', 'pdf', or 'xlsx' (default).
-        return_base64: When True, also includes the file as standard base64 in the
-            response, for clients that cannot reach the local path or download URL.
-            Ignored in stateless mode without GCS file staging, where the file is already embedded. Capped at WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES (default 10 MiB).
+        return_base64: Also return the file as standard base64, up to
+            WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, for clients that cannot reach
+            the path or URL. Ignored in stateless mode without file storage, which
+            already embeds the file.
 
     Returns:
         str: File metadata with either a local file path or download URL. In
@@ -735,8 +736,8 @@ async def get_drive_file_download_url(
             file_name, file_id, declared_size, output_mime_type, inline_max_bytes
         )
 
-    # Stream the download straight to disk. Outside the capped stateless inline
-    # return, the payload is never held in memory as a whole.
+    # Stream the download straight to disk. Outside the capped inline returns
+    # (stateless, return_base64), the payload is never held in memory as a whole.
     tmp_path = await _download_file_to_temp(service, file_id, export_mime_type)
     size_bytes = tmp_path.stat().st_size
     size_kb = size_bytes / 1024 if size_bytes else 0
@@ -791,7 +792,6 @@ async def get_drive_file_download_url(
                 base64_block_for_file, tmp_path, get_stateless_inline_max_bytes()
             )
         except BaseException:
-            # Includes cancellation: the temp file is not in storage yet.
             tmp_path.unlink(missing_ok=True)
             raise
 

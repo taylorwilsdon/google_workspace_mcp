@@ -407,10 +407,15 @@ async def test_download_url_return_base64_includes_standard_base64(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit, inlined", [("11", True), ("10", False)])
 async def test_download_url_return_base64_respects_inline_limit(
-    mock_resolve: Mock, storage: AttachmentStorage, monkeypatch: pytest.MonkeyPatch
+    mock_resolve: Mock,
+    storage: AttachmentStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+    inlined: bool,
 ) -> None:
-    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", "4")
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", limit)
     mock_service = Mock()
     mock_service.files().get_media.return_value = "req"
 
@@ -427,7 +432,10 @@ async def test_download_url_return_base64_respects_inline_limit(
         )
 
     assert "Saved to:" in result
-    assert "Base64 content omitted: 11 bytes is over the 4-byte inline limit" in result
+    assert ("standard base64" in result) is inlined
+    assert (
+        "Base64 content omitted: 11 bytes is over the 10-byte" in result
+    ) is not inlined
 
 
 @pytest.mark.asyncio
@@ -478,3 +486,26 @@ async def test_download_url_return_base64_removes_temp_file_on_cancel(
             )
 
     assert not downloaded.exists()
+
+
+@pytest.mark.asyncio
+async def test_download_url_return_base64_skipped_in_stateless_mode(
+    mock_resolve: Mock,
+) -> None:
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=True),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+            return_base64=True,
+        )
+
+    text, resource = result.content
+    assert "standard base64" not in text.text
+    assert base64.b64decode(resource.resource.blob) == b"video-bytes"
