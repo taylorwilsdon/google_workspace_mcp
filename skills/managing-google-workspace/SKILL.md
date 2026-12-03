@@ -145,7 +145,7 @@ For parameters: [references/calendar.md](references/calendar.md)
 | Update paragraph styles | `update_paragraph_style` |
 | Find and replace | `find_and_replace_doc` |
 | Inspect structure | `inspect_doc_structure` |
-| Batch update (multiple ops) | `batch_update_doc` |
+| Batch update (multiple ops, native status dropdowns) | `batch_update_doc` |
 | Headers/footers | `update_doc_headers_footers` |
 | Manage tabs | `manage_doc_tab` |
 | Export to PDF | `export_doc_to_pdf` |
@@ -228,7 +228,7 @@ For parameters: [references/tasks.md](references/tasks.md)
 |------|------|
 | Search contacts | `search_contacts` |
 | Get contact | `get_contact` |
-| Manage contact (CRUD) | `manage_contact` |
+| Manage contact (CRUD, set/remove photo) | `manage_contact` |
 | Batch manage contacts | `manage_contacts_batch` |
 | List contact groups | `list_contact_groups` |
 | Get contact group | `get_contact_group` |
