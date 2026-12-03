@@ -1321,3 +1321,34 @@ async def _manage_calendar_acl(
     if action == "update_sharing":
         return f"Updated sharing on calendar '{calendar_id}':\n{_format_acl_rule(rule)}"
     return f"Removed sharing rule '{rule_id}' from calendar '{calendar_id}'."
+
+
+EVENT_TYPES = (
+    "default",
+    "birthday",
+    "focusTime",
+    "fromGmail",
+    "outOfOffice",
+    "workingLocation",
+)
+
+
+def _apply_event_list_order_and_types(
+    request_params: Dict[str, Any],
+    single_events: bool,
+    order_by: Optional[str],
+    event_types: Optional[List[str]],
+) -> None:
+    """Set orderBy and eventTypes on an events.list request.
+
+    Without order_by, expanded results keep the historical startTime order.
+    The Calendar API only accepts orderBy=startTime when singleEvents is true.
+    """
+    if order_by == "startTime" and not single_events:
+        raise UserInputError("order_by='startTime' requires single_events=True.")
+    if order_by:
+        request_params["orderBy"] = order_by
+    elif single_events:
+        request_params["orderBy"] = "startTime"
+    if event_types:
+        request_params["eventTypes"] = list(dict.fromkeys(event_types))
