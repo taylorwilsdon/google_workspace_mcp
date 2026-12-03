@@ -23,7 +23,12 @@ from googleapiclient.errors import HttpError
 from googleapiclient.schema import Schemas
 import httplib2
 import google_auth_httplib2
-from auth.scopes import SCOPES, get_current_scopes, has_required_scopes  # noqa
+from auth.scopes import (  # noqa
+    SCOPES,
+    get_current_scopes,
+    get_disallowed_scopes,
+    has_required_scopes,
+)
 from auth.client_secrets import get_client_secrets_path, load_client_secrets_file
 from auth.oauth21_session_store import get_oauth21_session_store
 from auth.credential_store import CredentialStore, get_credential_store
@@ -884,6 +889,17 @@ async def handle_auth_callback(
                 quota_project_id=getattr(credentials, "quota_project_id", None),
             )
 
+        # Safeguard: the flow requests only the allowed scopes, but if Google ever
+        # returns more, storing the token would let --read-only/--permissions write.
+        disallowed_scopes = get_disallowed_scopes(credentials.scopes)
+        if disallowed_scopes:
+            raise GoogleAuthenticationError(
+                "Google granted scopes that the current --read-only/--permissions "
+                f"mode does not allow: {', '.join(disallowed_scopes)}. Remove this "
+                "app's access at https://myaccount.google.com/permissions, then "
+                "authenticate again."
+            )
+
         # Get user info to determine user_id (using email here)
         user_info = await asyncio.to_thread(get_user_info, credentials)
         if not user_info or "email" not in user_info:
@@ -1035,6 +1051,19 @@ async def handle_auth_callback(
         raise  # Re-raise for the caller
 
 
+def _carries_disallowed_scopes(credentials: Credentials) -> bool:
+    """Log and report stored scopes that --read-only/--permissions mode rejects."""
+    disallowed_scopes = get_disallowed_scopes(credentials.scopes)
+    if disallowed_scopes:
+        logger.warning(
+            "[get_credentials] Stored credentials carry scopes the current "
+            "--read-only/--permissions mode does not allow: %s. "
+            "Re-authentication needed.",
+            disallowed_scopes,
+        )
+    return bool(disallowed_scopes)
+
+
 def get_credentials(
     user_google_email: Optional[str],  # Can be None if relying on session_id
     required_scopes: List[str],
@@ -1141,6 +1170,9 @@ def get_credentials(
                         logger.warning(
                             f"[get_credentials] OAuth 2.1 credentials lack required scopes. Need: {required_scopes}, Have: {credentials.scopes}"
                         )
+                        return None
+
+                    if _carries_disallowed_scopes(credentials):
                         return None
 
                     if credentials.valid:
@@ -1349,6 +1381,9 @@ def get_credentials(
             f"[get_credentials] Credentials lack required scopes. Need: {required_scopes}, Have: {credentials.scopes}. User: '{user_google_email}', Session: '{session_id}'"
         )
         return None  # Re-authentication needed for scopes
+
+    if _carries_disallowed_scopes(credentials):
+        return None  # Re-authentication requests only the allowed scopes
 
     logger.debug(
         f"[get_credentials] Credentials have sufficient scopes. User: '{user_google_email}', Session: '{session_id}'"
