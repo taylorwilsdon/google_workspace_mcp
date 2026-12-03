@@ -234,14 +234,21 @@ Set or update header/footer content.
 | header_footer_type | string | no | DEFAULT | `DEFAULT`, `FIRST_PAGE_ONLY`, or `EVEN_PAGE` |
 
 ### export_doc_to_pdf
-Export a Google Doc to PDF and save it to Drive.
+Export a Google Doc or Google Sheet to PDF and save it to Drive: the whole file, one Doc tab, or one sheet with page setup.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
 | user_google_email | string | yes | | |
-| document_id | string | yes | | |
-| pdf_filename | string | no | (original name + "_PDF") | PDF file name |
+| document_id | string | yes | | Google Doc or Google Sheet ID |
+| pdf_filename | string | no | (original name + "_PDF", or "name - tab/sheet") | PDF file name |
 | folder_id | string | no | (root) | Destination folder ID |
+| tab_id | string | no | | Docs only: export one tab; IDs from `inspect_doc_structure` |
+| sheet_name | string | no | | Sheets only: export one sheet by name |
+| gid | integer | no | | Sheets only: export one sheet by ID, instead of `sheet_name` |
+| page_setup | object | no | (Google defaults) | Sheets only: `size`, `portrait`, `fit` (`width`/`height`/`page`/`none`), `gridlines`, `sheet_names`, `print_title`, `page_numbers`, `range` (A1), `margins` (inches: `top`/`bottom`/`left`/`right`), `repeat_frozen_rows` |
+| replace_existing | boolean | no | false | Overwrite a same-named PDF in the folder instead of adding a duplicate |
+
+Tab, sheet and page-setup exports use Google's undocumented `docs.google.com` export URLs; a response that is not a PDF is reported as an error.
 
 ---
 
