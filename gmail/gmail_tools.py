@@ -72,6 +72,7 @@ from gmail.gmail_helpers import (
     _analyze_thread_ownership_impl,
     _build_forward_content,
     _build_web_compose_raw,
+    _clean_gmail_snippet,
     _derive_reply_all_recipients,
     _derive_reply_headers,
     _derive_web_bodies,
@@ -1629,10 +1630,12 @@ async def _fetch_search_result_headers(
 
 
 def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
-    """Return a metadata fetch's headers, plus its label IDs under ``Labels`` if any."""
+    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if any."""
     metadata = _extract_headers(message.get("payload") or {}, GMAIL_METADATA_HEADERS)
     if label_ids := message.get("labelIds"):
         metadata["Labels"] = ", ".join(label_ids)
+    if snippet := _clean_gmail_snippet(message.get("snippet")):
+        metadata["Snippet"] = snippet
     return metadata
 
 
@@ -1705,6 +1708,8 @@ def _format_gmail_results_plain(
                 )
                 if headers.get("Labels"):
                     lines.append(f"     Labels: {headers['Labels']}")
+                if headers.get("Snippet"):
+                    lines.append(f"     Snippet: {headers['Snippet']}")
 
         lines.extend(
             [
@@ -1765,14 +1770,14 @@ async def search_gmail_messages(
         page_size (int): The maximum number of messages to return. Defaults to 10.
         page_token (Optional[str]): Token for retrieving the next page of results. Use the next_page_token from a previous response.
         include_headers (bool): If True, also fetch each message's metadata and include
-            Subject, From, Date and label IDs (e.g. DRAFT, SENT) per result. Costs one
-            metadata get per result, grouped into HTTP batches of up to 10, plus retries
-            for transient failures.
+            Subject, From, Date, label IDs (e.g. DRAFT, SENT) and Gmail's short preview
+            text (Snippet) per result. Costs one metadata get per result, grouped into
+            HTTP batches of up to 10, plus retries for transient failures.
             Defaults to False (output unchanged from prior versions).
 
     Returns:
         str: LLM-friendly structured results with Message IDs, Thread IDs, and clickable Gmail web interface URLs for each found message.
-        With include_headers=True, each result also includes Subject, From, Date and Labels.
+        With include_headers=True, each result also includes Subject, From, Date, Labels and Snippet.
         Includes pagination token if more results are available.
     """
     logger.info(
