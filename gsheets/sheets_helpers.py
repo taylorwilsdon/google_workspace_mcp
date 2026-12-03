@@ -2234,3 +2234,45 @@ async def _insert_cell_comment(
             f"Sheets API did not return a comment ID for {cell}; check list_spreadsheet_comments before retrying."
         )
     return comment_id
+
+
+async def _append_values(
+    service,
+    spreadsheet_id: str,
+    range_name: str,
+    value_input_option: str,
+    body: dict,
+) -> dict:
+    """Append rows after the table found in range_name; return the update summary.
+
+    The returned dict has the same keys as a values.update response
+    (updatedRange, updatedRows, updatedColumns, updatedCells, updatedData).
+    """
+    response = await asyncio.to_thread(
+        service.spreadsheets()
+        .values()
+        .append(
+            spreadsheetId=spreadsheet_id,
+            range=range_name,
+            valueInputOption=value_input_option,
+            insertDataOption="INSERT_ROWS",
+            includeValuesInResponse=True,
+            responseValueRenderOption="FORMATTED_VALUE",
+            body=body,
+        )
+        .execute
+    )
+    return response.get("updates") or {}
+
+
+async def _batch_clear_ranges(
+    service, spreadsheet_id: str, ranges: List[str]
+) -> List[str]:
+    """Clear several ranges in one values.batchClear call; return the cleared ranges."""
+    response = await asyncio.to_thread(
+        service.spreadsheets()
+        .values()
+        .batchClear(spreadsheetId=spreadsheet_id, body={"ranges": ranges})
+        .execute
+    )
+    return response.get("clearedRanges") or list(ranges)
