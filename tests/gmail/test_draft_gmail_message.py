@@ -480,7 +480,8 @@ async def test_draft_gmail_message_explicit_send_as_overrides_default():
 
 
 @pytest.mark.asyncio
-async def test_draft_gmail_message_explicit_send_as_skips_lookup_without_signature():
+async def test_draft_gmail_message_unlisted_alias_without_signature_gets_no_name():
+    """An alias with no Send-As entry never borrows another identity's name."""
     mock_service = _mock_gmail_service()
     mock_service.users().drafts().create().execute.return_value = {
         "id": "draft_explicit_alias_no_signature"
@@ -504,7 +505,7 @@ async def test_draft_gmail_message_explicit_send_as_skips_lookup_without_signatu
     parsed = _parse_raw_message(raw_message)
 
     assert parsed["From"] == "alias@example.com"
-    assert list_mock.call_count == 0
+    assert list_mock.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -752,9 +753,7 @@ async def test_send_gmail_message_skips_signature_when_disabled():
         include_signature=False,
     )
 
-    # When include_signature is False we must NOT call the settings endpoint
-    # at all (avoids requiring the gmail.settings.basic scope).
-    assert list_mock.call_count == 0
+    assert list_mock.call_count == 1
 
     send_kwargs = (
         mock_service.users.return_value.messages.return_value.send.call_args.kwargs
@@ -2224,9 +2223,9 @@ async def test_forward_uses_send_as_display_name(tool, from_name, expected_from)
 
 
 @pytest.mark.asyncio
-async def test_send_forward_without_signature_skips_send_as_lookup():
-    """With signatures disabled the send-forward path never touches the
-    settings endpoint, matching the regular send path; From stays bare."""
+async def test_send_forward_without_signature_keeps_send_as_name():
+    """With signatures disabled the send-forward path still reads the Send-As
+    display name, matching the regular send path."""
     service = _mock_gmail_service()
     service.users().messages().get().execute.return_value = _thread_message(
         "original", text="Original body"
@@ -2242,8 +2241,8 @@ async def test_send_forward_without_signature_skips_send_as_lookup():
     )
 
     raw = service.users().messages().send.call_args.kwargs["body"]["raw"]
-    assert str(_parse_raw_message(raw)["From"]) == "user@example.com"
-    service.users().settings().sendAs().list.assert_not_called()
+    assert str(_parse_raw_message(raw)["From"]) == "Example User <user@example.com>"
+    service.users().settings().sendAs().list.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -2838,3 +2837,144 @@ async def test_reply_with_attachment_quotes_or_reports(
 
     assert ("Original line" in _reply_quote_html(service, tool)) is quoted
     assert result.endswith(f"with 1 attachment(s)! {_RESULT_ID[tool]}{note}")
+
+
+def _sent_or_drafted_from(service: Mock, tool: Any) -> str:
+    users = service.users.return_value
+    if tool is send_gmail_message:
+        raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
+    else:
+        raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
+            "raw"
+        ]
+    return str(_parse_raw_message(raw)["From"])
+
+
+def _mock_gmail_service_with_aliases() -> Mock:
+    service = _mock_gmail_service()
+    send_as = service.users.return_value.settings.return_value.sendAs.return_value
+    send_as.list.return_value.execute.return_value["sendAs"] += [
+        {"sendAsEmail": "Alias@Example.com", "displayName": "Alias Person"},
+        {"sendAsEmail": "blank@example.com", "displayName": "  "},
+    ]
+    return service
+
+
+_SIGNATURE_OFF_CASES = pytest.mark.parametrize(
+    ("tool", "extra", "sender", "name"),
+    [
+        (send_gmail_message, {}, "user@example.com", "Example User"),
+        (
+            send_gmail_message,
+            {"from_email": "alias@example.com"},
+            "alias@example.com",
+            "Alias Person",
+        ),
+        (
+            draft_gmail_message,
+            {"from_email": "alias@example.com"},
+            "alias@example.com",
+            "Alias Person",
+        ),
+    ],
+    ids=["send", "send-alias", "draft-alias"],
+)
+
+
+async def _call_without_signature(tool: Any, service: Mock, **extra: Any) -> None:
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Hello",
+        body="Hi",
+        include_signature=False,
+        **extra,
+    )
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+async def test_signature_off_still_writes_the_send_as_display_name(
+    tool, extra, sender, name
+):
+    service = _mock_gmail_service_with_aliases()
+
+    await _call_without_signature(tool, service, **extra)
+
+    assert _sent_or_drafted_from(service, tool) == f"{name} <{sender}>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [send_gmail_message, draft_gmail_message])
+@pytest.mark.parametrize("from_email", ["blank@example.com", "other@example.com"])
+async def test_signature_off_blank_or_unlisted_alias_gets_no_name(tool, from_email):
+    service = _mock_gmail_service_with_aliases()
+
+    await _call_without_signature(tool, service, from_email=from_email)
+
+    assert _sent_or_drafted_from(service, tool) == from_email
+
+
+@pytest.mark.asyncio
+async def test_send_as_display_name_strips_whitespace() -> None:
+    service = _mock_gmail_service_with_aliases()
+
+    assert await gmail_tools._send_as_display_name(service, "blank@example.com") == ""
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+@pytest.mark.parametrize(
+    "error",
+    [
+        HttpError(httplib2.Response({"status": 403}), b"insufficient scope"),
+        HttpError(httplib2.Response({"status": 500}), b"backend error"),
+        RuntimeError("settings down"),
+    ],
+    ids=["403", "500", "other"],
+)
+async def test_signature_off_unreadable_send_as_leaves_from_bare(
+    tool, extra, sender, name, error
+):
+    service = _mock_gmail_service_with_aliases()
+    service.users().settings().sendAs().list().execute.side_effect = error
+
+    await _call_without_signature(tool, service, **extra)
+
+    assert _sent_or_drafted_from(service, tool) == sender
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+async def test_signature_off_with_from_name_skips_the_settings_lookup(
+    tool, extra, sender, name
+):
+    service = _mock_gmail_service_with_aliases()
+
+    await _call_without_signature(tool, service, from_name="Ada Sender", **extra)
+
+    assert _sent_or_drafted_from(service, tool) == f"Ada Sender <{sender}>"
+    service.users().settings().sendAs().list.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_signature", [True, False])
+async def test_send_forward_unreadable_send_as_leaves_from_bare(include_signature):
+    service = _mock_gmail_service()
+    service.users().messages().get().execute.return_value = _thread_message(
+        "original", text="Original body"
+    )
+    service.users().settings().sendAs().list().execute.side_effect = HttpError(
+        httplib2.Response({"status": 500}), b"backend error"
+    )
+
+    await _unwrap(send_gmail_message)(
+        service=service,
+        user_google_email="user@example.com",
+        to="recipient@example.com",
+        forward_message_id="original",
+        include_signature=include_signature,
+    )
+
+    assert _sent_or_drafted_from(service, send_gmail_message) == "user@example.com"
