@@ -32,6 +32,7 @@ List contacts for the authenticated user.
 | sort_order | string | no | | `LAST_MODIFIED_ASCENDING`, `LAST_MODIFIED_DESCENDING`, `FIRST_NAME_ASCENDING`, or `LAST_NAME_ASCENDING` |
 | request_sync_token | boolean | no | false | Start a full sync; the last page ends with `Next sync token` |
 | sync_token | string | no | | List changes since that sync token; deleted contacts show `Deleted: yes` |
+| raw | boolean | no | false | Return the People API JSON with every person field instead of the text summary |
 
 Keep every argument unchanged when following `page_token`. `sort_order` is
 rejected when syncing. Sync tokens expire after seven days; an expired token
@@ -44,6 +45,7 @@ Get detailed information about a specific contact.
 |-----------|------|----------|---------|-------|
 | contact_id | string | yes | | e.g. `c1234567890` or `people/c1234567890` |
 | user_google_email | string | yes | | |
+| raw | boolean | no | false | Return the People API person JSON with every field (phonetic names, events, external IDs, metadata, ...) |
 
 ### manage_contact
 Create, update, or delete a contact, or set/remove its photo. `create` and `update` need at least one field.
@@ -67,6 +69,7 @@ On `update`, each list field has a `*_mode` companion that controls how the list
 | notes | string | no | | Free-text notes. `""` clears them |
 | address | string | no | | Street address; replaces existing addresses. `""` clears them |
 | birthday | string | no | | `YYYY-MM-DD`, `MM-DD` (no year), or `clear`/`""` to remove |
+| person | object | no | | Raw People API person fields, as `get_contact(raw=true)` returns them. Each field given replaces that field whole; `[]` clears it. `resourceName`, `etag` and `metadata` are ignored. Can't overlap a named parameter. The result is then the raw person JSON |
 | phones_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
 | emails_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
 | organizations_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
@@ -137,5 +140,7 @@ Create, update, delete a contact group, or modify its members.
 **Avoid duplicates**: Use `search_contacts` to check whether a contact already exists before creating a new one. Search matches on name, email, and phone number.
 
 **Batch organisation**: Use contact groups to organise contacts into categories. Create a group with `manage_contact_group`, then add contacts to it with the `modify_members` action.
+
+**Fields without a named parameter**: Read the contact with `get_contact(raw=true)`, edit the fields you need (phonetic names inside `names`, `events`, `externalIds`, `imClients`, ...) and send them back in `manage_contact`'s `person`. Send each changed field whole, since it replaces what the contact has. When changing name parts, drop `displayName` and `unstructuredName` from the entry so Google rebuilds them.
 
 **Extra context**: The `notes` field on a contact is a free-text area useful for storing context that does not fit into structured fields (e.g. how you met, preferred contact method).

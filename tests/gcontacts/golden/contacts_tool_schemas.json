@@ -446,6 +446,19 @@
         "default": null,
         "description": "Birthday as 'YYYY-MM-DD', 'MM-DD' (no year), or 'clear'/'' to remove."
       },
+      "person": {
+        "anyOf": [
+          {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "People API person fields, as get_contact(raw=True) returns them, for any\nwritable field: names (with phonetic parts), events, externalIds, imClients, genders, locations and\nthe rest. Each field given replaces that field whole, e.g. {\"names\": [{\"givenName\": \"Dana\",\n\"phoneticGivenName\": \"DAH-na\"}]}; [] clears it. resourceName, etag and metadata are ignored. A field\ncan't also be set through a named parameter. When given, the result is the raw person JSON."
+      },
       "phones_mode": {
         "default": "merge",
         "enum": [
