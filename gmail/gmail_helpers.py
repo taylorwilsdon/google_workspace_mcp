@@ -8,6 +8,7 @@ import binascii
 import codecs
 import contextlib
 import hashlib
+import html
 import itertools
 import logging
 import re
@@ -2105,3 +2106,108 @@ def format_filter_apply_result(result: Mapping[str, Any], dry_run: bool) -> str:
             "Stopped at max_messages; raise it to process the remaining matches."
         )
     return "\n".join(lines)
+
+
+DRAFT_SUMMARY_HEADERS = ("Subject", "From", "To", "Cc", "Bcc", "Date")
+DRAFT_LIST_MAX_PAGE_SIZE = 25
+
+
+def _first_headers(payload: Mapping[str, Any], names: Iterable[str]) -> Dict[str, str]:
+    """Return the first value of each requested header, matched case-insensitively."""
+    wanted = {name.lower(): name for name in names}
+    found: Dict[str, str] = {}
+    for header in (payload or {}).get("headers") or []:
+        name = wanted.get((header.get("name") or "").lower())
+        if name and name not in found:
+            found[name] = header.get("value", "")
+    return found
+
+
+async def list_gmail_drafts_page(
+    service,
+    query: Optional[str],
+    page_size: int,
+    page_token: Optional[str],
+) -> str:
+    """List one page of drafts with their headers and snippet."""
+    params: Dict[str, Any] = {
+        "userId": "me",
+        "maxResults": max(1, min(page_size, DRAFT_LIST_MAX_PAGE_SIZE)),
+    }
+    if query:
+        params["q"] = query
+    if page_token:
+        params["pageToken"] = page_token
+    response = await asyncio.to_thread(service.users().drafts().list(**params).execute)
+    drafts = response.get("drafts") or []
+    next_page_token = response.get("nextPageToken")
+    if not drafts:
+        suffix = f" matching '{query}'" if query else ""
+        more = " More pages remain." if next_page_token else ""
+        lines = [f"No drafts found{suffix} on this page.{more}"]
+        if next_page_token:
+            lines.append(f"Next page token: {next_page_token}")
+        return "\n".join(lines)
+
+    lines = [f"Found {len(drafts)} draft(s):", ""]
+    for draft in drafts:
+        draft_id = draft.get("id", "")
+        _, detail, error = await _fetch_with_retry(
+            lambda draft_id=draft_id: (
+                service.users()
+                .drafts()
+                .get(userId="me", id=draft_id, format="metadata")
+            ),
+            draft_id,
+            "draft",
+            "manage_gmail_draft",
+        )
+        message = (detail or {}).get("message") or draft.get("message") or {}
+        lines.append(f"Draft ID: {draft_id}")
+        lines.append(f"  Message ID: {message.get('id', 'unknown')}")
+        lines.append(f"  Thread ID: {message.get('threadId', 'unknown')}")
+        if error is not None:
+            lines.append(f"  [Metadata unavailable: {error}]")
+        headers = _first_headers(message.get("payload") or {}, DRAFT_SUMMARY_HEADERS)
+        lines.extend(
+            f"  {name}: {headers[name]}"
+            for name in DRAFT_SUMMARY_HEADERS
+            if headers.get(name)
+        )
+        if message.get("snippet"):
+            lines.append(f"  Snippet: {html.unescape(message['snippet'])}")
+        lines.append("")
+    if next_page_token:
+        lines.append(f"Next page token: {next_page_token}")
+    return "\n".join(lines).rstrip()
+
+
+async def send_or_delete_gmail_drafts(
+    service, action: Literal["send", "delete"], draft_ids: List[str]
+) -> str:
+    """Send or permanently delete drafts, reporting each outcome."""
+    lines = []
+    failures = 0
+    drafts = service.users().drafts()
+    for draft_id in draft_ids:
+        try:
+            if action == "send":
+                sent = await asyncio.to_thread(
+                    drafts.send(userId="me", body={"id": draft_id}).execute
+                )
+                lines.append(
+                    f"Draft {draft_id}: sent, Message ID {sent.get('id')}, "
+                    f"Thread ID {sent.get('threadId')}"
+                )
+            else:
+                await asyncio.to_thread(drafts.delete(userId="me", id=draft_id).execute)
+                lines.append(f"Draft {draft_id}: deleted")
+        except HttpError as error:
+            failures += 1
+            lines.append(
+                f"Draft {draft_id}: failed (HTTP {_http_error_status(error)}): {error}"
+            )
+    done = "sent" if action == "send" else "deleted"
+    return "\n".join(
+        [f"{len(draft_ids) - failures}/{len(draft_ids)} draft(s) {done}.", *lines]
+    )
