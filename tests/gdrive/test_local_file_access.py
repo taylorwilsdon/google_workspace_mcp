@@ -39,6 +39,7 @@ from gdrive.drive_tools import (  # noqa: E402
     import_to_google_slides,
     update_drive_file,
 )
+from tests.conftest import FileRace  # noqa: E402
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 DISABLED = patch("gdrive.drive_helpers.local_file_access_enabled", return_value=False)
@@ -312,6 +313,76 @@ class TestFilePathWorksByDefault:
 
         service.files().create.assert_called_once()
         assert "Successfully imported" in result
+
+
+class TestFileSwappedAfterValidation:
+    """A path replaced between validation and open is never read."""
+
+    @pytest.mark.asyncio
+    @patch("gdrive.drive_helpers.resolve_folder_id", new_callable=AsyncMock)
+    async def test_import_refuses_outside_link(
+        self, mock_folder: AsyncMock, file_race: FileRace
+    ) -> None:
+        mock_folder.return_value = "root"
+        service = Mock()
+
+        with pytest.raises(OSError):
+            await _unwrap(import_to_google_doc)(
+                service=service,
+                user_google_email="user@example.com",
+                file_name="notes.md",
+                file_path=str(file_race.link_out("notes.md")),
+            )
+
+        service.files.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
+    async def test_create_refuses_outside_link(
+        self, mock_folder: AsyncMock, file_race: FileRace
+    ) -> None:
+        mock_folder.return_value = "root"
+        service = Mock()
+
+        with pytest.raises(ValueError, match="could not be accessed"):
+            await _unwrap(create_drive_file)(
+                service=service,
+                user_google_email="user@example.com",
+                file_name="a.pdf",
+                fileUrl=f"file://{file_race.link_out('a.pdf')}",
+            )
+
+        service.files.return_value.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("gdrive.drive_helpers.resolve_folder_id", new_callable=AsyncMock)
+    async def test_import_reports_directory(
+        self, mock_folder: AsyncMock, file_race: FileRace
+    ) -> None:
+        mock_folder.return_value = "root"
+
+        with pytest.raises(ValueError, match="Path is not a file: "):
+            await _unwrap(import_to_google_doc)(
+                service=Mock(),
+                user_google_email="user@example.com",
+                file_name="notes.md",
+                file_path=str(file_race.allowed),
+            )
+
+    @pytest.mark.asyncio
+    @patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
+    async def test_create_reports_directory(
+        self, mock_folder: AsyncMock, file_race: FileRace
+    ) -> None:
+        mock_folder.return_value = "root"
+
+        with pytest.raises(Exception, match="Local path is not a file."):
+            await _unwrap(create_drive_file)(
+                service=Mock(),
+                user_google_email="user@example.com",
+                file_name="a.pdf",
+                fileUrl=f"file://{file_race.allowed}",
+            )
 
 
 class TestUploadUrlHint:
