@@ -44,7 +44,7 @@ ENV TOOL_TIER=""
 ENV TOOLS=""
 
 # Return freed blocks of 128 KiB and larger to the OS; glibc otherwise raises
-# this threshold at runtime and keeps them, so resident memory only grows.
+# this threshold at runtime and can keep them resident.
 ENV MALLOC_MMAP_THRESHOLD_=131072
 
 # Use entrypoint for the base command and CMD for args
