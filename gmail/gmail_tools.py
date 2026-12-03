@@ -1630,8 +1630,7 @@ async def _fetch_search_result_headers(
 
 
 def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
-    """Return a metadata fetch's headers, plus its label IDs under ``Labels`` and
-    Gmail's preview text under ``Snippet`` when present."""
+    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if any."""
     metadata = _extract_headers(message.get("payload") or {}, GMAIL_METADATA_HEADERS)
     if label_ids := message.get("labelIds"):
         metadata["Labels"] = ", ".join(label_ids)
@@ -1772,9 +1771,8 @@ async def search_gmail_messages(
         page_token (Optional[str]): Token for retrieving the next page of results. Use the next_page_token from a previous response.
         include_headers (bool): If True, also fetch each message's metadata and include
             Subject, From, Date, label IDs (e.g. DRAFT, SENT) and Gmail's short preview
-            text (Snippet) per result. Costs one
-            metadata get per result, grouped into HTTP batches of up to 10, plus retries
-            for transient failures.
+            text (Snippet) per result. Costs one metadata get per result, grouped into
+            HTTP batches of up to 10, plus retries for transient failures.
             Defaults to False (output unchanged from prior versions).
 
     Returns:

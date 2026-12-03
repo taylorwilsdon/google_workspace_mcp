@@ -467,14 +467,8 @@ def _normalize_email(address: str) -> str:
 
 
 def _clean_gmail_snippet(snippet: Optional[str]) -> str:
-    """Return Gmail's message snippet as one line of plain text ("" when absent).
-
-    Gmail sends snippets HTML-escaped (``&#39;``, ``&amp;``); whitespace is collapsed
-    so the snippet cannot break the line-based search output.
-    """
-    if not snippet:
-        return ""
-    return " ".join(html.unescape(snippet).split())
+    """Return Gmail's HTML-escaped snippet as one line of plain text."""
+    return " ".join(html.unescape(snippet or "").split())
 
 
 def _new_attachment_id() -> str:

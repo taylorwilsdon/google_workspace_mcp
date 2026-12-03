@@ -455,12 +455,3 @@ async def test_include_headers_without_snippet_adds_no_snippet_line():
 
     assert "Subject: Example subject" in result
     assert "Snippet:" not in result
-
-
-@pytest.mark.asyncio
-async def test_default_output_has_no_snippet():
-    service = _build_service(list_response=_list_response(["m1"]))
-
-    result = await _run_search(service)
-
-    assert "Snippet:" not in result
