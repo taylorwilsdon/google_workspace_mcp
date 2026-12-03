@@ -1868,19 +1868,11 @@ async def _get_send_as_identity_and_signature(
     return sender_email, display_name, signature_html
 
 
-async def _send_as_display_name(service, sender_email: str) -> str:
-    """The Send-As displayName Gmail web shows for ``sender_email``, or "".
-
-    Used when no signature is wanted but From should still read
-    "Name <address>" as in Gmail web. The name is cosmetic, so an unreadable
-    settings endpoint degrades to the bare address instead of failing the send,
-    and an address with no matching entry gets no name (never another
-    identity's).
-    """
+async def _send_as_display_name(service: Any, sender_email: str) -> str:
+    """Return the Send-As displayName of ``sender_email``, or "" if unlisted or unreadable."""
     try:
         entries = await _get_send_as_entries(service)
-    except Exception as e:
-        logger.warning("Could not read the Send-As display name: %s", e)
+    except ToolExecutionError:
         return ""
     entry = _find_send_as_entry(entries, sender_email)
     return ((entry or {}).get("displayName") or "").strip()
