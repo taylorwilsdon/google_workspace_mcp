@@ -835,10 +835,13 @@ async def _delete_event_impl(
                 "only_if_no_attendees cannot check every instance of a recurring series; "
                 "delete instances individually or omit the guard."
             )
-        guests = [a for a in existing_event.get("attendees", []) if not a.get("self")]
+        guests = sum(
+            a.get("additionalGuests", 0) + (0 if a.get("self") else 1)
+            for a in existing_event.get("attendees", [])
+        )
         if guests:
             raise UserInputError(
-                f"Event has {len(guests)} attendee(s) besides the calendar owner; "
+                f"Event has {guests} attendee(s) besides the calendar owner; "
                 "refusing to delete."
             )
         delete_request.headers["If-Match"] = existing_event["etag"]

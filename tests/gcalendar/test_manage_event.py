@@ -338,8 +338,16 @@ async def _guarded_delete(mock_service: Mock, **kwargs) -> str:
         user_google_email="owner@example.com",
         action="delete",
         event_id="evt123",
+        calendar_id="team@example.com",
+        send_updates="none",
         **kwargs,
     )
+
+
+def _assert_targeted_event(mock_service: Mock) -> None:
+    target = {"calendarId": "team@example.com", "eventId": "evt123"}
+    mock_service.events().get.assert_called_with(**target)
+    mock_service.events().delete.assert_called_once_with(**target, sendUpdates="none")
 
 
 @pytest.mark.asyncio
@@ -358,6 +366,7 @@ async def test_guarded_delete_proceeds_without_other_attendees(attendees: list):
 
     await _guarded_delete(mock_service, only_if_no_attendees=True)
 
+    _assert_targeted_event(mock_service)
     delete_request = mock_service.events().delete.return_value
     delete_request.execute.assert_called_once()
     assert delete_request.headers == {"If-Match": '"v1"'}
@@ -382,6 +391,15 @@ async def test_guarded_delete_proceeds_without_other_attendees(attendees: list):
             "1 attendee",
         ),
         (
+            {
+                "etag": '"v1"',
+                "attendees": [
+                    {"email": "owner@example.com", "self": True, "additionalGuests": 2}
+                ],
+            },
+            "2 attendee",
+        ),
+        (
             {"etag": '"v1"', "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=4"]},
             "recurring series",
         ),
@@ -393,6 +411,7 @@ async def test_guarded_delete_refuses(event: dict, match: str):
     with pytest.raises(UserInputError, match=match):
         await _guarded_delete(mock_service, only_if_no_attendees=True)
 
+    _assert_targeted_event(mock_service)
     mock_service.events().delete.return_value.execute.assert_not_called()
 
 
@@ -417,6 +436,7 @@ async def test_unguarded_delete_skips_attendee_check_and_etag():
 
     await _guarded_delete(mock_service)
 
+    _assert_targeted_event(mock_service)
     delete_request = mock_service.events().delete.return_value
     delete_request.execute.assert_called_once()
     assert delete_request.headers == {}
