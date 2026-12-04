@@ -682,6 +682,14 @@ class TestLists:
         doc["body"]["content"][3]["paragraph"]["bullet"]["listId"] = "kix.num002"
         assert "   2. Detail B\n" in convert_doc_to_markdown(doc)
 
+    def test_empty_parent_item_restarts_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("Parent", 0), ("Child A", 1), ("", 0), ("Child B", 1)]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. Parent\n   1. Child A\n   1. Child B\n"
+        )
+
 
 CHECKLIST_DOC = {
     "title": "Checklist Test",
