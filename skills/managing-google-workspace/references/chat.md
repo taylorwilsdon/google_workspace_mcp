@@ -31,6 +31,7 @@ Retrieves one page of messages from a Google Chat space; use the `Next page toke
 | order_by | string | no | "createTime desc" | |
 | message_filter | string | no | | Chat API filter on `createTime` and `thread.name`, e.g. `createTime > "2026-03-18T00:00:00Z"` or `thread.name = spaces/X/threads/Y` |
 | page_token | string | no | | Token from a previous response's `Next page token`. Keep all other parameters unchanged between pages |
+| message_id | string | no | | Full message resource name (e.g. `spaces/X/messages/Y`) from the same space. Returns a single message as JSON, including any cards and buttons, instead of listing messages. |
 
 ### search_messages
 Searches for messages in Google Chat spaces by text content and/or time range.

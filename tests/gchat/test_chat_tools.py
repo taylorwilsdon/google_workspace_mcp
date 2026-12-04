@@ -4,6 +4,7 @@ Unit tests for Google Chat MCP tools — attachment support
 
 import asyncio
 import inspect
+import json
 import ssl
 from urllib.parse import urlparse
 
@@ -60,6 +61,66 @@ def _unwrap(tool):
 # ---------------------------------------------------------------------------
 # get_messages: attachment metadata appears in output
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_messages_with_message_id_returns_card_only_message():
+    message_id = "spaces/S/messages/M"
+    message = {
+        "name": message_id,
+        "cardsV2": [
+            {
+                "cardId": "test-alert",
+                "card": {
+                    "sections": [
+                        {
+                            "widgets": [
+                                {
+                                    "buttonList": {
+                                        "buttons": [{"text": "View synthetic alert"}]
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    chat_service = Mock()
+    space_resource = chat_service.spaces.return_value
+    messages_resource = space_resource.messages.return_value
+    messages_resource.get.return_value.execute.return_value = message
+    people_service = Mock()
+
+    result = await _unwrap(get_messages)(
+        chat_service=chat_service,
+        people_service=people_service,
+        user_google_email="test@example.com",
+        space_id="S",
+        message_id=message_id,
+    )
+
+    assert json.loads(result) == message
+    messages_resource.get.assert_called_once_with(name=message_id)
+    messages_resource.list.assert_not_called()
+    space_resource.get.assert_not_called()
+    assert not people_service.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_id", ["M", "spaces/OTHER/messages/M"])
+async def test_get_messages_rejects_malformed_or_cross_space_message_id(message_id):
+    chat_service = Mock()
+    with pytest.raises(UserInputError, match="message_id"):
+        await _unwrap(get_messages)(
+            chat_service=chat_service,
+            people_service=Mock(),
+            user_google_email="test@example.com",
+            space_id="spaces/S",
+            message_id=message_id,
+        )
+    assert not chat_service.mock_calls
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ from gchat.chat_helpers import (
     _extract_rich_links,
     _format_search_message_ids,
     _format_space_members,
+    _get_chat_message_json,
     _name_spaces,
     _none_if_blank,
     _none_if_null_sentinel,
@@ -156,9 +157,10 @@ async def get_messages(
     order_by: str = "createTime desc",
     message_filter: Optional[str] = None,
     page_token: Optional[str] = None,
+    message_id: Optional[str] = None,
 ) -> str:
     """
-    Retrieves messages from a Google Chat space.
+    Lists Chat messages, or retrieves one message as JSON including cards and buttons.
 
     Args:
         message_filter: Optional filter string using the Chat API filter syntax.
@@ -168,12 +170,16 @@ async def get_messages(
                           'createTime > "2026-03-18T00:00:00-03:00" AND createTime < "2026-03-19T00:00:00-03:00"'
                           'thread.name = spaces/X/threads/Y'
         page_token: Token for the next page, taken from a previous response. Keep all other arguments unchanged.
+        message_id: Full resource name (spaces/X/messages/Y) in space_id. If set,
+                    returns one message as JSON and ignores listing options.
 
     Returns:
-        str: Formatted messages from the specified space. When more messages
-            remain, a "Next page token" line is appended.
+        str: A single message as JSON when message_id is provided; otherwise,
+            formatted messages with a next page token when more messages remain.
     """
     space_id = _normalize_space_resource_name(space_id)
+    if message_id is not None:
+        return await _get_chat_message_json(chat_service, space_id, message_id)
     logger.info(f"[get_messages] Space ID: '{space_id}' for user '{user_google_email}'")
 
     # Get space info first
