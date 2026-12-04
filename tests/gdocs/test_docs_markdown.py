@@ -2,6 +2,7 @@
 
 import sys
 import os
+from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
@@ -611,11 +612,83 @@ class TestTables:
         assert "| Alice | 30 |" in md
 
 
+def _numbered_list_doc(items: list[tuple[str, int]]) -> dict[str, Any]:
+    """Build a doc with one numbered list from (text, nesting level) pairs."""
+    content = [{"sectionBreak": {"sectionStyle": {}}}]
+    for text, level in items:
+        content.append(
+            {
+                "paragraph": {
+                    "elements": [
+                        {"textRun": {"content": f"{text}\n", "textStyle": {}}}
+                    ],
+                    "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                    "bullet": {"listId": "kix.num001", "nestingLevel": level},
+                }
+            }
+        )
+    return {
+        "title": "Numbered List Test",
+        "lists": {
+            "kix.num001": {
+                "listProperties": {
+                    "nestingLevels": [
+                        {"glyphType": "DECIMAL"},
+                        {"glyphType": "ALPHA"},
+                        {"glyphType": "ROMAN"},
+                    ]
+                }
+            }
+        },
+        "body": {"content": content},
+    }
+
+
 class TestLists:
     def test_unordered(self):
         md = convert_doc_to_markdown(LIST_DOC)
         assert "- Item one" in md
         assert "- Item two" in md
+
+    def test_nested_numbering_restarts_under_each_parent(self) -> None:
+        doc = _numbered_list_doc(
+            [
+                ("First step", 0),
+                ("Detail A", 1),
+                ("Detail B", 1),
+                ("Second step", 0),
+                ("Detail C", 1),
+                ("Sub detail", 2),
+                ("Detail D", 1),
+                ("Sub detail", 2),
+            ]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. First step\n"
+            "   1. Detail A\n"
+            "   2. Detail B\n"
+            "2. Second step\n"
+            "   1. Detail C\n"
+            "      1. Sub detail\n"
+            "   2. Detail D\n"
+            "      1. Sub detail\n"
+        )
+
+    def test_other_list_item_does_not_restart_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("First step", 0), ("Detail A", 1), ("Other list", 0), ("Detail B", 1)]
+        )
+        doc["lists"]["kix.num002"] = doc["lists"]["kix.num001"]
+        doc["body"]["content"][3]["paragraph"]["bullet"]["listId"] = "kix.num002"
+        assert "   2. Detail B\n" in convert_doc_to_markdown(doc)
+
+    def test_empty_parent_item_restarts_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("Parent", 0), ("Child A", 1), ("", 0), ("Child B", 1)]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. Parent\n   1. Child A\n   1. Child B\n"
+        )
 
 
 CHECKLIST_DOC = {

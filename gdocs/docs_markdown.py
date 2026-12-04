@@ -155,16 +155,21 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
                 include_colors=include_colors,
             )
 
+            bullet = para.get("bullet")
+            if bullet:
+                list_id = bullet["listId"]
+                nesting = bullet.get("nestingLevel", 0)
+                for key in [
+                    k for k in ordered_counters if k[0] == list_id and k[1] > nesting
+                ]:
+                    del ordered_counters[key]
+
             if not text.strip():
                 if prev_was_list:
                     prev_was_list = False
                 continue
 
-            bullet = para.get("bullet")
             if bullet:
-                list_id = bullet["listId"]
-                nesting = bullet.get("nestingLevel", 0)
-
                 if _is_checklist(lists_meta, list_id, nesting):
                     checked = _is_checked(para)
                     checkbox = "[x]" if checked else "[ ]"
