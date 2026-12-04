@@ -9,10 +9,13 @@ import ssl
 from urllib.parse import urlparse
 
 import pytest
+from fastmcp import Client
 from unittest.mock import AsyncMock, Mock, patch
 import sys
 import os
 
+import auth.service_decorator as service_decorator
+from core.server import server
 from core.utils import UserInputError
 from gchat.chat_helpers import _normalize_space_resource_name
 from gchat.chat_tools import get_messages, search_messages, send_message
@@ -64,7 +67,9 @@ def _unwrap(tool):
 
 
 @pytest.mark.asyncio
-async def test_get_messages_with_message_id_returns_card_only_message():
+async def test_get_messages_with_message_id_returns_card_only_message_via_mcp(
+    monkeypatch,
+):
     message_id = "spaces/S/messages/M"
     message = {
         "name": message_id,
@@ -93,19 +98,30 @@ async def test_get_messages_with_message_id_returns_card_only_message():
     messages_resource.get.return_value.execute.return_value = message
     people_service = Mock()
 
-    result = await _unwrap(get_messages)(
-        chat_service=chat_service,
-        people_service=people_service,
-        user_google_email="test@example.com",
-        space_id="S",
-        message_id=message_id,
+    monkeypatch.setattr(
+        service_decorator,
+        "_get_auth_context",
+        AsyncMock(return_value=("test@example.com", "test", None)),
     )
+    monkeypatch.setattr(
+        service_decorator,
+        "_authenticate_service",
+        AsyncMock(side_effect=[(chat_service, None), (people_service, None)]),
+    )
+    arguments = {"space_id": "S", "message_id": message_id}
+    async with Client(server) as client:
+        tool = next(
+            tool for tool in await client.list_tools() if tool.name == "get_messages"
+        )
+        if "user_google_email" in tool.input_schema["properties"]:
+            arguments["user_google_email"] = "test@example.com"
+        result = await client.call_tool("get_messages", arguments)
 
-    assert json.loads(result) == message
+    assert json.loads(result.content[0].text) == message
     messages_resource.get.assert_called_once_with(name=message_id)
     messages_resource.list.assert_not_called()
     space_resource.get.assert_not_called()
-    assert not people_service.mock_calls
+    people_service.people.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -119,6 +135,32 @@ async def test_get_messages_rejects_malformed_or_cross_space_message_id(message_
             user_google_email="test@example.com",
             space_id="spaces/S",
             message_id=message_id,
+        )
+    assert not chat_service.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("message_filter", 'createTime > "2026-03-18T00:00:00Z"'),
+        ("page_token", "next-page"),
+        ("page_size", 10),
+        ("order_by", "createTime asc"),
+    ],
+)
+async def test_get_messages_rejects_listing_options_in_detail_mode(option, value):
+    chat_service = Mock()
+    with pytest.raises(
+        UserInputError, match=rf"message_id cannot be combined.*{option}"
+    ):
+        await _unwrap(get_messages)(
+            chat_service=chat_service,
+            people_service=Mock(),
+            user_google_email="test@example.com",
+            space_id="spaces/S",
+            message_id="spaces/S/messages/M",
+            **{option: value},
         )
     assert not chat_service.mock_calls
 
