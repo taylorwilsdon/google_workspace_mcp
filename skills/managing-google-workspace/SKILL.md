@@ -244,6 +244,7 @@ For parameters: [references/contacts.md](references/contacts.md)
 | List spaces | `list_spaces` |
 | List a space's members | `list_spaces` (`space_id`) |
 | Get messages | `get_messages` |
+| Read a message's cards or buttons | `get_messages` (`message_id`) |
 | Search messages | `search_messages` |
 | Send message | `send_message` |
 | Edit a message already sent | `send_message` (`message_name`) |

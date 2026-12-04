@@ -6,6 +6,7 @@ resolution for Chat senders and spaces via the People API.
 """
 
 import asyncio
+import json
 import logging
 import re
 import ssl
@@ -353,6 +354,18 @@ def _normalize_message_resource_name(
             "Expected the full resource name, e.g. spaces/X/messages/Y."
         )
     return message_name
+
+
+async def _get_chat_message_json(chat_service, space_id: str, message_id: str) -> str:
+    """Fetch one message without discarding card data."""
+    name = _normalize_message_resource_name(message_id)
+    if name.split("/messages/", 1)[0] != space_id:
+        raise UserInputError("message_id must belong to space_id.")
+    message = await _execute_chat_request(
+        lambda: chat_service.spaces().messages().get(name=name),
+        request_label="get_messages detail",
+    )
+    return json.dumps(message, ensure_ascii=False)
 
 
 async def _execute_chat_request(
