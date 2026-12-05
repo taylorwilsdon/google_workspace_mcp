@@ -158,3 +158,30 @@ async def test_forward_without_configured_zone_keeps_offset_and_notes():
     assert "Date: Sat, 28 Nov 2026 at 7:36" in plain
     assert result.startswith("Email forwarded! Message ID: sent1 Note:")
     assert "GMAIL_TIMEZONE" in result
+
+
+def test_zone_name_that_is_a_directory_falls_back(monkeypatch):
+    import gmail.gmail_tools as gt
+
+    def directory(_name):
+        raise IsADirectoryError("Asia")
+
+    monkeypatch.setenv("GMAIL_TIMEZONE", "Asia")
+    monkeypatch.setattr(gt, "ZoneInfo", directory)
+
+    display_tz, note = gt._resolve_display_timezone()
+
+    assert display_tz is None
+    assert "'Asia' is not a recognized time zone" in note
+
+
+def test_conversion_past_year_9999_keeps_the_date_offset():
+    from email.utils import parsedate_to_datetime
+    from zoneinfo import ZoneInfo
+
+    from gmail.gmail_helpers import _in_display_timezone
+
+    dt = parsedate_to_datetime("Fri, 31 Dec 9999 23:30:00 -0100")
+
+    assert _in_display_timezone(dt, ZoneInfo("UTC")) == dt
+    assert _in_display_timezone(dt, ZoneInfo("UTC")).utcoffset() == dt.utcoffset()

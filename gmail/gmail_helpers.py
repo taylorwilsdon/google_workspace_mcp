@@ -1434,13 +1434,17 @@ def _in_display_timezone(dt: datetime, display_tz: Optional[tzinfo]) -> datetime
 
     Gmail web renders a quoted or forwarded message's time in the viewer's own
     time zone, not the sender's Date offset. With no ``display_tz`` known, the
-    Date header's own offset is kept. A naive value (RFC 5322 ``-0000``) is UTC.
+    Date header's own offset is kept, as it is when the converted time falls
+    outside the years datetime supports. A naive value (RFC 5322 ``-0000``) is UTC.
     """
     if display_tz is None:
         return dt
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(display_tz)
+    try:
+        return dt.astimezone(display_tz)
+    except OverflowError:
+        return dt
 
 
 def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:

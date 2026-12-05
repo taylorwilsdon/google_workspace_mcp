@@ -778,7 +778,9 @@ def _resolve_display_timezone() -> Tuple[Optional[ZoneInfo], str]:
         return None, _TIMEZONE_FALLBACK_NOTE.format(reason="GMAIL_TIMEZONE is not set")
     try:
         return ZoneInfo(configured), ""
-    except (ZoneInfoNotFoundError, ValueError):
+    # OSError: some zoneinfo versions raise IsADirectoryError for a region
+    # name such as 'Asia' instead of ZoneInfoNotFoundError.
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         logger.warning("Ignoring GMAIL_TIMEZONE=%r: not an IANA time zone", configured)
         return None, _TIMEZONE_FALLBACK_NOTE.format(
             reason=f"GMAIL_TIMEZONE={configured!r} is not a recognized time zone"
