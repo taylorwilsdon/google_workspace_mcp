@@ -215,6 +215,7 @@ _PNG_DATA = b"\x89PNG\r\n\x1a\n" + b"\x00" * 20
 
 
 def test_assemble_mixed_tree():
+    """assemble_mixed nests the alternative part and the attachment under multipart/mixed."""
     from gmail.gmail_web_mime import assemble_mixed
     from tests.gmail.golden_skeleton import extract_skeleton
 

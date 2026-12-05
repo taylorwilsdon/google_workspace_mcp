@@ -77,6 +77,7 @@ def _make_thread_context(
 
 
 def _gmail_service(sent_id="sent123", draft_id="draft123"):
+    """Return a mock Gmail service whose send and draft calls return the given IDs."""
     svc = Mock()
     svc.users().messages().send().execute.return_value = {"id": sent_id}
     svc.users().drafts().create().execute.return_value = {"id": draft_id}
@@ -85,6 +86,7 @@ def _gmail_service(sent_id="sent123", draft_id="draft123"):
 
 
 def _unwrap(tool):
+    """Return the undecorated function behind a tool."""
     fn = tool.fn if hasattr(tool, "fn") else tool
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
@@ -92,11 +94,13 @@ def _unwrap(tool):
 
 
 def _raw_sent(svc) -> bytes:
+    """Return the raw bytes of the message passed to messages.send."""
     raw = svc.users().messages().send.call_args.kwargs["body"]["raw"]
     return base64.urlsafe_b64decode(raw)
 
 
 def _raw_drafted(svc) -> bytes:
+    """Return the raw bytes of the message passed to drafts.create."""
     raw = svc.users.return_value.drafts.return_value.create.call_args.kwargs["body"][
         "message"
     ]["raw"]
@@ -104,6 +108,7 @@ def _raw_drafted(svc) -> bytes:
 
 
 def _skeleton(raw: bytes) -> dict:
+    """Return the MIME skeleton of a raw message."""
     return extract_skeleton(raw)
 
 

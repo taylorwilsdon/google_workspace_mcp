@@ -295,11 +295,13 @@ async def test_send_with_attachments_derives_reply_headers(monkeypatch):
     gmail = _gmail_service()
 
     async def fake_context(service, thread_id, in_reply_to=None, include_bodies=False):
+        """Return a thread with two Message-IDs."""
         return {"message_ids": ["<first@example.com>", "<second@example.com>"]}
 
     captured = {}
 
     def fake_build(**kwargs):
+        """Record the builder's arguments and return a placeholder raw message."""
         captured.update(kwargs)
         return "cmF3"
 

@@ -60,6 +60,7 @@ def test_regular_attachment_content_id_matches_attachment_id():
 
 
 def _web_attachment_parts(raw_b64url: str):
+    """Return the attachment parts of a base64url-encoded raw message."""
     msg = message_from_bytes(base64.urlsafe_b64decode(raw_b64url), policy=SMTP)
     return [p for p in msg.walk() if p.get_content_disposition() == "attachment"]
 
