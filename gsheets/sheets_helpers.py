@@ -7,13 +7,15 @@ conditional formatting helpers.
 
 import asyncio
 import csv
+import io
 import json
 import logging
 import math
 import re
+from pathlib import Path
 from typing import Any, List, Optional, Union
 
-from core.utils import UserInputError, validate_file_path
+from core.utils import NotARegularFileError, UserInputError, open_validated_file
 
 logger = logging.getLogger(__name__)
 
@@ -1171,24 +1173,25 @@ DELIMITED_FILE_DELIMITERS = {".csv": ",", ".tsv": "\t"}
 
 def _read_delimited_file_values(file_path: str) -> List[List[str]]:
     """Read a local .csv or .tsv file into rows of cell strings."""
-    path_obj = validate_file_path(file_path)
-    if not path_obj.is_file():
-        raise UserInputError(f"file_path is not a file: {file_path}")
-    delimiter = DELIMITED_FILE_DELIMITERS.get(path_obj.suffix.lower())
-    if delimiter is None:
-        raise UserInputError(
-            "file_path must be a .csv or .tsv file; convert other formats with "
-            "import_to_google_sheets."
-        )
     try:
-        with open(path_obj, encoding="utf-8-sig", newline="") as handle:
+        binary = open_validated_file(file_path)
+    except NotARegularFileError as exc:
+        raise UserInputError(f"file_path is not a file: {file_path}") from exc
+    with io.TextIOWrapper(binary, encoding="utf-8-sig", newline="") as handle:
+        delimiter = DELIMITED_FILE_DELIMITERS.get(Path(handle.name).suffix.lower())
+        if delimiter is None:
+            raise UserInputError(
+                "file_path must be a .csv or .tsv file; convert other formats with "
+                "import_to_google_sheets."
+            )
+        try:
             rows = list(csv.reader(handle, delimiter=delimiter, strict=True))
-    except UnicodeDecodeError as exc:
-        raise UserInputError(f"file_path must be UTF-8 text: {exc}") from exc
-    except csv.Error as exc:
-        raise UserInputError(
-            f"Could not parse file_path as delimited text: {exc}"
-        ) from exc
+        except UnicodeDecodeError as exc:
+            raise UserInputError(f"file_path must be UTF-8 text: {exc}") from exc
+        except csv.Error as exc:
+            raise UserInputError(
+                f"Could not parse file_path as delimited text: {exc}"
+            ) from exc
     if not any(rows):
         raise UserInputError(f"file_path has no rows to write: {file_path}")
     return rows

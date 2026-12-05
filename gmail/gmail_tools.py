@@ -46,7 +46,7 @@ from core.http_utils import ssrf_safe_stream
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     handle_http_errors,
-    validate_file_path,
+    open_validated_file,
     UserInputError,
     StringList,
     JsonDict,
@@ -1527,13 +1527,9 @@ def _prepare_gmail_message(
                 if not mime_type:
                     mime_type = "application/octet-stream"
             elif file_path:
-                path_obj = validate_file_path(file_path)
-                if not path_obj.exists():
-                    logger.error(f"File not found: path_len={len(file_path)}")
-                    continue
-
-                with open(path_obj, "rb") as f:
+                with open_validated_file(file_path) as f:
                     file_data = f.read()
+                    path_obj = Path(f.name)
 
                 if not filename:
                     filename = path_obj.name
