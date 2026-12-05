@@ -654,16 +654,26 @@ def test_split_nonexistent_path_records_file_not_found_error(tmp_path):
     )
 
 
-def test_split_oversized_path_is_rejected_before_reading(tmp_path, monkeypatch):
+def test_split_oversized_path_is_rejected_before_reading(file_race, monkeypatch):
     """A local file over the Gmail size limit is reported, never read whole."""
     import gmail.gmail_tools as gt
 
-    big = tmp_path / "big.bin"
+    big = file_race.allowed / "big.bin"
     big.write_bytes(b"x" * 11)
     monkeypatch.setattr(gt, "MAX_EMAIL_ATTACHMENT_BYTES", 10)
-    with patch("gmail.gmail_tools.validate_file_path", return_value=big):
-        _, _, count, errors = _split_resolved_attachments(
-            [{"path": str(big), "filename": "big.bin"}]
-        )
+    _, _, count, errors = _split_resolved_attachments(
+        [{"path": str(big), "filename": "big.bin"}]
+    )
     assert count == 0
     assert len(errors) == 1 and "exceeds" in errors[0], errors
+
+
+def test_split_refuses_path_swapped_for_outside_link(file_race):
+    """A path swapped for a link outside the allowed dirs after validation is refused."""
+    attachment_path = file_race.link_out("sample.txt")
+    _, attachment_parts, count, errors = _split_resolved_attachments(
+        [{"path": str(attachment_path)}]
+    )
+    assert count == 0
+    assert attachment_parts == []
+    assert len(errors) == 1, errors

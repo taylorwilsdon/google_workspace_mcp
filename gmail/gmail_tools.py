@@ -11,6 +11,7 @@ import binascii
 import json
 import re
 import mimetypes
+import os
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1209,12 +1210,14 @@ def _split_resolved_attachments(
                 if not mime_type:
                     mime_type = "application/octet-stream"
             elif file_path:
-                path_obj = validate_file_path(file_path)
-                if not path_obj.exists():
-                    logger.error("File not found: path_len=%d", len(file_path))
-                    attachment_errors.append(f"{filename or file_path}: file not found")
-                    continue
-                file_data = _read_attachment_bytes(path_obj)
+                with open_validated_file(file_path) as f:
+                    path_obj = Path(f.name)
+                    if os.fstat(f.fileno()).st_size > MAX_EMAIL_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
+                            f"{path_obj.name}"
+                        )
+                    file_data = f.read()
                 if not filename:
                     filename = path_obj.name
                 if not mime_type:
