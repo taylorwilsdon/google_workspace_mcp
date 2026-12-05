@@ -2579,18 +2579,13 @@ async def test_import_rejects_content_for_binary_format(mock_resolve_folder):
 
 @pytest.mark.asyncio
 @patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
-@patch("gdrive.drive_helpers.validate_file_path")
+@patch("gdrive.drive_helpers.open_validated_file")
 async def test_import_to_google_slides_rejects_unsupported_source_via_allowlist(
-    mock_validate_path, mock_resolve_folder
+    mock_open_file, mock_resolve_folder
 ):
     """A .docx handed to Slides is rejected by the per-tool source allowlist."""
     mock_resolve_folder.return_value = "resolved_root"
-
-    fake_path = Mock()
-    fake_path.exists.return_value = True
-    fake_path.is_file.return_value = True
-    fake_path.read_bytes.return_value = b"PK\x03\x04 docx bytes"
-    mock_validate_path.return_value = fake_path
+    mock_open_file.return_value = io.BytesIO(b"PK\x03\x04 docx bytes")
 
     mock_service = Mock()
     with pytest.raises(ValueError, match="not supported by this tool"):

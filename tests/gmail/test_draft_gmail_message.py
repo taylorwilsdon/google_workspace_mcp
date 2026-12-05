@@ -27,6 +27,7 @@ from gmail.gmail_tools import (
     _resolve_url_attachments,
     _try_read_local_attachment,
 )
+from tests.conftest import FileRace
 
 
 def _unwrap(tool):
@@ -232,6 +233,28 @@ async def test_draft_gmail_message_raises_when_no_attachments_are_added(
             attachments=[{"path": str(missing_path)}],
             include_signature=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_refuses_attachment_swapped_for_outside_link(
+    file_race: FileRace,
+) -> None:
+    attachment_path = file_race.link_out("sample.txt")
+    mock_service = _mock_gmail_service()
+    create = mock_service.users.return_value.drafts.return_value.create
+
+    with pytest.raises(UserInputError, match="No valid attachments were added"):
+        await _unwrap(draft_gmail_message)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            to="recipient@example.com",
+            subject="Attachment test",
+            body="Please see attached.",
+            attachments=[{"path": str(attachment_path)}],
+            include_signature=False,
+        )
+
+    create.assert_not_called()
 
 
 @pytest.mark.asyncio

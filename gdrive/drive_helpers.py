@@ -36,9 +36,10 @@ from core.http_utils import (
 )
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
+    NotARegularFileError,
     UserInputError,
     local_file_access_enabled,
-    validate_file_path,
+    open_validated_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -1362,13 +1363,11 @@ async def _resolve_import_media(
                 f"file_path should be a local path or file:// URL, got: {file_path}"
             )
 
-        path_obj = validate_file_path(actual_path)
-        if not path_obj.exists():
-            raise FileNotFoundError(f"File not found: {actual_path}")
-        if not path_obj.is_file():
-            raise ValueError(f"Path is not a file: {actual_path}")
-
-        file_data = await asyncio.to_thread(path_obj.read_bytes)
+        try:
+            with open_validated_file(actual_path) as handle:
+                file_data = await asyncio.to_thread(handle.read)
+        except NotARegularFileError:
+            raise ValueError(f"Path is not a file: {actual_path}") from None
         logger.info(f"[{tool_name}] Read local file: {len(file_data)} bytes")
 
         # Re-detect from the real file extension when no explicit hint was given.
