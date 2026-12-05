@@ -3,14 +3,18 @@
 import logging
 import os
 
-import main  # noqa: F401
+os.environ["WORKSPACE_MCP_STATELESS_MODE"] = "false"
+
+import main  # noqa: E402, F401
 
 
-def test_server_debug_log_stays_out_of_the_default_log_dir():
-    default_dir = os.path.join(os.path.expanduser("~"), ".google_workspace_mcp")
-    file_logs = [
-        h.baseFilename
+def test_server_debug_log_goes_to_the_test_log_dir():
+    test_log_dir = os.path.realpath(os.environ["WORKSPACE_MCP_LOG_DIR"])
+    server_logs = [
+        os.path.realpath(h.baseFilename)
         for h in logging.getLogger().handlers
         if isinstance(h, logging.FileHandler)
+        and os.path.basename(h.baseFilename) == "mcp_server_debug.log"
     ]
-    assert not [f for f in file_logs if f.startswith(default_dir)], file_logs
+    assert server_logs, "main did not configure file logging"
+    assert all(os.path.dirname(f) == test_log_dir for f in server_logs), server_logs
