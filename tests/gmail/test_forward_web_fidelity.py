@@ -180,6 +180,7 @@ async def test_forward_refuses_to_send_when_builder_drops_an_attachment(monkeypa
     real_split = gt._split_resolved_attachments
 
     def dropping_split(resolved):
+        """Keep inline parts but drop every regular attachment with an error."""
         inline, _regular, _count, _errors = real_split(resolved)
         return inline, [], 0, ["report.pdf: boom"]
 
@@ -256,6 +257,7 @@ async def test_forward_html_probes_with_attachment():
 
 
 def _web_skeleton(**kwargs):
+    """Build a Gmail-web forward and return its top-level MIME skeleton."""
     raw_b64 = _prepare_gmail_message_web(
         subject="Fwd: doc",
         plain_body="plain",

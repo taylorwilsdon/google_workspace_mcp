@@ -420,6 +420,7 @@ class TestWebReplyBodies:
     def test_unusable_parent_keeps_quote_with_fallback_attribution(
         self, target, attribution
     ):
+        """A parent with an unusable Date or From is still quoted, under a fallback attribution."""
         plain, html = self._bodies(text_body="Original line", **target)
         assert plain == f"Reply\n\n{attribution}\n\n> Original line"
         assert html.startswith("<div>Reply</div><br>")
@@ -506,12 +507,14 @@ class TestFormatAddressListParsing:
 
 class TestFilenameHeaderSafety:
     def test_escape_filename_strips_crlf_and_nul(self):
+        """Filename escaping removes CR, LF and NUL."""
         from gmail.gmail_web_mime import _escape_filename
 
         out = _escape_filename("a\r\nX-Evil: 1\x00.pdf")
         assert "\r" not in out and "\n" not in out and "\x00" not in out
 
     def test_attachment_part_no_header_injection_via_filename(self):
+        """A CRLF in an attachment filename cannot inject a header."""
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part(
@@ -523,6 +526,7 @@ class TestFilenameHeaderSafety:
         assert "\rBcc:" not in part and "\nBcc:" not in part
 
     def test_inline_part_no_injection_via_content_id(self):
+        """A CRLF in an inline part's Content-ID cannot inject a header."""
         from gmail.gmail_web_mime import _inline_part
 
         part = _inline_part("BND", "img.png", "image/png", b"d", "cid\r\nX-Evil: 1")
@@ -530,12 +534,14 @@ class TestFilenameHeaderSafety:
         assert "\rX-Evil" not in part and "\nX-Evil" not in part
 
     def test_inline_part_x_attachment_id_matches_content_id(self):
+        """An inline part's X-Attachment-Id equals its Content-ID."""
         from gmail.gmail_web_mime import _inline_part
 
         part = _inline_part("BND", "img.png", "image/png", b"d", "ii_abc")
         assert "Content-ID: <ii_abc>\r\nX-Attachment-Id: ii_abc\r\n" in part
 
     def test_ascii_filename_is_byte_identical_quoted_string(self):
+        """An ASCII filename is written as a plain quoted string."""
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part("BND", "report.pdf", "application/pdf", b"d")
@@ -543,6 +549,7 @@ class TestFilenameHeaderSafety:
         assert 'filename="report.pdf"' in part
 
     def test_non_ascii_filename_uses_rfc2231(self):
+        """A non-ASCII filename is encoded with RFC 2231."""
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part("BND", "café.pdf", "application/pdf", b"d")
@@ -558,6 +565,7 @@ class TestPartMimeTypeSanitization:
     INJECTED = "application/pdf\r\nContent-Disposition: inline\r\n\r\nINJECTED"
 
     def test_attachment_part_rejects_crlf_mime_type(self):
+        """An attachment MIME type containing CRLF is rejected."""
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part("b", "a.pdf", self.INJECTED, b"x")
@@ -565,6 +573,7 @@ class TestPartMimeTypeSanitization:
         assert 'Content-Type: application/octet-stream; name="a.pdf"' in part
 
     def test_inline_part_rejects_crlf_mime_type(self):
+        """An inline part MIME type containing CRLF is rejected."""
         from gmail.gmail_web_mime import _inline_part
 
         part = _inline_part("b", "a.png", self.INJECTED, b"x", "img1")
@@ -572,12 +581,14 @@ class TestPartMimeTypeSanitization:
         assert 'Content-Type: application/octet-stream; name="a.png"' in part
 
     def test_valid_mime_type_kept_and_trimmed(self):
+        """A valid MIME type is kept, with surrounding whitespace trimmed."""
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part("b", "a.pdf", "  application/pdf ", b"x")
         assert 'Content-Type: application/pdf; name="a.pdf"' in part
 
     def test_end_to_end_web_message_has_no_injected_headers(self):
+        """Hostile filenames and Content-IDs add no headers to a full message."""
         from gmail.gmail_helpers import _prepare_gmail_message_web
 
         raw_b64 = _prepare_gmail_message_web(

@@ -808,6 +808,7 @@ async def test_draft_gmail_message_builds_threaded_html_reply_as_multipart_alter
 
 @pytest.mark.asyncio
 async def test_draft_gmail_message_builds_html_attachments_with_mixed_top_level():
+    """An HTML draft with attachments has a multipart/mixed top level."""
     mock_service = _mock_gmail_service()
     mock_service.users().drafts().create().execute.return_value = {
         "id": "draft_attachments"
@@ -1795,6 +1796,7 @@ async def test_send_gmail_message_quotes_original_when_requested():
 
 @pytest.mark.asyncio
 async def test_send_gmail_message_quoted_reply_signature_follows_block_body():
+    """On a quoted reply, the signature follows a block-level HTML body."""
     signature = "<div>Jane</div>"
     mock_service = _mock_gmail_service()
     mock_service.users().messages().send().execute.return_value = {"id": "sent_reply"}

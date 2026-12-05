@@ -716,6 +716,7 @@ def assemble_web_message(
         raise ValueError("boundary_mixed is required when attachment_parts is provided")
 
     def _head(content_type: str) -> str:
+        """Render the top-level headers followed by the given Content-Type."""
         lines = _render_headers(headers)
         lines.append(f"Content-Type: {content_type}")
         return crlf.join(lines)
