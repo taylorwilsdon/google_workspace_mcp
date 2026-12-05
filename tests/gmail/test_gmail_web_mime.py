@@ -11,6 +11,7 @@ from email import message_from_string
 from email.header import decode_header, make_header
 
 import pytest
+from zoneinfo import ZoneInfo
 
 from gmail.gmail_helpers import (
     _build_web_reply_bodies,
@@ -375,7 +376,7 @@ class TestWebReplyBodies:
     def _bodies(self, **target):
         base = {"from": "Ada Lovelace <ada@example.com>"}
         base.update(target)
-        return _build_web_reply_bodies("Reply", "<div>Reply</div>", base)
+        return _build_web_reply_bodies("Reply", "<div>Reply</div>", base, None)
 
     def test_trail_is_appended_to_both_parts(self):
         plain, html = self._bodies(
@@ -388,12 +389,37 @@ class TestWebReplyBodies:
         assert html.startswith("<div>Reply</div><br>")
         assert f"{build_quote_html('<div>Original line</div>')}</div>" in html
 
-    def test_attribution_keeps_parent_date_offset(self):
+    def test_attribution_keeps_parent_date_offset_without_display_timezone(self):
         plain, html = self._bodies(
             date="Fri, 27 Mar 2026 22:00:00 -0400", text_body="Hi"
         )
         assert "On Fri, 27 Mar 2026 at 22:00, Ada Lovelace" in plain
         assert "On Fri, 27 Mar 2026 at 22:00, Ada Lovelace" in html
+
+    def test_attribution_shown_in_display_timezone(self):
+        # Gmail stamps API-sent mail with its own offset (here -0800); Gmail web
+        # shows the reader that instant in the reader's zone, 17:36 in Israel.
+        target = {
+            "from": "Ada Lovelace <ada@example.com>",
+            "date": "Sat, 28 Nov 2026 07:36:00 -0800",
+            "text_body": "Hi",
+        }
+        plain, html = _build_web_reply_bodies(
+            "Reply", "<div>Reply</div>", target, ZoneInfo("Asia/Jerusalem")
+        )
+        assert "On Sat, 28 Nov 2026 at 17:36, Ada Lovelace" in plain
+        assert "On Sat, 28 Nov 2026 at 17:36, Ada Lovelace" in html
+
+    def test_display_timezone_can_change_the_date(self):
+        target = {
+            "from": "Ada Lovelace <ada@example.com>",
+            "date": "Fri, 27 Mar 2026 22:30:00 -0400",
+            "text_body": "Hi",
+        }
+        plain, _ = _build_web_reply_bodies(
+            "Reply", "<div>Reply</div>", target, ZoneInfo("Asia/Tokyo")
+        )
+        assert "On Sat, 28 Mar 2026 at 11:30, Ada Lovelace" in plain
 
     def test_html_only_parent_keeps_line_breaks_in_plain_quote(self):
         plain, _ = self._bodies(

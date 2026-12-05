@@ -161,6 +161,8 @@ class TestForwardNoteNewlines:
             forward_message="FYI\n\nsee below",
             forward_message_format="html",
             subject_override=None,
+            direction="auto",
+            display_tz=None,
         )
         assert "FYI<br><br>\nsee below<br><br>" in html_body
         assert original_html in html_body
