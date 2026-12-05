@@ -102,6 +102,7 @@ For parameters: [references/gmail.md](references/gmail.md)
 | Download current or historical file | `get_drive_file_download_url` |
 | Create file | `create_drive_file` |
 | Create folder | `create_drive_folder` |
+| Create shortcut | `create_drive_file` (`shortcut_target_id`) |
 | Copy file | `copy_drive_file` |
 | Update file metadata | `update_drive_file` |
 | Share / set permissions | `set_drive_file_permissions` |
@@ -120,9 +121,9 @@ For parameters: [references/drive.md](references/drive.md)
 | Task | Tool |
 |------|------|
 | List calendars | `list_calendars` |
-| Create secondary calendar | `create_calendar` |
+| Create secondary calendar / share calendar, list, update or remove access | `manage_calendar` |
 | Get events | `get_events` |
-| Create/update/delete event | `manage_event` |
+| Create/update/delete/move event | `manage_event` |
 | Out of office (auto-decline) | `manage_out_of_office` |
 | Focus time (auto-decline, DND) | `manage_focus_time` |
 | Check availability | `query_freebusy` |
@@ -136,6 +137,7 @@ For parameters: [references/calendar.md](references/calendar.md)
 | Read doc as Markdown | `get_doc_as_markdown` |
 | Read doc content (raw) | `get_doc_content` |
 | Read plain text with link/chip targets and document segments | `get_doc_content(preserve_context=True)` |
+| Read only the section under one heading | `get_doc_as_markdown(heading=...)` or `get_doc_content(heading=...)` |
 | Create new doc | `create_doc` |
 | Modify text / apply styles (by index or by `heading`) | `modify_doc_text` |
 | Insert elements (tables, lists, breaks) | `insert_doc_elements` |
@@ -144,7 +146,7 @@ For parameters: [references/calendar.md](references/calendar.md)
 | Update paragraph styles | `update_paragraph_style` |
 | Find and replace | `find_and_replace_doc` |
 | Inspect structure | `inspect_doc_structure` |
-| Batch update (multiple ops) | `batch_update_doc` |
+| Batch update (multiple ops, native status dropdowns) | `batch_update_doc` |
 | Headers/footers | `update_doc_headers_footers` |
 | Manage tabs | `manage_doc_tab` |
 | Export to PDF | `export_doc_to_pdf` |
@@ -162,6 +164,8 @@ For parameters: [references/docs.md](references/docs.md)
 | Read cell values | `read_sheet_values` |
 | Write/append/clear values | `modify_sheet_values` |
 | Insert smart chips | `modify_sheet_values` (`chips`) |
+| Copy/paste a range with formulas and formatting | `modify_sheet_values` (`source_range`) |
+| Load rows from a local CSV/TSV file into an existing sheet | `modify_sheet_values` (`file_path`) |
 | Format cells | `format_sheet_range` |
 | Conditional formatting | `manage_conditional_formatting` |
 | Get spreadsheet info | `get_spreadsheet_info` |
@@ -182,12 +186,13 @@ For parameters: [references/sheets.md](references/sheets.md)
 
 | Task | Tool |
 |------|------|
-| Get presentation | `get_presentation` |
-| Get specific slide | `get_page` |
+| List slides and layouts | `get_presentation` (`action="deck"`) |
+| Read a slide's elements and text | `get_presentation` (`action="page"`) |
+| A slide's geometry and styles as JSON | `get_presentation` (`action="markup"`) |
 | Look at a slide (render to image) | `render_page_to_image` |
 | Create presentation | `create_presentation` |
 | Batch update | `batch_update_presentation` |
-| Speaker notes | `get_presentation` (`include_speaker_notes`) + `batch_update_presentation` |
+| Speaker notes | `get_presentation` (`action="page"`) + `batch_update_presentation` |
 | Comments | `manage_presentation_comment` / `list_presentation_comments` |
 
 For parameters: [references/slides.md](references/slides.md)
@@ -224,7 +229,7 @@ For parameters: [references/tasks.md](references/tasks.md)
 |------|------|
 | Search contacts | `search_contacts` |
 | Get contact | `get_contact` |
-| Manage contact (CRUD) | `manage_contact` |
+| Manage contact (CRUD, set/remove photo) | `manage_contact` |
 | Batch manage contacts | `manage_contacts_batch` |
 | List contact groups | `list_contact_groups` |
 | Get contact group | `get_contact_group` |
@@ -238,6 +243,7 @@ For parameters: [references/contacts.md](references/contacts.md)
 | Task | Tool |
 |------|------|
 | List spaces | `list_spaces` |
+| List a space's members | `list_spaces` (`space_id`) |
 | Get messages | `get_messages` |
 | Search messages | `search_messages` |
 | Send message | `send_message` |
