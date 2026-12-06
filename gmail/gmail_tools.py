@@ -53,6 +53,7 @@ from core.gcs_attachment_storage import gcs_files_enabled
 from core.config import get_transport_mode, is_extended_name_lookup_enabled
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
+    _format_http_error_for_log,
     GOOGLE_API_WRITE_RETRIES,
     handle_http_errors,
     open_validated_file,
@@ -1059,10 +1060,13 @@ async def _people_search_tier(
             if missing_scopes is not None:
                 missing_scopes.add(scope)
         else:
-            logger.info("People name lookup tier failed: %s", e)
+            # Not str(e): the request URI carries the searched address.
+            logger.info(
+                "People name lookup tier failed: %s", _format_http_error_for_log(e)
+            )
         return None
     except Exception as e:
-        logger.info("People name lookup tier failed: %s", e)
+        logger.info("People name lookup tier failed: %s", type(e).__name__)
         return None
 
     if not isinstance(result, dict):

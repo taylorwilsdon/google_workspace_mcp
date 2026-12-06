@@ -1090,3 +1090,41 @@ async def test_people_tier_ignores_scope_markers_in_the_request_uri():
     )
 
     assert missing == set()
+
+
+@pytest.mark.asyncio
+async def test_people_tier_failure_log_omits_the_searched_address(caplog):
+    """A quota or policy error is logged without the address in the request query."""
+    import json
+    import logging
+
+    import httplib2
+    from googleapiclient.errors import HttpError
+
+    from gmail.gmail_tools import _people_search_tier
+
+    content = json.dumps(
+        {"error": {"code": 429, "errors": [{"reason": "rateLimitExceeded"}]}}
+    ).encode()
+    error = HttpError(
+        httplib2.Response({"status": 429}),
+        content,
+        uri="https://people.googleapis.com/v1/people:searchContacts"
+        "?query=ada%40example.com",
+    )
+    request = Mock()
+    request.return_value.execute.side_effect = error
+
+    with caplog.at_level(logging.INFO, logger="gmail.gmail_tools"):
+        await _people_search_tier(
+            request,
+            {},
+            "ada@example.com",
+            results_key="results",
+            wrap_key="person",
+            scope="scope-x",
+            missing_scopes=set(),
+        )
+
+    assert "People name lookup tier failed" in caplog.text
+    assert "ada" not in caplog.text
