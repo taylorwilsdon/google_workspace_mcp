@@ -3607,7 +3607,7 @@ async def send_gmail_message(
         to, cc = _derive_reply_all_recipients(
             target_reply, {user_google_email, sender_email}, to, cc
         )
-    if not to:
+    if not (to or "").strip():
         raise UserInputError(
             f"Could not derive a recipient from thread '{thread_id}'. Pass 'to' explicitly."
         )

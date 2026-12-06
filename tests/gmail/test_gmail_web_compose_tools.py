@@ -1176,3 +1176,23 @@ async def test_directory_tier_skipped_in_delegated_mode(monkeypatch):
 
     assert name is None
     people.people.return_value.searchDirectoryPeople.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_send_rejects_a_blank_to():
+    """A whitespace-only To is rejected instead of sending a Cc-only message."""
+    from core.utils import UserInputError
+
+    gmail = _gmail_service()
+    with pytest.raises(UserInputError):
+        await _unwrap(send_gmail_message)(
+            service=gmail,
+            user_google_email="grace@example.org",
+            to=" ",
+            cc="bob@example.com",
+            subject="Project sync",
+            body="Hello",
+            include_signature=False,
+        )
+    send = gmail.users.return_value.messages.return_value.send
+    assert all("body" not in c.kwargs for c in send.call_args_list)
