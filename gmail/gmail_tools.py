@@ -1182,6 +1182,10 @@ def _split_resolved_attachments(
         # and works whether or not the caller pre-resolved file paths).
         resolved_bytes = attachment.get("_resolved_bytes")
         raw_data = attachment.get("data")
+        if not isinstance(raw_data, (bytes, bytearray)):
+            # Only internal callers pass ``data``, as bytes. Anything else is not
+            # file content: fall through to content/path, or report it missing.
+            raw_data = None
         content_base64 = attachment.get("content")
         file_path = attachment.get("path")
 

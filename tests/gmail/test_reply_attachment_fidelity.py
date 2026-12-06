@@ -437,6 +437,25 @@ def test_split_prefers_path_over_content(tmp_path, monkeypatch):
     assert attach_parts[0]["data"] == b"from disk"
 
 
+def test_split_ignores_non_bytes_data():
+    """A string ``data`` is not file content: it reports an error, or yields to content."""
+    _, attach_parts, count, errors = _split_resolved_attachments(
+        [
+            {"data": "not bytes", "filename": "a.txt"},
+            {
+                "data": "not bytes",
+                "content": base64.b64encode(b"from content").decode(),
+                "filename": "b.txt",
+            },
+            {"data": b"raw bytes", "filename": "c.txt"},
+        ]
+    )
+
+    assert count == 2
+    assert len(errors) == 1 and errors[0].startswith("a.txt:")
+    assert [p["data"] for p in attach_parts] == [b"from content", b"raw bytes"]
+
+
 def test_split_skips_error_entries():
     """Error entries must be reported in errors and not counted."""
     inline_parts, attach_parts, count, errors = _split_resolved_attachments(
