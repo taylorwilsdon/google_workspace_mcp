@@ -590,6 +590,27 @@ class TestPartMimeTypeSanitization:
         part = _attachment_part("b", "a.pdf", "  application/pdf ", b"x")
         assert 'Content-Type: application/pdf; name="a.pdf"' in part
 
+    @pytest.mark.parametrize(
+        "mime_type, content_type",
+        [
+            ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+            ('text/plain;charset="utf-8"', 'text/plain; charset="utf-8"'),
+            ("text/plain; charset=utf-8; name=other.txt", "text/plain; charset=utf-8"),
+            ("text/plain; charset", "application/octet-stream"),
+            ("text/plain; charset=utf 8", "application/octet-stream"),
+            ("text/plain; charset=utf-8\x00", "application/octet-stream"),
+        ],
+    )
+    def test_mime_type_parameters_kept_when_valid(self, mime_type, content_type):
+        """Valid parameters such as charset survive; a malformed one falls back."""
+        from gmail.gmail_web_mime import _attachment_part, _inline_part
+
+        for part in (
+            _attachment_part("b", "a.txt", mime_type, b"x"),
+            _inline_part("b", "a.txt", mime_type, b"x", "img1"),
+        ):
+            assert f'Content-Type: {content_type}; name="a.txt"\r\n' in part
+
     def test_end_to_end_web_message_has_no_injected_headers(self):
         """Hostile filenames and Content-IDs add no headers to a full message."""
         from gmail.gmail_helpers import _prepare_gmail_message_web

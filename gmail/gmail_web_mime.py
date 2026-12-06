@@ -479,19 +479,38 @@ def _mime_filename_params(filename: str) -> Tuple[str, str]:
     return f'name="{esc}"', f'filename="{esc}"'
 
 
+_MIME_TOKEN = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
 _MIME_TYPE_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*"
+)
+_MIME_PARAM_RE = re.compile(
+    rf'\s*({_MIME_TOKEN})\s*=\s*({_MIME_TOKEN}|"(?:[^"\\\x00-\x1f\x7f]|\\[ -~])*")\s*'
 )
 
 
 def _safe_mime_type(mime_type: Optional[str]) -> str:
-    """Return *mime_type* trimmed if it is a bare ``type/subtype`` token.
+    """Return *mime_type* as ``type/subtype`` plus its valid parameters.
 
-    Anything else (empty, parameters, CR/LF header injection) becomes
-    ``application/octet-stream`` so a caller value cannot add header lines.
+    Parameters such as ``charset`` are kept (RFC 2045). A caller ``name`` is
+    dropped, since the part sets its own. Anything malformed (empty, a bad
+    parameter, CR/LF/NUL header injection) becomes ``application/octet-stream``
+    so a caller value cannot add header lines.
     """
-    value = (mime_type or "").strip()
-    return value if _MIME_TYPE_RE.fullmatch(value) else "application/octet-stream"
+    value = mime_type or ""
+    if any(c in value for c in "\r\n\x00"):
+        return "application/octet-stream"
+    base, *params = value.split(";")
+    base = base.strip()
+    if not _MIME_TYPE_RE.fullmatch(base):
+        return "application/octet-stream"
+    kept = []
+    for param in params:
+        match = _MIME_PARAM_RE.fullmatch(param)
+        if not match:
+            return "application/octet-stream"
+        if match.group(1).lower() != "name":
+            kept.append(f"{match.group(1)}={match.group(2)}")
+    return "; ".join([base, *kept])
 
 
 def _b64_crlf(data: bytes) -> str:
