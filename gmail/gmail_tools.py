@@ -1276,6 +1276,8 @@ def _split_resolved_attachments(
 
             if not mime_type:
                 mime_type = "application/octet-stream"
+            if not isinstance(mime_type, str):
+                raise ValueError("mime_type must be a string")
 
             if content_id:
                 cid_value = _normalize_attachment_content_id(content_id)

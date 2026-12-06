@@ -770,3 +770,26 @@ def test_reply_recipient_skips_a_reply_to_with_no_mailboxes():
         == "Ada <ada@example.com>"
     )
     assert _first_parseable_address_list("Undisclosed recipients:;", None) is None
+
+
+def test_split_reports_a_non_string_mime_type():
+    """A non-string mime_type is a per-file error, so a valid sibling still attaches."""
+    from gmail.gmail_helpers import _prepare_gmail_message_web
+
+    _, attach_parts, count, errors = _split_resolved_attachments(
+        [
+            {"data": b"ok", "filename": "ok.txt", "mime_type": "text/plain"},
+            {"data": b"bad", "filename": "bad.txt", "mime_type": 42},
+        ]
+    )
+
+    assert count == 1 and [p["filename"] for p in attach_parts] == ["ok.txt"]
+    assert len(errors) == 1 and errors[0].startswith("bad.txt")
+    _prepare_gmail_message_web(
+        subject="s",
+        plain_body="p",
+        html_body="<div>p</div>",
+        to="r@example.com",
+        from_email="s@example.com",
+        attachment_parts=attach_parts,
+    )
