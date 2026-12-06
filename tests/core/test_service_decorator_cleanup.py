@@ -150,6 +150,8 @@ async def test_require_multiple_services_recycles_connections_on_success(
         resolved_scopes,
         mcp_session_id,
         authenticated_user,
+        *,
+        allow_auth_flow,
     ):
         return services[service_name], user_google_email
 
@@ -207,6 +209,8 @@ async def test_require_multiple_services_collects_after_partial_auth_failure(
         resolved_scopes,
         mcp_session_id,
         authenticated_user,
+        *,
+        allow_auth_flow,
     ):
         if service_name == "drive":
             return drive_service, user_google_email
@@ -288,3 +292,255 @@ async def test_require_multiple_services_frees_clients_before_returning(
 
     assert await sample_tool(user_google_email="user@example.com") == "ok"
     assert [ref() for ref in refs] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_require_multiple_services_optional_failure_injects_none(monkeypatch):
+    """An optional service that fails to authenticate is injected as None instead
+    of failing the whole tool, so the primary action still runs (graceful
+    degradation). The required service is unaffected."""
+    _patch_common_decorator_state(monkeypatch)
+    events = []
+    gmail_service = _FakeService("gmail", events)
+
+    async def fake_authenticate_service(
+        use_oauth21,
+        service_name,
+        service_version,
+        tool_name,
+        user_google_email,
+        resolved_scopes,
+        mcp_session_id,
+        authenticated_user,
+        *,
+        allow_auth_flow,
+    ):
+        if service_name == "gmail":
+            return gmail_service, user_google_email
+        # The optional People service lacks the contacts scope.
+        raise service_decorator.GoogleAuthenticationError("contacts scope missing")
+
+    monkeypatch.setattr(
+        service_decorator, "_authenticate_service", fake_authenticate_service
+    )
+    monkeypatch.setattr(
+        service_decorator,
+        "_release_google_service_cycles",
+        lambda: events.append("collect"),
+    )
+
+    @service_decorator.require_multiple_services(
+        [
+            {
+                "service_type": "gmail",
+                "scopes": "gmail_read",
+                "param_name": "service",
+            },
+            {
+                "service_type": "people",
+                "scopes": "contacts_read",
+                "param_name": "people_service",
+                "optional": True,
+            },
+        ]
+    )
+    async def sample_tool(service, people_service, user_google_email: str):
+        assert service is gmail_service
+        assert people_service is None  # degraded gracefully
+        events.append("func")
+        return "ran"
+
+    result = await sample_tool(user_google_email="user@example.com")
+    _pooled(events)
+
+    assert result == "ran"
+    # Tool ran; only the gmail service was created and recycled.
+    assert events == ["func", "collect", "pool:http:gmail"]
+
+
+@pytest.mark.asyncio
+async def test_require_multiple_services_optional_non_auth_error_reraises(monkeypatch):
+    """An optional service that fails with a NON-auth error must NOT be swallowed
+    -- only authentication failures degrade gracefully. Real bugs surface."""
+    _patch_common_decorator_state(monkeypatch)
+    events = []
+    gmail_service = _FakeService("gmail", events)
+
+    async def fake_authenticate_service(
+        use_oauth21,
+        service_name,
+        service_version,
+        tool_name,
+        user_google_email,
+        resolved_scopes,
+        mcp_session_id,
+        authenticated_user,
+        *,
+        allow_auth_flow,
+    ):
+        if service_name == "gmail":
+            return gmail_service, user_google_email
+        # A non-auth failure (e.g. a bug building the optional service).
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr(
+        service_decorator, "_authenticate_service", fake_authenticate_service
+    )
+    monkeypatch.setattr(
+        service_decorator,
+        "_release_google_service_cycles",
+        lambda: events.append("collect"),
+    )
+
+    @service_decorator.require_multiple_services(
+        [
+            {"service_type": "gmail", "scopes": "gmail_read", "param_name": "service"},
+            {
+                "service_type": "people",
+                "scopes": "contacts_read",
+                "param_name": "people_service",
+                "optional": True,
+            },
+        ]
+    )
+    async def sample_tool(service, people_service, user_google_email: str):
+        events.append("func")
+        return "ran"
+
+    with pytest.raises(RuntimeError, match="unexpected boom"):
+        await sample_tool(user_google_email="user@example.com")
+
+    # The tool body never ran -- the non-auth error propagated.
+    assert "func" not in events
+    # The already-opened Gmail service is still cleaned up on the re-raise path
+    # (no leak when an optional service fails non-auth).
+    assert events == ["close:gmail", "collect"]
+
+
+def test_require_multiple_services_required_scopes_exclude_optional_services():
+    """Tool filtering must not demand an optional service's scopes: a missing
+    optional scope degrades at call time, so it must not hide the tool."""
+
+    @service_decorator.require_multiple_services(
+        [
+            {
+                "service_type": "gmail",
+                "scopes": "gmail_read",
+                "param_name": "service",
+            },
+            {
+                "service_type": "people",
+                "scopes": "contacts_read",
+                "param_name": "people_service",
+                "optional": True,
+            },
+        ]
+    )
+    async def sample_tool(service, people_service, user_google_email: str):
+        return "ran"
+
+    required = sample_tool._required_google_scopes
+    assert required == service_decorator._resolve_scopes("gmail_read")
+    assert not set(service_decorator._resolve_scopes("contacts_read")) & set(required)
+
+
+@pytest.mark.asyncio
+async def test_optional_service_legacy_build_failure_reraises(monkeypatch):
+    """Legacy OAuth wraps a service-construction failure; for an optional
+    service that must still surface, not degrade to None like a missing scope."""
+    _patch_common_decorator_state(monkeypatch)
+    events = []
+    gmail_service = _FakeService("gmail", events)
+
+    async def fake_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    def fake_build(service_name, version, credentials):
+        if service_name == "gmail":
+            return gmail_service
+        raise RuntimeError("discovery boom")
+
+    monkeypatch.setattr(service_decorator, "is_service_account_enabled", lambda: False)
+    monkeypatch.setattr(google_auth, "get_fastmcp_session_id", lambda: None)
+    monkeypatch.setattr(google_auth, "get_fastmcp_context", None)
+    monkeypatch.setattr(google_auth.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(
+        google_auth,
+        "get_credentials",
+        lambda **kwargs: SimpleNamespace(valid=True, id_token=None),
+    )
+    monkeypatch.setattr(google_auth, "build_google_service", fake_build)
+    monkeypatch.setattr(
+        service_decorator,
+        "_release_google_service_cycles",
+        lambda: events.append("collect"),
+    )
+
+    @service_decorator.require_multiple_services(
+        [
+            {"service_type": "gmail", "scopes": "gmail_read", "param_name": "service"},
+            {
+                "service_type": "people",
+                "scopes": "contacts_read",
+                "param_name": "people_service",
+                "optional": True,
+            },
+        ]
+    )
+    async def sample_tool(service, people_service, user_google_email: str):
+        events.append("func")
+        return "ran"
+
+    with pytest.raises(google_auth.GoogleServiceBuildError, match="discovery boom"):
+        await sample_tool(user_google_email="user@example.com")
+    assert "func" not in events
+
+
+@pytest.mark.asyncio
+async def test_optional_service_outside_permissions_is_not_authenticated(monkeypatch):
+    """Under --permissions, an optional service whose scopes are not allowed is
+    injected as None without authenticating, even if the token carries them."""
+    _patch_common_decorator_state(monkeypatch)
+    events = []
+    authenticated = []
+
+    async def fake_authenticate_service(
+        use_oauth21,
+        service_name,
+        service_version,
+        tool_name,
+        user_google_email,
+        resolved_scopes,
+        mcp_session_id,
+        authenticated_user,
+        *,
+        allow_auth_flow,
+    ):
+        authenticated.append(service_name)
+        return _FakeService(service_name, events), user_google_email
+
+    monkeypatch.setattr(
+        service_decorator, "_authenticate_service", fake_authenticate_service
+    )
+    monkeypatch.setattr(
+        service_decorator,
+        "get_allowed_scopes_set",
+        lambda: set(service_decorator._resolve_scopes("gmail_read")),
+    )
+
+    @service_decorator.require_multiple_services(
+        [
+            {"service_type": "gmail", "scopes": "gmail_read", "param_name": "service"},
+            {
+                "service_type": "people",
+                "scopes": "contacts_read",
+                "param_name": "people_service",
+                "optional": True,
+            },
+        ]
+    )
+    async def sample_tool(service, people_service, user_google_email: str):
+        return people_service
+
+    assert await sample_tool(user_google_email="user@example.com") is None
+    assert authenticated == ["gmail"]
