@@ -545,8 +545,8 @@ class TestFilenameHeaderSafety:
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part("BND", "report.pdf", "application/pdf", b"d")
-        assert 'name="report.pdf"' in part
-        assert 'filename="report.pdf"' in part
+        assert 'Content-Type: application/pdf; name="report.pdf"\r\n' in part
+        assert 'Content-Disposition: attachment; filename="report.pdf"\r\n' in part
 
     def test_non_ascii_filename_uses_rfc2231(self):
         """A non-ASCII filename is encoded with RFC 2231."""
@@ -555,8 +555,11 @@ class TestFilenameHeaderSafety:
         part = _attachment_part("BND", "café.pdf", "application/pdf", b"d")
         # No raw non-ASCII bytes leak into the header; RFC 2231 extended params used.
         assert "café.pdf" not in part
-        assert "name*=UTF-8''caf%C3%A9.pdf" in part
-        assert "filename*=UTF-8''caf%C3%A9.pdf" in part
+        assert "Content-Type: application/pdf; name*=UTF-8''caf%C3%A9.pdf\r\n" in part
+        assert (
+            "Content-Disposition: attachment; filename*=UTF-8''caf%C3%A9.pdf\r\n"
+            in part
+        )
 
 
 class TestPartMimeTypeSanitization:
