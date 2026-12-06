@@ -34,10 +34,24 @@ def test_flag_parsing(monkeypatch, value, expected):
     assert is_extended_name_lookup_enabled() is expected
 
 
+# Startup state the scope modules hold; a reload resets it to the defaults.
+_SHARED_STATE = (
+    (scopes, "_ENABLED_TOOLS"),
+    (scopes, "_READ_ONLY_MODE"),
+    (permissions, "_PERMISSIONS"),
+)
+
+
 class TestScopes:
+    def setup_method(self):
+        self._saved = [getattr(module, name) for module, name in _SHARED_STATE]
+
     def teardown_method(self):
         importlib.reload(scopes)
         importlib.reload(permissions)
+        # Restore the tool selection and mode flags the reload reset.
+        for (module, name), value in zip(_SHARED_STATE, self._saved):
+            setattr(module, name, value)
 
     def test_default_requests_no_new_scopes(self, monkeypatch):
         monkeypatch.delenv("GMAIL_EXTENDED_NAME_LOOKUP", raising=False)
@@ -118,3 +132,18 @@ async def test_flag_off_note_names_only_contacts_scope(monkeypatch):
     assert "contacts.readonly" in result
     assert "contacts.other.readonly" not in result
     assert "directory.readonly" not in result
+
+
+def test_scope_reloads_keep_the_selection_and_mode_flags(monkeypatch):
+    """Reloading the scope modules in TestScopes keeps the shared state set at startup."""
+    monkeypatch.setattr(scopes, "_ENABLED_TOOLS", ["gmail"])
+    monkeypatch.setattr(scopes, "_READ_ONLY_MODE", True)
+    monkeypatch.setattr(permissions, "_PERMISSIONS", {"gmail": "send"})
+
+    suite = TestScopes()
+    suite.setup_method()
+    suite.teardown_method()
+
+    assert importlib.import_module("auth.scopes")._ENABLED_TOOLS == ["gmail"]
+    assert importlib.import_module("auth.scopes")._READ_ONLY_MODE is True
+    assert importlib.import_module("auth.permissions")._PERMISSIONS == {"gmail": "send"}
