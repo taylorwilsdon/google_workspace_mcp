@@ -11,7 +11,6 @@ import hashlib
 import itertools
 import logging
 import re
-import secrets
 import ssl
 import sys
 from collections import Counter, OrderedDict
@@ -40,6 +39,7 @@ from core.utils import UserInputError
 from gmail.gmail_web_mime import (
     TextDirection,
     assemble_alternative,
+    assemble_web_message,
     base_text_direction,
     build_forwarded_container_html,
     build_forwarded_plain,
@@ -463,11 +463,6 @@ def _normalize_email(address: str) -> str:
     local, _, domain = addr.partition("@")
     local = local.split("+", 1)[0]
     return f"{local}@{domain}"
-
-
-def _new_attachment_id() -> str:
-    """Return a random attachment id in the shape Gmail web uses (``f_...``)."""
-    return f"f_{secrets.token_hex(5)}"
 
 
 def _generate_gmail_web_url(
@@ -1450,14 +1445,18 @@ def _web_quote_attribution(
 
 
 def _resolve_reply_quote(
-    target: Optional[Mapping[str, Any]], web_path: bool
+    target: Optional[Mapping[str, Any]], require_attribution: bool
 ) -> tuple[Optional[Mapping[str, Any]], str]:
-    """Return the parent to quote, or None and a tool-result note saying why not."""
+    """Return the parent to quote, or None and a tool-result note saying why not.
+
+    ``require_attribution`` also drops a parent with no parseable From address
+    or Date; without it, the quote keeps a reduced attribution line.
+    """
     if target is None:
         reason = "the message being replied to could not be loaded from the thread"
     elif target.get("body_error"):
         reason = f"its body could not be fetched ({target['body_error']})"
-    elif web_path and _web_quote_attribution(target) is None:
+    elif require_attribution and _web_quote_attribution(target) is None:
         reason = "it has no parseable From address or Date header"
     else:
         return target, ""
@@ -1470,13 +1469,16 @@ def _build_web_reply_bodies(
     """Append a Gmail-web ``gmail_quote`` reply trail to both body parts.
 
     ``target`` is the parent message from the thread reply context. When it
-    lacks a usable sender address or date (see ``_web_quote_attribution``), the
-    bodies are returned unchanged so the reply still sends, just without a quote.
+    lacks a usable sender address or date, the quote is still appended and the
+    attribution leaves out what is missing. Callers that want such a parent
+    dropped instead filter it out first (see ``_resolve_reply_quote``).
     """
-    attribution = _web_quote_attribution(target)
-    if attribution is None:
-        return new_plain, new_html
-    parent_name, parent_email, parent_dt = attribution
+    raw_from = (target.get("from") or "").strip()
+    parent_name, parent_email = parseaddr(raw_from)
+    if "@" not in parent_email:
+        parent_email = ""
+    parent_dt = _parse_message_date(target.get("date") or "")
+    parent_name = parent_name.strip() or parent_email or raw_from or "unknown"
     parent_text, parent_html = _fill_missing_body(
         target.get("text_body") or "", target.get("html_body") or ""
     )
@@ -1621,13 +1623,21 @@ def _prepare_gmail_message_web(
     from_email: Optional[str] = None,
     from_name: Optional[str] = None,
     priority: MessagePriority = "normal",
+    inline_parts: Optional[List[Dict[str, Any]]] = None,
+    attachment_parts: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Assemble a Gmail-web faithful ``multipart/alternative`` raw message.
+    """Assemble a Gmail-web faithful raw message.
 
     ``plain_body`` and ``html_body`` are the finished text/plain and text/html
     parts. Headers are authored in Gmail's order; To/Cc/Bcc are validated and
     their non-ASCII display names RFC 2047 encoded. Message-ID is left for
     Gmail to assign. Returns the base64url raw message.
+
+    ``inline_parts`` (``{filename, mime_type, data, content_id}``) and
+    ``attachment_parts`` (``{filename, mime_type, data}``) pick the smallest
+    structure Gmail web uses: ``multipart/alternative`` alone, wrapped in
+    ``multipart/related`` for inline images, in ``multipart/mixed`` for
+    regular attachments, or both.
     """
     subject = _reply_subject(_checked_header("Subject", subject), in_reply_to)
     if not subject.isascii():
@@ -1655,11 +1665,24 @@ def _prepare_gmail_message_web(
 
     headers.extend(_priority_headers(priority))
 
-    message = assemble_alternative(
+    if not inline_parts and not attachment_parts:
+        message = assemble_alternative(
+            headers=headers,
+            plain_text=plain_body,
+            html_text=html_body,
+            boundary=gmail_boundary(),
+        )
+        return encode_raw(message)
+
+    message = assemble_web_message(
         headers=headers,
         plain_text=plain_body,
         html_text=html_body,
-        boundary=gmail_boundary(),
+        inline_parts=inline_parts or None,
+        attachment_parts=attachment_parts or None,
+        boundary_alt=gmail_boundary(),
+        boundary_related=gmail_boundary() if inline_parts else None,
+        boundary_mixed=gmail_boundary(),
     )
     return encode_raw(message)
 
@@ -1679,12 +1702,15 @@ def _build_web_compose_raw(
     direction: TextDirection,
     reply_target: Optional[Mapping[str, Any]],
     priority: MessagePriority,
+    inline_parts: List[Dict[str, Any]],
+    attachment_parts: List[Dict[str, Any]],
 ) -> str:
-    """Build a Gmail-web raw message for the attachment-free send/draft paths.
+    """Build a Gmail-web raw message for the send/draft paths.
 
     Both body parts are derived from ``body``; when ``reply_target`` (the
     parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them.
+    appended to them. The classified attachment parts are carried as Gmail
+    web nests them (see ``_prepare_gmail_message_web``).
     """
     plain_part, html_part = _derive_web_bodies(body, body_format, direction)
     if reply_target:
@@ -1703,6 +1729,8 @@ def _build_web_compose_raw(
         from_email=from_email,
         from_name=from_name,
         priority=priority,
+        inline_parts=inline_parts,
+        attachment_parts=attachment_parts,
     )
 
 
