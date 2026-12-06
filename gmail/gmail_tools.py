@@ -1045,7 +1045,12 @@ async def _people_search_tier(
         result = await asyncio.to_thread(request_factory(**params).execute)
     except HttpError as e:
         status = _http_error_status(e)
-        details = f"{e} {e.content!r}".lower()
+        # The response body only: str(e) includes the request URI, whose query
+        # is the searched address and could spell a marker.
+        content = e.content or b""
+        if isinstance(content, bytes):
+            content = content.decode("utf-8", "replace")
+        details = content.lower()
         scope_error = status == 401 or (
             status == 403
             and any(marker in details for marker in _PEOPLE_SCOPE_ERROR_MARKERS)

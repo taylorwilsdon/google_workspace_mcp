@@ -1054,3 +1054,39 @@ async def test_forward_resolves_recipient_display_name(as_draft):
 
     raw = _raw_drafted(gmail) if as_draft else _raw_sent(gmail)
     assert "To: Ada Lovelace <ada@example.com>" in raw
+
+
+@pytest.mark.asyncio
+async def test_people_tier_ignores_scope_markers_in_the_request_uri():
+    """A searched address that spells a scope marker does not fake a scope error."""
+    import json
+
+    import httplib2
+    from googleapiclient.errors import HttpError
+
+    from gmail.gmail_tools import _people_search_tier
+
+    content = json.dumps(
+        {"error": {"code": 403, "errors": [{"reason": "domainPolicy"}], "message": "x"}}
+    ).encode()
+    error = HttpError(
+        httplib2.Response({"status": 403}),
+        content,
+        uri="https://people.googleapis.com/v1/people:searchContacts"
+        "?query=insufficientpermissions%40example.com",
+    )
+    request = Mock()
+    request.return_value.execute.side_effect = error
+    missing: set = set()
+
+    await _people_search_tier(
+        request,
+        {},
+        "insufficientpermissions@example.com",
+        results_key="results",
+        wrap_key="person",
+        scope="scope-x",
+        missing_scopes=missing,
+    )
+
+    assert missing == set()
