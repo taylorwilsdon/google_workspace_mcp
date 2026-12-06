@@ -512,6 +512,7 @@ _MIME_TOKEN = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
 _MIME_TYPE_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*"
 )
+_MAX_MIME_PARAMS = 200  # characters of kept parameters, well under the line limit
 _MIME_PARAM_RE = re.compile(
     rf'\s*({_MIME_TOKEN})\s*=\s*({_MIME_TOKEN}|"(?:[^"\\\x00-\x1f\x7f]|\\[ -~])*")\s*'
 )
@@ -521,8 +522,9 @@ def _safe_mime_type(mime_type: Optional[str]) -> str:
     """Return *mime_type* as ``type/subtype`` plus its valid parameters.
 
     Parameters such as ``charset`` are kept (RFC 2045). A caller ``name`` is
-    dropped, since the part sets its own. Anything malformed (empty, a bad
-    parameter, CR/LF/NUL header injection) becomes ``application/octet-stream``
+    dropped, since the part sets its own, and parameters over 200 characters
+    in all are dropped. Anything malformed (empty, a bad parameter, CR/LF/NUL
+    header injection) becomes ``application/octet-stream``
     so a caller value cannot add header lines.
     """
     value = mime_type or ""
@@ -539,7 +541,12 @@ def _safe_mime_type(mime_type: Optional[str]) -> str:
             return "application/octet-stream"
         if match.group(1).lower() != "name":
             kept.append(f"{match.group(1)}={match.group(2)}")
-    return "; ".join([base, *kept])
+    params = "; ".join(kept)
+    if len(params) > _MAX_MIME_PARAMS:
+        # Too long for one header line next to the name parameter; no real
+        # client needs it, so keep just the type rather than fold it.
+        return base
+    return f"{base}; {params}" if params else base
 
 
 def _b64_crlf(data: bytes) -> str:
