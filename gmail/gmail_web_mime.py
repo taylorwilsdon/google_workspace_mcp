@@ -478,7 +478,9 @@ _MAX_LINE = 998  # RFC 5322 hard limit, excluding CRLF
 _SEGMENT_CHARS = 60  # value characters per folded RFC 2231 continuation line
 
 
-def _mime_filename_params(filename: str) -> Tuple[List[str], List[str]]:
+def _mime_filename_params(
+    filename: str, content_type: str
+) -> Tuple[List[str], List[str]]:
     """Return the ``name`` and ``filename`` parameters for a MIME part.
 
     Each is a list: one parameter in the usual case, or RFC 2231 continuation
@@ -506,9 +508,13 @@ def _mime_filename_params(filename: str) -> Tuple[List[str], List[str]]:
             for i in range(0, len(units), _SEGMENT_CHARS)
         ]
         params = [f"*={encoded}"]
-    # Fold only when the one-line form could break the line limit; the
-    # longest prefix is "Content-Disposition: attachment; filename".
-    if len("Content-Disposition: attachment; filename") + len(params[0]) > _MAX_LINE:
+    # Fold only when the one-line form could break the line limit on either
+    # header: Content-Type (with *content_type*) or Content-Disposition.
+    prefix = max(
+        len(f"Content-Type: {content_type}; name"),
+        len("Content-Disposition: attachment; filename"),
+    )
+    if prefix + len(params[0]) > _MAX_LINE:
         params = [f"*{i}{chunk}" for i, chunk in enumerate(chunks)]
     return [f"name{p}" for p in params], [f"filename{p}" for p in params]
 
@@ -542,17 +548,20 @@ def _safe_mime_type(mime_type: Optional[str]) -> str:
     value = mime_type or ""
     if any(c in value for c in "\r\n\x00"):
         return "application/octet-stream"
-    base, *params = value.split(";")
+    base, sep, rest = value.partition(";")
     base = base.strip()
     if not _MIME_TYPE_RE.fullmatch(base):
         return "application/octet-stream"
-    kept = []
-    for param in params:
-        match = _MIME_PARAM_RE.fullmatch(param)
+    # Walk ";param=value" pieces in order, so a ";" inside a quoted value
+    # stays part of that value instead of splitting it.
+    tail, pos, kept = sep + rest, 0, []
+    while pos < len(tail):
+        match = tail[pos] == ";" and _MIME_PARAM_RE.match(tail, pos + 1)
         if not match:
             return "application/octet-stream"
         if match.group(1).lower() != "name":
             kept.append(f"{match.group(1)}={match.group(2)}")
+        pos = match.end()
     params = "; ".join(kept)
     if len(params) > _MAX_MIME_PARAMS:
         # Too long for one header line next to the name parameter; no real
@@ -579,14 +588,13 @@ def _attachment_part(
     matching ``Content-ID`` on every regular attachment.
     """
     crlf = "\r\n"
-    name_params, filename_params = _mime_filename_params(filename)
+    content_type = _safe_mime_type(mime_type)
+    name_params, filename_params = _mime_filename_params(filename, content_type)
     attachment_id = _new_attachment_id()
     return crlf.join(
         [
             f"--{outer_boundary}",
-            _header_with_params(
-                f"Content-Type: {_safe_mime_type(mime_type)}", name_params
-            ),
+            _header_with_params(f"Content-Type: {content_type}", name_params),
             _header_with_params("Content-Disposition: attachment", filename_params),
             "Content-Transfer-Encoding: base64",
             f"Content-ID: <{attachment_id}>",
@@ -602,7 +610,8 @@ def _inline_part(
 ) -> str:
     """Render one ``Content-Disposition: inline`` MIME part (cid image)."""
     crlf = "\r\n"
-    name_params, filename_params = _mime_filename_params(filename)
+    content_type = _safe_mime_type(mime_type)
+    name_params, filename_params = _mime_filename_params(filename, content_type)
     # Strip CR/LF/NUL from content_id (header-injection defense), then wrap in
     # angle brackets if not already wrapped.
     safe_cid = _strip_header_controls(content_id)
@@ -610,9 +619,7 @@ def _inline_part(
     return crlf.join(
         [
             f"--{outer_boundary}",
-            _header_with_params(
-                f"Content-Type: {_safe_mime_type(mime_type)}", name_params
-            ),
+            _header_with_params(f"Content-Type: {content_type}", name_params),
             "Content-Transfer-Encoding: base64",
             f"Content-ID: {cid}",
             f"X-Attachment-Id: {cid[1:-1]}",

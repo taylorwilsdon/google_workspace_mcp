@@ -1490,10 +1490,12 @@ def _first_parseable_address_list(*candidates: Optional[str]) -> Optional[str]:
         if not candidate:
             continue
         try:
-            parse_address_list(candidate)
+            groups = parse_address_list(candidate)
         except ValueError:
             continue
-        return candidate
+        # An empty group ("Undisclosed recipients:;") names nobody to reply to.
+        if any(members for _name, members in groups):
+            return candidate
     return None
 
 
@@ -1612,6 +1614,8 @@ def _split_resolved_attachments(
 
             if not mime_type:
                 mime_type = "application/octet-stream"
+            if not isinstance(mime_type, str):
+                raise ValueError("mime_type must be a string")
 
             if content_id:
                 cid_value = _normalize_attachment_content_id(content_id)
