@@ -11,7 +11,7 @@ import binascii
 import json
 import re
 import mimetypes
-import html
+import os
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
@@ -83,7 +83,6 @@ from gmail.gmail_helpers import (
     _http_error_status,
     _inherit_reply_subject,
     _is_email_reaction,
-    _new_attachment_id,
     _prepare_gmail_message_web,
     _priority_headers,
     _reject_entity_escaped_html_body,
@@ -107,7 +106,11 @@ from gmail.gmail_helpers import (
     thread_message_status,
     update_gmail_filter,
 )
-from gmail.gmail_web_mime import TextDirection
+from gmail.gmail_web_mime import (
+    TextDirection,
+    _new_attachment_id,
+    parse_address_list,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -698,63 +701,6 @@ def _append_signature_to_body(
     return f"{body}{separator}{signature_text}"
 
 
-def _build_quoted_reply_body(
-    reply_body: str,
-    body_format: Literal["plain", "html"],
-    signature_html: str,
-    original: Dict[str, Any],
-) -> str:
-    """Assemble reply body + signature + quoted original message.
-
-    Used only for replies that carry attachments, which still take the
-    EmailMessage path; attachment-free replies use the Gmail-web quote built by
-    ``_build_web_reply_bodies``.
-
-    Layout:
-        reply_body
-        -- signature --
-        On {date}, {sender} wrote:
-        > quoted original
-    """
-    sender = original.get("from") or "unknown"
-    if original.get("date"):
-        attribution = f"On {original['date']}, {sender} wrote:"
-    else:
-        attribution = f"{sender} wrote:"
-
-    if body_format == "html":
-        signed_body = _append_signature_to_body(reply_body, "html", signature_html)
-
-        # Quoted original
-        orig_html = original.get("html_body") or ""
-        if not orig_html:
-            orig_text = original.get("text_body", "")
-            orig_html = f"<pre>{html.escape(orig_text)}</pre>"
-
-        quote_block = (
-            '<br><br><div class="gmail_quote">'
-            f"<span>{html.escape(attribution)}</span><br>"
-            '<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">'
-            f"{orig_html}"
-            "</blockquote></div>"
-        )
-        return f"{signed_body}{quote_block}"
-
-    # Plain text path
-    sig_block = ""
-    if signature_html and signature_html.strip():
-        sig_text = _signature_html_to_text(signature_html).strip()
-        if sig_text:
-            sig_block = f"\n\n{sig_text}"
-
-    orig_text = original.get("text_body") or ""
-    if not orig_text and original.get("html_body"):
-        orig_text = _html_to_text(original["html_body"])
-    quoted_lines = "\n".join(f"> {line}" for line in orig_text.splitlines())
-
-    return f"{reply_body}{sig_block}\n\n{attribution}\n{quoted_lines}"
-
-
 def _format_attachment_result(attached_count: int, requested_count: int) -> str:
     """Format attachment result message for user-facing responses."""
     if requested_count <= 0:
@@ -1193,6 +1139,208 @@ def _format_resolved_attachment_error(attachment: Dict[str, Any]) -> str:
     if error_type:
         detail = f"{error_type}: {detail}"
     return f"{label}: {detail}"
+
+
+def _first_parseable_address_list(*candidates: Optional[str]) -> Optional[str]:
+    """Return the first candidate that parses as an address list, else None.
+
+    A parent's Reply-To or From can be malformed (a bare display name such as
+    "Ada Lovelace"); a reply draft then starts with no recipient instead of
+    failing.
+    """
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parse_address_list(candidate)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
+def _split_resolved_attachments(
+    resolved: List[Dict[str, Any]],
+) -> tuple[List[dict], List[dict], int, List[str]]:
+    """Split a list of resolved attachments into inline and regular parts.
+
+    Mirrors the classification in ``_prepare_gmail_message``'s attachment
+    loop for the Gmail-web path.
+
+    Args:
+        resolved: List of attachment dicts, each produced by
+            ``_resolve_url_attachments`` (keys: ``_resolved_bytes``/``content``/
+            ``data``, ``filename``, ``mime_type``, optional ``content_id``,
+            optional ``error``).
+
+    Returns:
+        ``(inline_parts, attachment_parts, attached_count, attachment_errors)``
+
+        ``inline_parts`` - dicts for ``_prepare_gmail_message_web``'s inline_parts
+            argument: ``{filename, mime_type, data: bytes, content_id: str}``.
+        ``attachment_parts`` - dicts for the attachment_parts argument:
+            ``{filename, mime_type, data: bytes}``.
+        ``attached_count`` - total valid parts added across both lists.
+        ``attachment_errors`` - user-facing error strings for skipped entries.
+    """
+    inline_parts: List[dict] = []
+    attachment_parts: List[dict] = []
+    attached_count = 0
+    attachment_errors: List[str] = []
+    seen_content_ids: set[str] = set()
+
+    for attachment in resolved:
+        if attachment.get("error"):
+            attachment_errors.append(_format_resolved_attachment_error(attachment))
+            continue
+
+        filename = attachment.get("filename")
+        mime_type = attachment.get("mime_type")
+        content_id = attachment.get("content_id")
+
+        # Accept bytes from four sources: pre-resolved URL bytes, a raw ``data``
+        # bytes value (used by the forward path), base64-encoded content string,
+        # or a local file path (read from disk here so the helper is self-contained
+        # and works whether or not the caller pre-resolved file paths).
+        resolved_bytes = attachment.get("_resolved_bytes")
+        raw_data = attachment.get("data")
+        if not isinstance(raw_data, (bytes, bytearray)):
+            # Only internal callers pass ``data``, as bytes. Anything else is not
+            # file content: fall through to content/path, or report it missing.
+            raw_data = None
+        content_base64 = attachment.get("content")
+        file_path = attachment.get("path")
+
+        try:
+            if resolved_bytes is not None:
+                file_data = resolved_bytes
+                if not filename:
+                    filename = "attachment"
+                if not mime_type:
+                    mime_type = "application/octet-stream"
+            elif raw_data is not None:
+                file_data = raw_data
+                if not filename:
+                    filename = "attachment"
+                if not mime_type:
+                    mime_type = "application/octet-stream"
+            # A file path wins over inline content, as in _prepare_gmail_message.
+            elif content_base64 and not file_path:
+                if not filename:
+                    logger.warning("Skipping attachment: missing filename")
+                    attachment_errors.append(
+                        "attachment: missing filename (content provided without a filename)"
+                    )
+                    continue
+                file_data = base64.b64decode(content_base64)
+                if not mime_type:
+                    mime_type = "application/octet-stream"
+            elif file_path:
+                with open_validated_file(file_path) as f:
+                    path_obj = Path(f.name)
+                    if os.fstat(f.fileno()).st_size > MAX_EMAIL_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
+                            f"{path_obj.name}"
+                        )
+                    # Bound the read too: the file can grow after fstat.
+                    file_data = f.read(MAX_EMAIL_ATTACHMENT_BYTES + 1)
+                    if len(file_data) > MAX_EMAIL_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
+                            f"{path_obj.name}"
+                        )
+                if not filename:
+                    filename = path_obj.name
+                if not mime_type:
+                    mime_type, _ = mimetypes.guess_type(str(path_obj))
+                    if not mime_type:
+                        mime_type = "application/octet-stream"
+            else:
+                logger.warning(
+                    "Skipping attachment: no data, _resolved_bytes, content, or path"
+                )
+                attachment_errors.append(
+                    f"{filename or 'attachment'}: no content, path, or data provided"
+                )
+                continue
+
+            safe_filename = (
+                (filename or "attachment")
+                .replace("\r", "")
+                .replace("\n", "")
+                .replace("\x00", "")
+            ) or "attachment"
+
+            if not mime_type:
+                mime_type = "application/octet-stream"
+
+            if content_id:
+                cid_value = _normalize_attachment_content_id(content_id)
+                if cid_value in seen_content_ids:
+                    logger.warning(
+                        "Duplicate content_id on attachment: content_id_len=%d, "
+                        "filename_len=%d, path_len=%d; email clients may only "
+                        "render one instance",
+                        len(cid_value),
+                        len(filename) if filename else 0,
+                        len(file_path) if file_path else 0,
+                    )
+                seen_content_ids.add(cid_value)
+                inline_parts.append(
+                    {
+                        "filename": safe_filename,
+                        "mime_type": mime_type,
+                        "data": file_data,
+                        "content_id": cid_value,
+                    }
+                )
+                logger.info(
+                    "Classified inline: content_id_len=%d, filename_len=%d (%d bytes)",
+                    len(cid_value),
+                    len(safe_filename),
+                    len(file_data),
+                )
+            else:
+                attachment_parts.append(
+                    {
+                        "filename": safe_filename,
+                        "mime_type": mime_type,
+                        "data": file_data,
+                    }
+                )
+                logger.info(
+                    "Classified attachment: filename_len=%d (%d bytes)",
+                    len(safe_filename),
+                    len(file_data),
+                )
+            attached_count += 1
+        except (binascii.Error, ValueError) as e:
+            logger.error(
+                "Failed to decode attachment: filename_len=%d, path_len=%d, "
+                "error_type=%s",
+                len(filename) if filename else 0,
+                len(file_path) if file_path else 0,
+                type(e).__name__,
+            )
+            attachment_errors.append(_format_attachment_error(file_path, filename, e))
+            continue
+        except FileNotFoundError:
+            logger.error("File not found: path_len=%d", len(file_path or ""))
+            attachment_errors.append(f"{filename or file_path}: file not found")
+            continue
+        except Exception as e:
+            logger.error(
+                "Failed to classify attachment: filename_len=%d, path_len=%d, "
+                "error_type=%s",
+                len(filename) if filename else 0,
+                len(file_path) if file_path else 0,
+                type(e).__name__,
+            )
+            attachment_errors.append(_format_attachment_error(file_path, filename, e))
+            continue
+
+    return inline_parts, attachment_parts, attached_count, attachment_errors
 
 
 def _try_read_local_attachment(url: str) -> Optional[tuple[bytes, str, Optional[str]]]:
@@ -3016,57 +3164,34 @@ async def send_gmail_message(
         # caller's body, before any signature or quoted original is attached.
         body = html_newlines_to_br(body)
 
+    # Every send (with or without attachments) takes the Gmail-web faithful path.
     resolved_attachments = await _resolve_url_attachments(attachments)
+    inline_parts, attachment_parts, attached_count, attachment_errors = (
+        _split_resolved_attachments(resolved_attachments or [])
+    )
     quote_target, quote_note = (
-        _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
+        _resolve_reply_quote(target_reply, require_attribution=not resolved_attachments)
         if thread_id and quote_original
         else (None, "")
     )
-    if resolved_attachments:
-        if quote_target:
-            send_body_content = _build_quoted_reply_body(
-                body, body_format, signature_html, quote_target
-            )
-        else:
-            send_body_content = _append_signature_to_body(
-                body, body_format, signature_html
-            )
-        raw_message, thread_id_final, attached_count, attachment_errors = (
-            _prepare_gmail_message(
-                subject=subject,
-                body=send_body_content,
-                direction=direction,
-                to=to,
-                cc=cc,
-                bcc=bcc,
-                thread_id=thread_id,
-                in_reply_to=in_reply_to,
-                references=references,
-                body_format=body_format,
-                from_email=sender_email,
-                from_name=from_name,
-                attachments=resolved_attachments,
-                priority=priority,
-            )
-        )
-    else:
-        # Without attachments the message takes the Gmail-web faithful path.
-        raw_message = _build_web_compose_raw(
-            subject=subject,
-            body=_append_signature_to_body(body, body_format, signature_html),
-            body_format=body_format,
-            to=to,
-            cc=cc,
-            bcc=bcc,
-            from_email=sender_email,
-            from_name=from_name,
-            in_reply_to=in_reply_to,
-            references=references,
-            direction=direction,
-            reply_target=quote_target,
-            priority=priority,
-        )
-        thread_id_final, attached_count, attachment_errors = thread_id, 0, []
+    raw_message = _build_web_compose_raw(
+        subject=subject,
+        body=_append_signature_to_body(body, body_format, signature_html),
+        body_format=body_format,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        from_email=sender_email,
+        from_name=from_name,
+        in_reply_to=in_reply_to,
+        references=references,
+        direction=direction,
+        reply_target=quote_target,
+        priority=priority,
+        inline_parts=inline_parts,
+        attachment_parts=attachment_parts,
+    )
+    thread_id_final = thread_id
 
     requested_attachment_count = len(attachments or [])
     if requested_attachment_count > 0 and attached_count == 0:
@@ -3220,35 +3345,22 @@ async def _forward_gmail_message_impl(
 
     # --- Prepare and send the message ---
     sender_email = from_email or user_google_email
-    if attachments_to_send:
-        # The web assembler does not carry attachments yet; send the same HTML
-        # body through the EmailMessage path so the files are preserved.
-        raw_message, _, attached_count, attachment_errors = _prepare_gmail_message(
-            subject=forward_subject,
-            body=forward_html,
-            plain_body=forward_plain,
-            to=to,
-            cc=cc,
-            bcc=bcc,
-            body_format="html",
-            from_email=sender_email,
-            from_name=from_name,
-            attachments=attachments_to_send,
-            priority=priority,
-        )
-    else:
-        raw_message = _prepare_gmail_message_web(
-            subject=forward_subject,
-            plain_body=forward_plain,
-            html_body=forward_html,
-            to=to,
-            cc=cc,
-            bcc=bcc,
-            from_email=sender_email,
-            from_name=from_name,
-            priority=priority,
-        )
-        attached_count, attachment_errors = 0, []
+    inline_parts, attachment_parts, attached_count, attachment_errors = (
+        _split_resolved_attachments(attachments_to_send)
+    )
+    raw_message = _prepare_gmail_message_web(
+        subject=forward_subject,
+        plain_body=forward_plain,
+        html_body=forward_html,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        from_email=sender_email,
+        from_name=from_name,
+        priority=priority,
+        inline_parts=inline_parts,
+        attachment_parts=attachment_parts,
+    )
     if attachments_to_send and attached_count != len(attachments_to_send):
         details = (
             f" Details: {'; '.join(attachment_errors)}" if attachment_errors else ""
@@ -3639,61 +3751,39 @@ async def draft_gmail_message(
             target_reply, {user_google_email, sender_email}, to, cc
         )
     elif thread_id and not to and target_reply:
-        to = target_reply.get("reply_to") or target_reply.get("from") or to
+        to = _first_parseable_address_list(
+            target_reply.get("reply_to"), target_reply.get("from")
+        )
     if thread_id and not (subject or "").strip():
         subject = _inherit_reply_subject(thread_id, target_reply)
 
+    # Every draft (with or without attachments) takes the Gmail-web faithful path.
     resolved_attachments = await _resolve_url_attachments(attachments)
+    inline_parts, attachment_parts, attached_count, attachment_errors = (
+        _split_resolved_attachments(resolved_attachments or [])
+    )
     quote_target, quote_note = (
-        _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
+        _resolve_reply_quote(target_reply, require_attribution=not resolved_attachments)
         if thread_id and quote_original
         else (None, "")
     )
-    if resolved_attachments:
-        if quote_target:
-            draft_body = _build_quoted_reply_body(
-                draft_body, body_format, signature_html, quote_target
-            )
-        else:
-            draft_body = _append_signature_to_body(
-                draft_body, body_format, signature_html
-            )
-        raw_message, _thread_id_final, attached_count, attachment_errors = (
-            _prepare_gmail_message(
-                subject=subject,
-                body=draft_body,
-                body_format=body_format,
-                direction=direction,
-                to=to,
-                cc=cc,
-                bcc=bcc,
-                thread_id=thread_id,
-                in_reply_to=in_reply_to,
-                references=references,
-                from_email=sender_email,
-                from_name=from_name,
-                attachments=resolved_attachments,
-                priority=priority,
-            )
-        )
-    else:
-        # Without attachments the draft takes the Gmail-web faithful path.
-        raw_message = _build_web_compose_raw(
-            subject=subject,
-            body=_append_signature_to_body(draft_body, body_format, signature_html),
-            body_format=body_format,
-            to=to,
-            cc=cc,
-            bcc=bcc,
-            from_email=sender_email,
-            from_name=from_name,
-            in_reply_to=in_reply_to,
-            references=references,
-            direction=direction,
-            reply_target=quote_target,
-            priority=priority,
-        )
-        attached_count, attachment_errors = 0, []
+    raw_message = _build_web_compose_raw(
+        subject=subject,
+        body=_append_signature_to_body(draft_body, body_format, signature_html),
+        body_format=body_format,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        from_email=sender_email,
+        from_name=from_name,
+        in_reply_to=in_reply_to,
+        references=references,
+        direction=direction,
+        reply_target=quote_target,
+        priority=priority,
+        inline_parts=inline_parts,
+        attachment_parts=attachment_parts,
+    )
 
     requested_attachment_count = len(attachments or [])
     if requested_attachment_count > 0 and attached_count == 0:
