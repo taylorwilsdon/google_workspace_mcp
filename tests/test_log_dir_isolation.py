@@ -33,6 +33,6 @@ def test_server_debug_log_goes_to_the_test_log_dir(tmp_path):
         timeout=60,
         check=True,
     )
-    server_logs = report.read_text().split()
+    server_logs = report.read_text().splitlines()
     assert server_logs, "main did not configure file logging"
     assert all(os.path.dirname(f) == test_log_dir for f in server_logs), server_logs
