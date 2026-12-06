@@ -1128,3 +1128,20 @@ async def test_people_tier_failure_log_omits_the_searched_address(caplog):
 
     assert "People name lookup tier failed" in caplog.text
     assert "ada" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "header, bare",
+    [
+        ("ada@example.com (comment)", True),
+        ("ada@example.com", True),
+        ("Ada <ada@example.com>", False),
+        ("Team: Ada <ada@example.com>, bob@example.com;", True),
+        ("Ada Lovelace", False),
+    ],
+)
+def test_has_bare_recipient_uses_the_strict_parser(header, bare):
+    """Detection agrees with resolution: a comment is not a display name."""
+    from gmail.gmail_tools import _has_bare_recipient
+
+    assert _has_bare_recipient(header) is bare

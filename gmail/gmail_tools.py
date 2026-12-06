@@ -990,11 +990,26 @@ def _harvest_thread_display_names(messages: List[Dict[str, Any]]) -> Dict[str, s
 
 
 def _has_bare_recipient(*headers: Optional[str]) -> bool:
-    """Whether any address in the headers lacks a display name to look up."""
-    return any(
-        addr and not name.strip()
-        for name, addr in getaddresses([header for header in headers if header])
-    )
+    """Whether any address in the headers lacks a display name to look up.
+
+    Uses the strict parser that resolution uses, so a comment such as
+    ``ada@example.com (note)`` counts as bare here too. A malformed header
+    counts as not bare; resolution reports it as an input error.
+    """
+    for header in headers:
+        if not header:
+            continue
+        try:
+            groups = parse_address_list(header)
+        except ValueError:
+            continue
+        if any(
+            not (name or "").strip()
+            for _group, members in groups
+            for name, _ in members
+        ):
+            return True
+    return False
 
 
 def _match_person_name(persons: List[Dict[str, Any]], key: str) -> Optional[str]:
