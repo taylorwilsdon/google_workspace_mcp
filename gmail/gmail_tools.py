@@ -106,7 +106,11 @@ from gmail.gmail_helpers import (
     thread_message_status,
     update_gmail_filter,
 )
-from gmail.gmail_web_mime import TextDirection, _new_attachment_id
+from gmail.gmail_web_mime import (
+    TextDirection,
+    _new_attachment_id,
+    parse_address_list,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1135,6 +1139,24 @@ def _format_resolved_attachment_error(attachment: Dict[str, Any]) -> str:
     if error_type:
         detail = f"{error_type}: {detail}"
     return f"{label}: {detail}"
+
+
+def _first_parseable_address_list(*candidates: Optional[str]) -> Optional[str]:
+    """Return the first candidate that parses as an address list, else None.
+
+    A parent's Reply-To or From can be malformed (a bare display name such as
+    "Ada Lovelace"); a reply draft then starts with no recipient instead of
+    failing.
+    """
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parse_address_list(candidate)
+        except ValueError:
+            continue
+        return candidate
+    return None
 
 
 def _split_resolved_attachments(
@@ -3729,7 +3751,9 @@ async def draft_gmail_message(
             target_reply, {user_google_email, sender_email}, to, cc
         )
     elif thread_id and not to and target_reply:
-        to = target_reply.get("reply_to") or target_reply.get("from") or to
+        to = _first_parseable_address_list(
+            target_reply.get("reply_to"), target_reply.get("from")
+        )
     if thread_id and not (subject or "").strip():
         subject = _inherit_reply_subject(thread_id, target_reply)
 

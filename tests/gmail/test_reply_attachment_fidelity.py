@@ -251,6 +251,35 @@ async def test_draft_reply_with_attachment_matches_send_structure():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_attachment", [True, False])
+async def test_draft_reply_skips_a_parent_sender_with_no_address(with_attachment):
+    """A parent From of only a display name leaves the derived To empty, not an error."""
+    draft_svc = _gmail_service()
+    attachments = (
+        [{"filename": "report.pdf", "content": _FAKE_PDF_B64}]
+        if with_attachment
+        else None
+    )
+    with patch(
+        "gmail.gmail_tools._fetch_thread_reply_context",
+        new=AsyncMock(return_value=_make_thread_context(from_addr="Ada Lovelace")),
+    ):
+        await _unwrap(draft_gmail_message)(
+            service=draft_svc,
+            user_google_email="bob@example.com",
+            subject="Re: Original Subject",
+            body="Thanks for the note.",
+            thread_id="thread1",
+            in_reply_to="<parent@example.com>",
+            attachments=attachments,
+            include_signature=False,
+            quote_original=False,
+        )
+
+    assert b"\nTo:" not in _raw_drafted(draft_svc)
+
+
+@pytest.mark.asyncio
 async def test_send_reply_with_inline_attachment_mime_shape():
     """Reply with an inline attachment (content_id set) must produce:
     - top-level multipart/related (no regular attachments present)
