@@ -631,6 +631,18 @@ class TestPartMimeTypeSanitization:
         ):
             assert f'Content-Type: {content_type}; name="a.txt"\r\n' in part
 
+    def test_oversized_mime_type_parameters_are_dropped(self):
+        """Parameters too long for one header line leave just the bare type."""
+        from gmail.gmail_web_mime import _attachment_part, _inline_part
+
+        mime_type = "text/plain; x-note=" + "a" * 1000
+        for part in (
+            _attachment_part("b", "a.txt", mime_type, b"x"),
+            _inline_part("b", "a.txt", mime_type, b"x", "img1"),
+        ):
+            assert 'Content-Type: text/plain; name="a.txt"\r\n' in part
+            assert max(len(line) for line in part.split("\r\n")) <= 998
+
     def test_end_to_end_web_message_has_no_injected_headers(self):
         """Hostile filenames and Content-IDs add no headers to a full message."""
         from gmail.gmail_helpers import _prepare_gmail_message_web
