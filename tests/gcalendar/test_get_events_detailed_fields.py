@@ -14,6 +14,8 @@ fails here.
 
 import os
 import sys
+from collections.abc import Awaitable, Callable
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -96,6 +98,9 @@ async def _single_basic(item):
         detailed=False,
     )
 
+
+# A detailed-output reader: the item it formats in, the rendered text out.
+DetailReader = Callable[[dict[str, Any]], Awaitable[str]]
 
 # Every test runs through both formatters. Their disagreement was the bug.
 both_branches = pytest.mark.parametrize(
@@ -283,7 +288,7 @@ async def test_detailed_output_emits_reminders_visibility_transparency(detail, l
         [],
     ],
 )
-async def test_disabled_reminders_render_as_none(detail, overrides):
+async def test_disabled_reminders_render_as_none(detail: DetailReader, overrides: list[dict[str, Any]] | None) -> None:
     """useDefault=False with no overrides means no reminders, not defaults."""
     reminders = {"useDefault": False}
     if overrides is not None:
@@ -296,7 +301,7 @@ async def test_disabled_reminders_render_as_none(detail, overrides):
 
 @pytest.mark.asyncio
 @both_branches
-async def test_multiple_reminder_overrides_render_as_prose(detail):
+async def test_multiple_reminder_overrides_render_as_prose(detail: DetailReader) -> None:
     """Several overrides stay one prose line, in API order, with no JSON."""
     result = await detail(
         {
@@ -317,7 +322,7 @@ async def test_multiple_reminder_overrides_render_as_prose(detail):
 
 @pytest.mark.asyncio
 @both_branches
-async def test_zero_minute_reminder_renders_as_prose(detail):
+async def test_zero_minute_reminder_renders_as_prose(detail: DetailReader) -> None:
     """A reminder at event start is prose, including the minutes: 0 case."""
     result = await detail(
         {
@@ -335,7 +340,7 @@ async def test_zero_minute_reminder_renders_as_prose(detail):
 
 @pytest.mark.asyncio
 @both_branches
-async def test_unusable_reminder_overrides_do_not_leak_json(detail):
+async def test_unusable_reminder_overrides_do_not_leak_json(detail: DetailReader) -> None:
     """Only method-plus-integer-minutes overrides are shown; the rest are skipped."""
     result = await detail(
         {
@@ -358,7 +363,7 @@ async def test_unusable_reminder_overrides_do_not_leak_json(detail):
 
 @pytest.mark.asyncio
 @both_branches
-async def test_only_unusable_overrides_render_as_none(detail):
+async def test_only_unusable_overrides_render_as_none(detail: DetailReader) -> None:
     """A custom-reminder event with nothing usable still says none, not JSON."""
     result = await detail(
         {
@@ -376,7 +381,7 @@ async def test_only_unusable_overrides_render_as_none(detail):
 
 @pytest.mark.asyncio
 @both_branches
-async def test_default_reminders_with_overrides_are_omitted(detail):
+async def test_default_reminders_with_overrides_are_omitted(detail: DetailReader) -> None:
     """useDefault=True ignores overrides, so the Reminders line stays omitted."""
     result = await detail(
         {
@@ -393,7 +398,7 @@ async def test_default_reminders_with_overrides_are_omitted(detail):
 
 @pytest.mark.asyncio
 @both_branches
-async def test_missing_reminders_key_omits_the_line(detail):
+async def test_missing_reminders_key_omits_the_line(detail: DetailReader) -> None:
     """No reminders object means the calendar default, which is not printed."""
     assert "reminders" not in ORDINARY_MEETING
     result = await detail(ORDINARY_MEETING)
