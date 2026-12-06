@@ -854,7 +854,7 @@ async def test_people_tier_records_scope_only_for_auth_errors(status, reason, re
     )
 
     assert name is None
-    assert (missing == {"scope-x"}) is recorded
+    assert missing == ({"scope-x"} if recorded else set())
 
 
 def test_name_fallback_note_is_neutral_for_drafts(monkeypatch):
