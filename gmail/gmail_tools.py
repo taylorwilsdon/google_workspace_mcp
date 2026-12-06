@@ -33,6 +33,7 @@ from pydantic.json_schema import SkipJsonSchema
 from auth.oauth_config import (
     is_external_oauth21_provider,
     is_oauth21_enabled,
+    is_service_account_enabled,
     is_stateless_mode,
 )
 from auth.service_decorator import (
@@ -1127,7 +1128,9 @@ async def _people_other_directory_tiers(
         scope=CONTACTS_OTHER_READONLY_SCOPE,
         missing_scopes=missing_scopes,
     )
-    if name:
+    if name or is_service_account_enabled():
+        # The delegated People client carries only the contacts scopes, so a
+        # directory search can't succeed in domain-wide delegation mode.
         return name
     return await _people_search_tier(
         people_service.people().searchDirectoryPeople,
@@ -1274,17 +1277,32 @@ def _build_name_fallback_note(
     when the People service is entirely absent; otherwise the specific tiers that
     returned a scope error), and how to grant them. Returns "" when nothing is actionable.
     """
+    delegated = is_service_account_enabled()
     if people_service_absent:
         scopes = {CONTACTS_READONLY_SCOPE}
         if is_extended_name_lookup_enabled():
             scopes |= {CONTACTS_OTHER_READONLY_SCOPE, DIRECTORY_READONLY_SCOPE}
     else:
         scopes = set(missing_scopes or set())
+    unsupported = ""
+    if delegated and DIRECTORY_READONLY_SCOPE in scopes:
+        scopes.discard(DIRECTORY_READONLY_SCOPE)
+        unsupported = (
+            " Workspace directory lookup is not supported with domain-wide delegation."
+        )
     if not scopes:
         return ""
     listed = "; ".join(
         label for scope, label in _NAME_SCOPE_LABELS.items() if scope in scopes
     )
+    if delegated:
+        return (
+            "\n\n[Heads up] Some recipient display names could not be resolved, "
+            "so those addresses were written as bare addresses. For "
+            f"Gmail-web-style names, add these scopes to the service account's "
+            f"domain-wide delegation list in the Admin console: {listed}."
+            f"{unsupported}"
+        )
     if not is_oauth21_enabled():
         reauth = "re-authenticate by running start_google_auth for this account"
     elif is_external_oauth21_provider():

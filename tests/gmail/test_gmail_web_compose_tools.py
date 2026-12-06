@@ -1145,3 +1145,34 @@ def test_has_bare_recipient_uses_the_strict_parser(header, bare):
     from gmail.gmail_tools import _has_bare_recipient
 
     assert _has_bare_recipient(header) is bare
+
+
+def test_name_fallback_note_in_delegated_mode(monkeypatch):
+    """Delegated mode: no user OAuth hint, and the directory tier is unsupported."""
+    from gmail import gmail_tools
+
+    monkeypatch.setattr(gmail_tools, "is_service_account_enabled", lambda: True)
+    monkeypatch.setattr(gmail_tools, "is_extended_name_lookup_enabled", lambda: True)
+    note = gmail_tools._build_name_fallback_note(True, None)
+    assert "start_google_auth" not in note
+    assert "domain-wide delegation" in note
+    assert "directory.readonly" not in note
+    assert "not supported" in note
+
+
+@pytest.mark.asyncio
+async def test_directory_tier_skipped_in_delegated_mode(monkeypatch):
+    """The delegated People client can't carry the directory scope, so don't call it."""
+    from gmail import gmail_tools
+
+    monkeypatch.setattr(gmail_tools, "is_service_account_enabled", lambda: True)
+    people = Mock()
+    people.otherContacts.return_value.search.return_value.execute.return_value = {}
+    missing: set = set()
+
+    name = await gmail_tools._people_other_directory_tiers(
+        people, "ada@example.com", "ada@example.com", missing
+    )
+
+    assert name is None
+    people.people.return_value.searchDirectoryPeople.assert_not_called()
