@@ -561,6 +561,17 @@ class TestFilenameHeaderSafety:
             in part
         )
 
+    def test_fold_decision_counts_the_content_type_line(self):
+        """A long MIME type pushes a name into continuations that would fit on Content-Disposition."""
+        from gmail.gmail_web_mime import _attachment_part, _inline_part
+
+        docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        for part in (
+            _attachment_part("BND", "a" * 950, docx, b"d"),
+            _inline_part("BND", "a" * 950, docx, b"d", "img1"),
+        ):
+            assert max(len(line) for line in part.split("\r\n")) <= 998
+
     @pytest.mark.parametrize("filename", ["é" * 220 + ".pdf", "a" * 1000 + ".pdf"])
     def test_long_filename_folds_into_rfc2231_continuations(self, filename):
         """A long filename is split over folded lines and decodes unchanged."""
