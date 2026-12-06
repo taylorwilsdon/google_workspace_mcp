@@ -1874,6 +1874,16 @@ async def _get_send_as_identity_and_signature(
     return sender_email, display_name, signature_html
 
 
+async def _send_as_display_name(service: Any, sender_email: str) -> str:
+    """Return the Send-As displayName of ``sender_email``, or "" if unlisted or unreadable."""
+    try:
+        entries = await _get_send_as_entries(service)
+    except ToolExecutionError:
+        return ""
+    entry = _find_send_as_entry(entries, sender_email)
+    return ((entry or {}).get("displayName") or "").strip()
+
+
 async def modify_gmail_thread_labels(
     service,
     thread_ids: Iterable[str],
