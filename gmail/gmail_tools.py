@@ -72,6 +72,7 @@ from gmail.gmail_helpers import (
     _analyze_thread_ownership_impl,
     _build_forward_content,
     _build_web_compose_raw,
+    _clean_gmail_snippet,
     _derive_reply_all_recipients,
     _derive_reply_headers,
     _derive_web_bodies,
@@ -90,6 +91,7 @@ from gmail.gmail_helpers import (
     _reply_subject,
     _resolve_reply_quote,
     _retryable_result_ids,
+    _send_as_display_name,
     _signature_html_to_text,
     _wrap_signature_html,
     apply_gmail_filter_to_existing,
@@ -1629,10 +1631,12 @@ async def _fetch_search_result_headers(
 
 
 def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
-    """Return a metadata fetch's headers, plus its label IDs under ``Labels`` if any."""
+    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if any."""
     metadata = _extract_headers(message.get("payload") or {}, GMAIL_METADATA_HEADERS)
     if label_ids := message.get("labelIds"):
         metadata["Labels"] = ", ".join(label_ids)
+    if snippet := _clean_gmail_snippet(message.get("snippet")):
+        metadata["Snippet"] = snippet
     return metadata
 
 
@@ -1705,6 +1709,8 @@ def _format_gmail_results_plain(
                 )
                 if headers.get("Labels"):
                     lines.append(f"     Labels: {headers['Labels']}")
+                if headers.get("Snippet"):
+                    lines.append(f"     Snippet: {headers['Snippet']}")
 
         lines.extend(
             [
@@ -1765,14 +1771,14 @@ async def search_gmail_messages(
         page_size (int): The maximum number of messages to return. Defaults to 10.
         page_token (Optional[str]): Token for retrieving the next page of results. Use the next_page_token from a previous response.
         include_headers (bool): If True, also fetch each message's metadata and include
-            Subject, From, Date and label IDs (e.g. DRAFT, SENT) per result. Costs one
-            metadata get per result, grouped into HTTP batches of up to 10, plus retries
-            for transient failures.
+            Subject, From, Date, label IDs (e.g. DRAFT, SENT) and Gmail's short preview
+            text (Snippet) per result. Costs one metadata get per result, grouped into
+            HTTP batches of up to 10, plus retries for transient failures.
             Defaults to False (output unchanged from prior versions).
 
     Returns:
         str: LLM-friendly structured results with Message IDs, Thread IDs, and clickable Gmail web interface URLs for each found message.
-        With include_headers=True, each result also includes Subject, From, Date and Labels.
+        With include_headers=True, each result also includes Subject, From, Date, Labels and Snippet.
         Includes pagination token if more results are available.
     """
     logger.info(
@@ -2764,7 +2770,7 @@ async def send_gmail_message(
               - 'mime_type' (optional): MIME type (defaults to 'application/octet-stream')
         cc (Optional[str]): Optional CC email address.
         bcc (Optional[str]): Optional BCC email address.
-        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'.
+        from_name (Optional[str]): Optional sender display name, written to the From header as 'Name <email>'. Defaults to the sender's Gmail Send-As display name, if any.
         from_email (Optional[str]): Optional 'Send As' alias email address. The alias must be
             configured in Gmail settings (Settings > Accounts > Send mail as). If not provided,
             the email will be sent from the authenticated user's primary email address.
@@ -2896,17 +2902,13 @@ async def send_gmail_message(
         logger.info(
             f"[send_gmail_message] Forwarding message '{forward_message_id}' for '{user_google_email}'"
         )
-        # An explicit alias is always validated. Otherwise the Send-As
-        # displayName is only looked up when signatures are enabled, so the
-        # settings endpoint stays optional, as on a regular send.
-        if from_email or (include_signature and not from_name):
+        if from_email:
             _, sender_display_name, _ = await _get_send_as_identity_and_signature(
-                service,
-                from_email=from_email or user_google_email,
-                fallback_email=user_google_email,
-                require_match=bool(from_email),
+                service, from_email=from_email, fallback_email=user_google_email
             )
             from_name = from_name or sender_display_name or None
+        elif not from_name:
+            from_name = await _send_as_display_name(service, user_google_email) or None
         return await _forward_gmail_message_impl(
             service=service,
             message_id=forward_message_id,
@@ -2949,8 +2951,7 @@ async def send_gmail_message(
     )
 
     # The Send-As entry carries both the signature and the displayName Gmail web
-    # renders in the From line. With signatures disabled the settings endpoint
-    # is never touched and From stays the bare address unless from_name is given.
+    # renders in the From line.
     sender_email = from_email or user_google_email
     sender_display_name = signature_html = ""
     if include_signature:
@@ -2964,6 +2965,8 @@ async def send_gmail_message(
             fallback_email=user_google_email,
             require_match=bool(from_email),
         )
+    elif not from_name:
+        sender_display_name = await _send_as_display_name(service, sender_email)
     from_name = from_name or sender_display_name or None
 
     # A reply's headers, recipients and quoted original are all derivable from the
@@ -3430,7 +3433,7 @@ async def draft_gmail_message(
         to (Optional[str]): Optional recipient email address. Can be left empty for drafts.
         cc (Optional[str]): Optional CC email address.
         bcc (Optional[str]): Optional BCC email address.
-        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'.
+        from_name (Optional[str]): Optional sender display name, written to the From header as 'Name <email>'. Defaults to the sender's Gmail Send-As display name, if any.
         from_email (Optional[str]): Optional 'Send As' alias email address. The alias must be
             configured in Gmail settings (Settings > Accounts > Send mail as). If not provided,
             the draft uses the account's default Send As address, then the primary or first
@@ -3581,12 +3584,15 @@ async def draft_gmail_message(
         f"[draft_gmail_message] Invoked. Email: '{user_google_email}', subject_len={len(subject) if subject else 0}"
     )
 
-    # Prepare the email message. An explicit alias needs no settings lookup when
-    # its signature is disabled. Otherwise resolve the identity, signature and
-    # Gmail-web From displayName together so Gmail's default sender and its
+    # Prepare the email message. An explicit alias with its signature disabled
+    # needs only its From displayName. Otherwise resolve the identity, signature
+    # and Gmail-web From displayName together so Gmail's default sender and its
     # signature stay aligned.
     if from_email and not include_signature:
-        sender_email, sender_display_name, resolved_signature_html = from_email, "", ""
+        sender_email, resolved_signature_html = from_email, ""
+        sender_display_name = (
+            "" if from_name else await _send_as_display_name(service, from_email)
+        )
     else:
         (
             sender_email,

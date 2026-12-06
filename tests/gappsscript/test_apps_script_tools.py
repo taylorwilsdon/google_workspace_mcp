@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import get_type_hints
+from typing import Any, Dict, List, Optional, get_type_hints
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
@@ -1054,19 +1054,53 @@ async def test_list_script_processes():
 
     assert "myFunction" in result
     assert "COMPLETED" in result
+    assert "Next page token" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("processes", [[{"functionName": "myFunction"}], []])
+async def test_list_script_processes_shows_the_next_page_token(
+    processes: List[Dict[str, Any]],
+) -> None:
+    mock_service = Mock()
+    mock_service.processes().list().execute.return_value = {
+        "processes": processes,
+        "nextPageToken": "page2",
+    }
+
+    result = await _list_script_processes_impl(
+        service=mock_service, user_google_email="test@example.com"
+    )
+
+    assert "Next page token: page2" in result
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("script_id", "expected_path", "expected_query"),
+    ("script_id", "page_token", "expected_path", "expected_query"),
     [
-        (None, "/v1/processes?", "pageSize=25"),
-        ("abc123", "/v1/processes:listScriptProcesses?", "scriptId=abc123&pageSize=25"),
+        (None, None, "/v1/processes?", "pageSize=25"),
+        (
+            "abc123",
+            None,
+            "/v1/processes:listScriptProcesses?",
+            "scriptId=abc123&pageSize=25",
+        ),
+        (None, "tok", "/v1/processes?", "pageSize=25&pageToken=tok"),
+        (
+            "abc123",
+            "tok",
+            "/v1/processes:listScriptProcesses?",
+            "scriptId=abc123&pageSize=25&pageToken=tok",
+        ),
     ],
 )
 async def test_list_script_processes_against_discovery_schema(
-    script_id, expected_path, expected_query
-):
+    script_id: Optional[str],
+    page_token: Optional[str],
+    expected_path: str,
+    expected_query: str,
+) -> None:
     """Build the service from the real Script API v1 discovery document so an
     invalid kwarg raises TypeError here, which a Mock service would accept."""
     fixture_path = os.path.join(
@@ -1083,6 +1117,7 @@ async def test_list_script_processes_against_discovery_schema(
         user_google_email="test@example.com",
         page_size=25,
         script_id=script_id,
+        page_token=page_token,
     )
 
     assert expected_path in http.uri
@@ -2042,8 +2077,10 @@ async def test_get_script_activity_processes_allows_missing_script_id():
         new=AsyncMock(return_value="ok"),
     ) as processes_impl:
         assert await fn(Mock(), "u@e.com", "processes") == "ok"
+        await fn(Mock(), "u@e.com", "processes", page_token="page2")
     # script_id defaults to None and is forwarded to the impl.
-    assert processes_impl.call_args.args[3] is None
+    assert processes_impl.call_args_list[0].args[3] is None
+    assert processes_impl.call_args_list[1].kwargs["page_token"] == "page2"
 
 
 @pytest.mark.asyncio

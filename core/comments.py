@@ -385,7 +385,12 @@ async def _read_comments_impl(
     if not comments:
         return f"No comments found in {app_name} {file_id}"
 
-    output = [f"Found {len(comments)} comments in {app_name} {file_id}:\n"]
+    if page_token:
+        found = f"the first {len(comments)} comments"
+        limit = f" (limit {max_comments}; pass a larger max_comments for more)"
+    else:
+        found, limit = f"{len(comments)} comments", ""
+    output = [f"Found {found} in {app_name} {file_id}{limit}:\n"]
 
     for comment in comments:
         author = comment.get("author", {}).get("displayName", "Unknown")

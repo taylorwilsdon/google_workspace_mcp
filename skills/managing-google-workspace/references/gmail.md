@@ -22,7 +22,7 @@ Search messages by query. Returns message IDs, thread IDs, and Gmail web links.
 | user_google_email | string | yes | | |
 | page_size | integer | no | 10 | Max results per page |
 | page_token | any | no | | Pagination token |
-| include_headers | boolean | no | false | Also return Subject, From, Date and label IDs per result; costs one metadata read per result |
+| include_headers | boolean | no | false | Also return Subject, From, Date, label IDs and Gmail's preview text (Snippet) per result; costs one metadata read per result |
 
 ### get_gmail_message_content
 Get full content of a single message (subject, sender, recipients, date, Message-ID, body).
