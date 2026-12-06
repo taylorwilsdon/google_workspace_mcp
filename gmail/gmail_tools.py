@@ -1221,7 +1221,13 @@ def _split_resolved_attachments(
                             f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
                             f"{path_obj.name}"
                         )
-                    file_data = f.read()
+                    # Bound the read too: the file can grow after fstat.
+                    file_data = f.read(MAX_EMAIL_ATTACHMENT_BYTES + 1)
+                    if len(file_data) > MAX_EMAIL_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
+                            f"{path_obj.name}"
+                        )
                 if not filename:
                     filename = path_obj.name
                 if not mime_type:

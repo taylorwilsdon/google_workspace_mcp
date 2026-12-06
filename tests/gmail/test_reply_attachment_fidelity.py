@@ -456,6 +456,33 @@ def test_split_ignores_non_bytes_data():
     assert [p["data"] for p in attach_parts] == [b"from content", b"raw bytes"]
 
 
+def test_split_limits_the_bytes_read_not_just_the_stat(tmp_path, monkeypatch):
+    """A file that grows past the limit after fstat is still rejected."""
+    import gmail.gmail_tools as gt
+
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    monkeypatch.setattr(gt, "MAX_EMAIL_ATTACHMENT_BYTES", 4)
+    real_fstat = gt.os.fstat
+
+    def fstat_reporting_the_limit(fd):
+        fields = list(real_fstat(fd))
+        fields[6] = 4  # st_size: as if the file was at the limit at fstat time
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(gt.os, "fstat", fstat_reporting_the_limit)
+    at_limit = tmp_path / "at_limit.bin"
+    at_limit.write_bytes(b"1234")
+    grown = tmp_path / "grown.bin"
+    grown.write_bytes(b"12345")
+
+    _, attach_parts, count, errors = _split_resolved_attachments(
+        [{"path": str(at_limit)}, {"path": str(grown)}]
+    )
+
+    assert count == 1 and attach_parts[0]["data"] == b"1234"
+    assert len(errors) == 1 and "grown.bin" in errors[0]
+
+
 def test_split_skips_error_entries():
     """Error entries must be reported in errors and not counted."""
     inline_parts, attach_parts, count, errors = _split_resolved_attachments(
