@@ -1265,7 +1265,9 @@ async def _format_address_list_with_names(
             # again when the message is assembled.
             formatted.append(format_display_address(name, addr).replace("\r\n", ""))
         formatted_groups.append((group_name, formatted))
-    return join_address_groups(formatted_groups)
+    # Labels stay unencoded here: this value is checked and parsed again,
+    # then encoded and folded when the message is assembled.
+    return join_address_groups(formatted_groups, encode_labels=False)
 
 
 def _build_name_fallback_note(

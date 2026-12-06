@@ -1196,3 +1196,36 @@ async def test_send_rejects_a_blank_to():
         )
     send = gmail.users.return_value.messages.return_value.send
     assert all("body" not in c.kwargs for c in send.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_send_keeps_a_long_non_ascii_group_label():
+    """A long non-ASCII group label is sent, not rejected as a line break."""
+    from email import message_from_bytes
+    from email.header import decode_header, make_header
+    from email.policy import compat32
+
+    label = "צוות הפרויקט המיוחד של המחלקה לפיתוח מוצרים חדשים"
+    gmail = _gmail_service()
+    await _unwrap(send_gmail_message)(
+        service=gmail,
+        user_google_email="grace@example.org",
+        to=f"{label}: ada@example.com, bob@example.com;",
+        subject="Project sync",
+        body="Hello",
+        include_signature=False,
+    )
+
+    raw = (
+        _raw_sent(gmail).encode()
+        if isinstance(_raw_sent(gmail), str)
+        else _raw_sent(gmail)
+    )
+    head = raw.split(b"\r\n\r\n", 1)[0]
+    assert max(len(line) for line in head.split(b"\r\n")) <= 998
+    # Decode with email.header: the policy parser inserts spaces between
+    # encoded words that end right before the group's ":".
+    to = message_from_bytes(raw, policy=compat32)["To"]
+    decoded = str(make_header(decode_header(to.replace("\r\n", ""))))
+    # make_header separates the last encoded word from the ":" with a space.
+    assert decoded.replace(" :", ":") == f"{label}: ada@example.com, bob@example.com;"

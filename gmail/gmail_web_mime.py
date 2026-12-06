@@ -88,16 +88,25 @@ def format_address_list(value: str) -> str:
     if value.isascii() and len(value) <= 998:
         return value
     return join_address_groups(
-        (group_name, [format_display_address(n, a) for n, a in members])
-        for group_name, members in groups
+        (
+            (group_name, [format_display_address(n, a) for n, a in members])
+            for group_name, members in groups
+        ),
+        encode_labels=True,
     )
 
 
-def join_address_groups(groups: Iterable[Tuple[Optional[str], List[str]]]) -> str:
+def join_address_groups(
+    groups: Iterable[Tuple[Optional[str], List[str]]], *, encode_labels: bool
+) -> str:
     """Serialize ``(group_name, [formatted mailbox, ...])`` as an address list.
 
     Ungrouped mailboxes (``group_name`` None) are joined as-is; a named group is
-    emitted as ``Name: a, b;`` with its label quoted or RFC 2047 encoded.
+    emitted as ``Name: a, b;``. With *encode_labels* the label is quoted or
+    RFC 2047 encoded (and may fold with CRLF) for a final header. Without it a
+    non-ASCII label stays as one quoted line, for a value that is parsed and
+    encoded again later (the stdlib parser cannot read back an encoded-word
+    label before the ":").
     """
     out: List[str] = []
     for group_name, members in groups:
@@ -106,7 +115,12 @@ def join_address_groups(groups: Iterable[Tuple[Optional[str], List[str]]]) -> st
             out.append(formatted)
         else:
             sep = ": " if formatted else ":"
-            out.append(f"{_format_group_name(group_name)}{sep}{formatted};")
+            label = (
+                _format_group_name(group_name)
+                if encode_labels or group_name.isascii()
+                else _quote_phrase(_strip_header_controls(group_name))
+            )
+            out.append(f"{label}{sep}{formatted};")
     return ", ".join(out)
 
 
@@ -135,6 +149,11 @@ def parse_address_list(value: str) -> List[AddressGroup]:
     if not groups:
         raise ValueError(f"Invalid address list: no address in {value!r}.")
     return groups
+
+
+def _quote_phrase(text: str) -> str:
+    """Return *text* as an RFC 5322 quoted-string."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _format_group_name(name: str) -> str:
