@@ -627,6 +627,11 @@ class TestPartMimeTypeSanitization:
             ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
             ('text/plain;charset="utf-8"', 'text/plain; charset="utf-8"'),
             ("text/plain; charset=utf-8; name=other.txt", "text/plain; charset=utf-8"),
+            (
+                'text/plain; x-note="a;b"; charset=utf-8',
+                'text/plain; x-note="a;b"; charset=utf-8',
+            ),
+            ("text/plain; charset=utf-8;", "application/octet-stream"),
             ("text/plain; charset", "application/octet-stream"),
             ("text/plain; charset=utf 8", "application/octet-stream"),
             ("text/plain; charset=utf-8\x00", "application/octet-stream"),

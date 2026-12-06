@@ -536,17 +536,20 @@ def _safe_mime_type(mime_type: Optional[str]) -> str:
     value = mime_type or ""
     if any(c in value for c in "\r\n\x00"):
         return "application/octet-stream"
-    base, *params = value.split(";")
+    base, sep, rest = value.partition(";")
     base = base.strip()
     if not _MIME_TYPE_RE.fullmatch(base):
         return "application/octet-stream"
-    kept = []
-    for param in params:
-        match = _MIME_PARAM_RE.fullmatch(param)
+    # Walk ";param=value" pieces in order, so a ";" inside a quoted value
+    # stays part of that value instead of splitting it.
+    tail, pos, kept = sep + rest, 0, []
+    while pos < len(tail):
+        match = tail[pos] == ";" and _MIME_PARAM_RE.match(tail, pos + 1)
         if not match:
             return "application/octet-stream"
         if match.group(1).lower() != "name":
             kept.append(f"{match.group(1)}={match.group(2)}")
+        pos = match.end()
     params = "; ".join(kept)
     if len(params) > _MAX_MIME_PARAMS:
         # Too long for one header line next to the name parameter; no real
