@@ -262,6 +262,35 @@ async def test_draft_reply_with_attachment_matches_send_structure():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_attachment", [True, False])
+async def test_draft_reply_skips_a_parent_sender_with_no_address(with_attachment):
+    """A parent From of only a display name leaves the derived To empty, not an error."""
+    draft_svc = _gmail_service()
+    attachments = (
+        [{"filename": "report.pdf", "content": _FAKE_PDF_B64}]
+        if with_attachment
+        else None
+    )
+    with patch(
+        "gmail.gmail_tools._fetch_thread_reply_context",
+        new=AsyncMock(return_value=_make_thread_context(from_addr="Ada Lovelace")),
+    ):
+        await _unwrap(draft_gmail_message)(
+            service=draft_svc,
+            user_google_email="bob@example.com",
+            subject="Re: Original Subject",
+            body="Thanks for the note.",
+            thread_id="thread1",
+            in_reply_to="<parent@example.com>",
+            attachments=attachments,
+            include_signature=False,
+            quote_original=False,
+        )
+
+    assert b"\nTo:" not in _raw_drafted(draft_svc)
+
+
+@pytest.mark.asyncio
 async def test_send_reply_with_inline_attachment_mime_shape():
     """Reply with an inline attachment (content_id set) must produce:
     - top-level multipart/related (no regular attachments present)
@@ -452,6 +481,52 @@ def test_split_prefers_path_over_content(tmp_path, monkeypatch):
 
     assert (count, errors) == (1, [])
     assert attach_parts[0]["data"] == b"from disk"
+
+
+def test_split_ignores_non_bytes_data():
+    """A string ``data`` is not file content: it reports an error, or yields to content."""
+    _, attach_parts, count, errors = _split_resolved_attachments(
+        [
+            {"data": "not bytes", "filename": "a.txt"},
+            {
+                "data": "not bytes",
+                "content": base64.b64encode(b"from content").decode(),
+                "filename": "b.txt",
+            },
+            {"data": b"raw bytes", "filename": "c.txt"},
+        ]
+    )
+
+    assert count == 2
+    assert len(errors) == 1 and errors[0].startswith("a.txt:")
+    assert [p["data"] for p in attach_parts] == [b"from content", b"raw bytes"]
+
+
+def test_split_limits_the_bytes_read_not_just_the_stat(tmp_path, monkeypatch):
+    """A file that grows past the limit after fstat is still rejected."""
+    import gmail.gmail_tools as gt
+
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    monkeypatch.setattr(gt, "MAX_EMAIL_ATTACHMENT_BYTES", 4)
+    real_fstat = gt.os.fstat
+
+    def fstat_reporting_the_limit(fd):
+        fields = list(real_fstat(fd))
+        fields[6] = 4  # st_size: as if the file was at the limit at fstat time
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(gt.os, "fstat", fstat_reporting_the_limit)
+    at_limit = tmp_path / "at_limit.bin"
+    at_limit.write_bytes(b"1234")
+    grown = tmp_path / "grown.bin"
+    grown.write_bytes(b"12345")
+
+    _, attach_parts, count, errors = _split_resolved_attachments(
+        [{"path": str(at_limit)}, {"path": str(grown)}]
+    )
+
+    assert count == 1 and attach_parts[0]["data"] == b"1234"
+    assert len(errors) == 1 and "grown.bin" in errors[0]
 
 
 def test_split_skips_error_entries():

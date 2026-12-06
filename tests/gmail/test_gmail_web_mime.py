@@ -545,8 +545,8 @@ class TestFilenameHeaderSafety:
         from gmail.gmail_web_mime import _attachment_part
 
         part = _attachment_part("BND", "report.pdf", "application/pdf", b"d")
-        assert 'name="report.pdf"' in part
-        assert 'filename="report.pdf"' in part
+        assert 'Content-Type: application/pdf; name="report.pdf"\r\n' in part
+        assert 'Content-Disposition: attachment; filename="report.pdf"\r\n' in part
 
     def test_non_ascii_filename_uses_rfc2231(self):
         """A non-ASCII filename is encoded with RFC 2231."""
@@ -555,8 +555,31 @@ class TestFilenameHeaderSafety:
         part = _attachment_part("BND", "café.pdf", "application/pdf", b"d")
         # No raw non-ASCII bytes leak into the header; RFC 2231 extended params used.
         assert "café.pdf" not in part
-        assert "name*=UTF-8''caf%C3%A9.pdf" in part
-        assert "filename*=UTF-8''caf%C3%A9.pdf" in part
+        assert "Content-Type: application/pdf; name*=UTF-8''caf%C3%A9.pdf\r\n" in part
+        assert (
+            "Content-Disposition: attachment; filename*=UTF-8''caf%C3%A9.pdf\r\n"
+            in part
+        )
+
+    @pytest.mark.parametrize("filename", ["é" * 220 + ".pdf", "a" * 1000 + ".pdf"])
+    def test_long_filename_folds_into_rfc2231_continuations(self, filename):
+        """A long filename is split over folded lines and decodes unchanged."""
+        from email import message_from_string
+        from email.policy import default
+
+        from gmail.gmail_web_mime import _attachment_part, _inline_part
+
+        for part in (
+            _attachment_part("BND", filename, "application/pdf", b"d"),
+            _inline_part("BND", filename, "application/pdf", b"d", "img1"),
+        ):
+            headers = part.split("\r\n\r\n", 1)[0]
+            assert max(len(line) for line in headers.split("\r\n")) <= 998
+            msg = message_from_string(
+                headers.split("\r\n", 1)[1] + "\r\n\r\n", policy=default
+            )
+            assert msg.get_filename() == filename
+            assert msg.get_param("name") == filename
 
 
 class TestPartMimeTypeSanitization:
@@ -586,6 +609,27 @@ class TestPartMimeTypeSanitization:
 
         part = _attachment_part("b", "a.pdf", "  application/pdf ", b"x")
         assert 'Content-Type: application/pdf; name="a.pdf"' in part
+
+    @pytest.mark.parametrize(
+        "mime_type, content_type",
+        [
+            ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+            ('text/plain;charset="utf-8"', 'text/plain; charset="utf-8"'),
+            ("text/plain; charset=utf-8; name=other.txt", "text/plain; charset=utf-8"),
+            ("text/plain; charset", "application/octet-stream"),
+            ("text/plain; charset=utf 8", "application/octet-stream"),
+            ("text/plain; charset=utf-8\x00", "application/octet-stream"),
+        ],
+    )
+    def test_mime_type_parameters_kept_when_valid(self, mime_type, content_type):
+        """Valid parameters such as charset survive; a malformed one falls back."""
+        from gmail.gmail_web_mime import _attachment_part, _inline_part
+
+        for part in (
+            _attachment_part("b", "a.txt", mime_type, b"x"),
+            _inline_part("b", "a.txt", mime_type, b"x", "img1"),
+        ):
+            assert f'Content-Type: {content_type}; name="a.txt"\r\n' in part
 
     def test_end_to_end_web_message_has_no_injected_headers(self):
         """Hostile filenames and Content-IDs add no headers to a full message."""

@@ -1479,6 +1479,24 @@ def _format_resolved_attachment_error(attachment: Dict[str, Any]) -> str:
     return f"{label}: {detail}"
 
 
+def _first_parseable_address_list(*candidates: Optional[str]) -> Optional[str]:
+    """Return the first candidate that parses as an address list, else None.
+
+    A parent's Reply-To or From can be malformed (a bare display name such as
+    "Ada Lovelace"); a reply draft then starts with no recipient instead of
+    failing.
+    """
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parse_address_list(candidate)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
 def _split_resolved_attachments(
     resolved: List[Dict[str, Any]],
 ) -> tuple[List[dict], List[dict], int, List[str]]:
@@ -1524,6 +1542,10 @@ def _split_resolved_attachments(
         # and works whether or not the caller pre-resolved file paths).
         resolved_bytes = attachment.get("_resolved_bytes")
         raw_data = attachment.get("data")
+        if not isinstance(raw_data, (bytes, bytearray)):
+            # Only internal callers pass ``data``, as bytes. Anything else is not
+            # file content: fall through to content/path, or report it missing.
+            raw_data = None
         content_base64 = attachment.get("content")
         file_path = attachment.get("path")
 
@@ -1559,7 +1581,13 @@ def _split_resolved_attachments(
                             f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
                             f"{path_obj.name}"
                         )
-                    file_data = f.read()
+                    # Bound the read too: the file can grow after fstat.
+                    file_data = f.read(MAX_EMAIL_ATTACHMENT_BYTES + 1)
+                    if len(file_data) > MAX_EMAIL_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment exceeds {MAX_EMAIL_ATTACHMENT_BYTES} bytes: "
+                            f"{path_obj.name}"
+                        )
                 if not filename:
                     filename = path_obj.name
                 if not mime_type:
@@ -4195,8 +4223,13 @@ async def draft_gmail_message(
     elif thread_id and not to and target_reply:
         # Bare addresses, so the name is resolved like any reply recipient (a
         # saved contact wins over the sender-supplied name in the header).
-        sender = target_reply.get("reply_to") or target_reply.get("from") or ""
-        to = ", ".join(addr for _name, addr in getaddresses([sender]) if addr) or to
+        sender = _first_parseable_address_list(
+            target_reply.get("reply_to"), target_reply.get("from")
+        )
+        to = (
+            ", ".join(addr for _name, addr in getaddresses([sender or ""]) if addr)
+            or to
+        )
     if thread_id and not (subject or "").strip():
         subject = _inherit_reply_subject(thread_id, target_reply)
 
