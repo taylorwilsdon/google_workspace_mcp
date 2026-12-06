@@ -23,6 +23,7 @@ from auth.gateway_identity import (
     require_gateway_principal,
     get_verified_gateway_principal,
 )
+from auth.permissions import get_allowed_scopes_set
 from auth.request_identity import get_request_identity
 from core.config import USER_GOOGLE_EMAIL as _ENV_USER_EMAIL
 from auth.oauth21_session_store import (
@@ -1024,6 +1025,22 @@ def require_multiple_services(service_configs: List[Dict[str, Any]]):
                         service_name = service_config["service"]
                         service_version = version or service_config["version"]
                         resolved_scopes = _resolve_scopes(scopes)
+
+                        # --permissions bounds optional services too: one whose
+                        # scopes are outside the configured set is never built,
+                        # even if the stored token happens to carry them.
+                        allowed = get_allowed_scopes_set()
+                        if (
+                            config.get("optional", False)
+                            and allowed is not None
+                            and not set(resolved_scopes) <= allowed
+                        ):
+                            logger.info(
+                                f"[{tool_name}] Optional service '{service_type}' "
+                                "is outside the configured permissions; injecting None."
+                            )
+                            kwargs[param_name] = None
+                            continue
 
                         try:
                             # Detect OAuth version (simplified for multiple services)
