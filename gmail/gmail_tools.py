@@ -1152,10 +1152,12 @@ def _first_parseable_address_list(*candidates: Optional[str]) -> Optional[str]:
         if not candidate:
             continue
         try:
-            parse_address_list(candidate)
+            groups = parse_address_list(candidate)
         except ValueError:
             continue
-        return candidate
+        # An empty group ("Undisclosed recipients:;") names nobody to reply to.
+        if any(members for _name, members in groups):
+            return candidate
     return None
 
 

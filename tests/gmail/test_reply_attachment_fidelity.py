@@ -757,3 +757,16 @@ def test_split_refuses_path_swapped_for_outside_link(file_race):
     assert count == 0
     assert attachment_parts == []
     assert len(errors) == 1, errors
+
+
+def test_reply_recipient_skips_a_reply_to_with_no_mailboxes():
+    """An empty Reply-To group falls back to From instead of leaving To empty."""
+    from gmail.gmail_tools import _first_parseable_address_list
+
+    assert (
+        _first_parseable_address_list(
+            "Undisclosed recipients:;", "Ada <ada@example.com>"
+        )
+        == "Ada <ada@example.com>"
+    )
+    assert _first_parseable_address_list("Undisclosed recipients:;", None) is None
