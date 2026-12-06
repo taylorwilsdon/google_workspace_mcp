@@ -462,21 +462,50 @@ def _escape_filename(filename: str) -> str:
     return safe.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _mime_filename_params(filename: str) -> Tuple[str, str]:
-    """Return ``(name_param, filename_param)`` for a MIME part's headers.
+_MAX_LINE = 998  # RFC 5322 hard limit, excluding CRLF
+_SEGMENT_CHARS = 60  # value characters per folded RFC 2231 continuation line
 
-    ASCII filenames use the historical quoted-string form (``name="f.pdf"``),
-    kept byte-identical to prior output. Non-ASCII filenames are RFC 2231
-    encoded (``name*=UTF-8''caf%C3%A9.pdf``) so raw UTF-8 never lands in a
-    header. CR/LF/NUL are stripped either way.
+
+def _mime_filename_params(filename: str) -> Tuple[List[str], List[str]]:
+    """Return the ``name`` and ``filename`` parameters for a MIME part.
+
+    Each is a list: one parameter in the usual case, or RFC 2231 continuation
+    segments (``name*0*=...``, ``name*1*=...``) for a name too long to fit on
+    one header line. ASCII filenames use the historical quoted-string form
+    (``name="f.pdf"``), kept byte-identical to prior output. Non-ASCII
+    filenames are RFC 2231 encoded (``name*=UTF-8''caf%C3%A9.pdf``) so raw
+    UTF-8 never lands in a header. CR/LF/NUL are stripped either way.
     """
-    try:
-        filename.encode("ascii")
-    except UnicodeEncodeError:
-        enc = encode_rfc2231(_strip_header_controls(filename), "UTF-8")
-        return f"name*={enc}", f"filename*={enc}"
-    esc = _escape_filename(filename)
-    return f'name="{esc}"', f'filename="{esc}"'
+    safe = _strip_header_controls(filename)
+    if safe.isascii():
+        chunks = [
+            f'="{_escape_filename(safe[i : i + _SEGMENT_CHARS])}"'
+            for i in range(0, len(safe), _SEGMENT_CHARS)
+        ]
+        params = [f'="{_escape_filename(safe)}"']
+    else:
+        encoded = encode_rfc2231(safe, "UTF-8")
+        # Split between %XX triplets, never inside one.
+        units = re.findall(r"%[0-9A-F]{2}|.", encoded[len("UTF-8''") :])
+        chunks = [
+            "*="
+            + ("UTF-8''" if i == 0 else "")
+            + "".join(units[i : i + _SEGMENT_CHARS])
+            for i in range(0, len(units), _SEGMENT_CHARS)
+        ]
+        params = [f"*={encoded}"]
+    # Fold only when the one-line form could break the line limit; the
+    # longest prefix is "Content-Disposition: attachment; filename".
+    if len("Content-Disposition: attachment; filename") + len(params[0]) > _MAX_LINE:
+        params = [f"*{i}{chunk}" for i, chunk in enumerate(chunks)]
+    return [f"name{p}" for p in params], [f"filename{p}" for p in params]
+
+
+def _header_with_params(head: str, params: List[str]) -> str:
+    """Join *params* to *head*: on one line, or one folded line per segment."""
+    if len(params) == 1:
+        return f"{head}; {params[0]}"
+    return head + ";" + ";".join(f"\r\n {param}" for param in params)
 
 
 _MIME_TOKEN = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
@@ -531,13 +560,15 @@ def _attachment_part(
     matching ``Content-ID`` on every regular attachment.
     """
     crlf = "\r\n"
-    name_param, filename_param = _mime_filename_params(filename)
+    name_params, filename_params = _mime_filename_params(filename)
     attachment_id = _new_attachment_id()
     return crlf.join(
         [
             f"--{outer_boundary}",
-            f"Content-Type: {_safe_mime_type(mime_type)}; {name_param}",
-            f"Content-Disposition: attachment; {filename_param}",
+            _header_with_params(
+                f"Content-Type: {_safe_mime_type(mime_type)}", name_params
+            ),
+            _header_with_params("Content-Disposition: attachment", filename_params),
             "Content-Transfer-Encoding: base64",
             f"Content-ID: <{attachment_id}>",
             f"X-Attachment-Id: {attachment_id}",
@@ -552,7 +583,7 @@ def _inline_part(
 ) -> str:
     """Render one ``Content-Disposition: inline`` MIME part (cid image)."""
     crlf = "\r\n"
-    name_param, filename_param = _mime_filename_params(filename)
+    name_params, filename_params = _mime_filename_params(filename)
     # Strip CR/LF/NUL from content_id (header-injection defense), then wrap in
     # angle brackets if not already wrapped.
     safe_cid = _strip_header_controls(content_id)
@@ -560,11 +591,13 @@ def _inline_part(
     return crlf.join(
         [
             f"--{outer_boundary}",
-            f"Content-Type: {_safe_mime_type(mime_type)}; {name_param}",
+            _header_with_params(
+                f"Content-Type: {_safe_mime_type(mime_type)}", name_params
+            ),
             "Content-Transfer-Encoding: base64",
             f"Content-ID: {cid}",
             f"X-Attachment-Id: {cid[1:-1]}",
-            f"Content-Disposition: inline; {filename_param}",
+            _header_with_params("Content-Disposition: inline", filename_params),
             "",
             _b64_crlf(data),
         ]

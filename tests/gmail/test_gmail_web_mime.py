@@ -561,6 +561,26 @@ class TestFilenameHeaderSafety:
             in part
         )
 
+    @pytest.mark.parametrize("filename", ["é" * 220 + ".pdf", "a" * 1000 + ".pdf"])
+    def test_long_filename_folds_into_rfc2231_continuations(self, filename):
+        """A long filename is split over folded lines and decodes unchanged."""
+        from email import message_from_string
+        from email.policy import default
+
+        from gmail.gmail_web_mime import _attachment_part, _inline_part
+
+        for part in (
+            _attachment_part("BND", filename, "application/pdf", b"d"),
+            _inline_part("BND", filename, "application/pdf", b"d", "img1"),
+        ):
+            headers = part.split("\r\n\r\n", 1)[0]
+            assert max(len(line) for line in headers.split("\r\n")) <= 998
+            msg = message_from_string(
+                headers.split("\r\n", 1)[1] + "\r\n\r\n", policy=default
+            )
+            assert msg.get_filename() == filename
+            assert msg.get_param("name") == filename
+
 
 class TestPartMimeTypeSanitization:
     """A caller-supplied mime_type must not inject headers into a MIME part."""
