@@ -241,7 +241,7 @@ For parameters: [references/contacts.md](references/contacts.md)
 
 | Task | Tool |
 |------|------|
-| List spaces | `list_spaces` |
+| List spaces | `list_spaces` (`page_token`) |
 | List a space's members | `list_spaces` (`space_id`) |
 | Get messages | `get_messages` |
 | Search messages | `search_messages` |

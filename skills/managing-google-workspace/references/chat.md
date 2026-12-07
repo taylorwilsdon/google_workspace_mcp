@@ -7,7 +7,7 @@ MCP tools for Google Chat spaces, messages, reactions, and attachments. All tool
 ## Spaces
 
 ### list_spaces
-Lists Google Chat spaces (rooms and direct messages) accessible to the user, or the members of one space.
+Lists one page of Google Chat spaces (rooms and direct messages) accessible to the user, or the members of one space; use the `Next page token` from the response as `page_token` to retrieve more spaces.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -15,6 +15,7 @@ Lists Google Chat spaces (rooms and direct messages) accessible to the user, or 
 | page_size | integer | no | 100 | |
 | space_type | string | no | "all" | |
 | space_id | string | no | | List this space's members instead: people, apps and groups, with role and pending invites; at most `page_size` are shown. Needs `chat.memberships.readonly` (in the default Chat scopes; not available in service-account mode) |
+| page_token | string | no | | Token from a previous response's `Next page token`. Keep all other parameters unchanged between pages. Not used with `space_id` |
 
 ---
 
