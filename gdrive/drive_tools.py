@@ -1892,7 +1892,7 @@ async def check_drive_file_public_access(
 
     # Search for the file
     escaped_name = escape_drive_query_value(file_name)
-    query = f"name = '{escaped_name}'"
+    query = f"name = '{escaped_name}' and trashed=false"
 
     list_params: Dict[str, Any] = {
         "q": query,
