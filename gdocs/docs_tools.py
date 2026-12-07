@@ -3260,7 +3260,11 @@ async def replace_doc_section(
         service.documents().batchUpdate(documentId=document_id, body=body).execute
     )
 
-    verb = "Appended to" if append or section["section_end"] <= section["body_start"] else "Replaced"
+    verb = (
+        "Appended to"
+        if append or section["section_end"] <= section["body_start"]
+        else "Replaced"
+    )
     link = f"https://docs.google.com/document/d/{document_id}/edit"
     return f"{verb} section under heading {heading!r} in document {document_id}. Link: {link}"
 

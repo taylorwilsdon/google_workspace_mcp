@@ -54,6 +54,44 @@ def _doc(revision="rev-1"):
     }
 
 
+def _footnote_table(start):
+    """Build a one-cell table (10 indices long) whose cell starts with a footnote."""
+    return {
+        "startIndex": start,
+        "endIndex": start + 10,
+        "table": {
+            "tableRows": [
+                {
+                    "tableCells": [
+                        {
+                            "content": [
+                                {
+                                    "startIndex": start + 1,
+                                    "endIndex": start + 9,
+                                    "paragraph": {
+                                        "elements": [
+                                            {
+                                                "startIndex": start + 1,
+                                                "endIndex": start + 2,
+                                                "footnoteReference": {},
+                                            },
+                                            {
+                                                "startIndex": start + 2,
+                                                "endIndex": start + 9,
+                                                "textRun": {"content": "Cell.\n"},
+                                            },
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+    }
+
+
 def _make_service(doc):
     service = Mock()
     service.documents.return_value.get.return_value.execute.return_value = doc
@@ -73,8 +111,14 @@ async def test_replace_doc_section_calls_batchupdate():
         heading="Results",
         markdown_text="New content.\n",
     )
-    assert "Error" not in result
-    service.documents.return_value.batchUpdate.assert_called_once()
+    assert result.startswith("Replaced")
+    requests = service.documents.return_value.batchUpdate.call_args.kwargs["body"][
+        "requests"
+    ]
+    assert requests[0] == {
+        "deleteContentRange": {"range": {"startIndex": 15, "endIndex": 25}}
+    }
+    assert requests[1]["insertText"]["location"]["index"] == 15
 
 
 @pytest.mark.asyncio
@@ -139,40 +183,7 @@ async def test_replace_doc_section_refuses_footnotes_on_replace():
 @pytest.mark.asyncio
 async def test_replace_doc_section_refuses_table_cell_footnotes():
     doc = _doc()
-    doc["body"]["content"][3] = {
-        "startIndex": 15,
-        "endIndex": 25,
-        "table": {
-            "tableRows": [
-                {
-                    "tableCells": [
-                        {
-                            "content": [
-                                {
-                                    "startIndex": 16,
-                                    "endIndex": 24,
-                                    "paragraph": {
-                                        "elements": [
-                                            {
-                                                "startIndex": 16,
-                                                "endIndex": 17,
-                                                "footnoteReference": {},
-                                            },
-                                            {
-                                                "startIndex": 17,
-                                                "endIndex": 24,
-                                                "textRun": {"content": "Cell.\n"},
-                                            },
-                                        ]
-                                    },
-                                }
-                            ]
-                        }
-                    ]
-                }
-            ]
-        },
-    }
+    doc["body"]["content"][3] = _footnote_table(15)
     service = _make_service(doc)
     with pytest.raises(UserInputError, match="footnote"):
         await _unwrap(docs_tools.replace_doc_section)(
@@ -198,8 +209,12 @@ async def test_replace_doc_section_append_skips_footnote_guard():
         markdown_text="Appended.\n",
         append=True,
     )
-    assert "Error" not in result
-    service.documents.return_value.batchUpdate.assert_called_once()
+    assert result.startswith("Appended to")
+    requests = service.documents.return_value.batchUpdate.call_args.kwargs["body"][
+        "requests"
+    ]
+    assert not any("deleteContentRange" in r for r in requests)
+    assert requests[0]["insertText"]["location"]["index"] == 25
 
 
 @pytest.mark.asyncio
@@ -214,3 +229,40 @@ async def test_replace_doc_section_uses_revision_id_in_write_control():
     )
     call_body = service.documents.return_value.batchUpdate.call_args.kwargs["body"]
     assert call_body.get("writeControl", {}).get("requiredRevisionId") == "abc123"
+
+
+@pytest.mark.asyncio
+async def test_replace_doc_section_ignores_footnotes_in_later_section_table():
+    doc = _doc()
+    doc["body"]["content"].append(_footnote_table(31))
+    service = _make_service(doc)
+    result = await _unwrap(docs_tools.replace_doc_section)(
+        service=service,
+        user_google_email="user@example.com",
+        document_id="1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+        heading="Results",
+        markdown_text="Replacement.\n",
+    )
+    assert result.startswith("Replaced")
+    requests = service.documents.return_value.batchUpdate.call_args.kwargs["body"][
+        "requests"
+    ]
+    assert requests[0] == {
+        "deleteContentRange": {"range": {"startIndex": 15, "endIndex": 25}}
+    }
+
+
+@pytest.mark.asyncio
+async def test_modify_doc_text_heading_refuses_table_cell_footnotes():
+    doc = _doc()
+    doc["body"]["content"][3] = _footnote_table(15)
+    service = _make_service(doc)
+    with pytest.raises(UserInputError, match="footnote"):
+        await _unwrap(docs_tools.modify_doc_text)(
+            service=service,
+            user_google_email="user@example.com",
+            document_id="1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+            heading="Results",
+            text="Replacement.",
+        )
+    service.documents.return_value.batchUpdate.assert_not_called()

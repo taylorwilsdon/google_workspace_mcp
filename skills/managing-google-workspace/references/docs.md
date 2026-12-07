@@ -5,7 +5,7 @@ MCP tools for reading, creating, editing, and managing Google Docs. All tools re
 ## Contents
 - Reading & Search: get_doc_as_markdown, get_doc_content, search_docs, list_docs_in_folder
 - Creating Documents: create_doc
-- Text Editing: modify_doc_text, find_and_replace_doc
+- Text Editing: modify_doc_text, replace_doc_section, find_and_replace_doc
 - Paragraph & List Styling: update_paragraph_style
 - Structural Elements: insert_doc_elements, create_table_with_data, insert_doc_image
 - Headers, Footers & Export: update_doc_headers_footers, export_doc_to_pdf
@@ -116,6 +116,19 @@ Insert or replace text and/or apply character formatting in a single operation. 
 | clear_link | boolean | no | | Remove hyperlinks from the range; cannot combine with link_url |
 | baseline_offset | string | no | | `NONE`, `SUPERSCRIPT`, or `SUBSCRIPT` |
 | small_caps | boolean | no | | |
+
+### replace_doc_section
+Replace, or append to, the body under a heading with rendered Markdown. The section runs to the next heading of equal or shallower level. Replacement is refused when the section contains footnote references; append still works.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| document_id | string | yes | | |
+| heading | string | yes | | Heading text (case-insensitive, must match exactly one body heading) |
+| markdown_text | string | yes | | Markdown rendered into the section body |
+| heading_level | integer | no | | 1-6; only match a heading of this level |
+| tab_id | string | no | | Required when the doc has multiple tabs |
+| append | boolean | no | false | Insert after the existing section body instead of replacing it |
 
 ### find_and_replace_doc
 Find and replace text throughout a document (or a specific tab).

@@ -76,6 +76,7 @@ docs:
     - create_table_with_data
     - debug_table_structure
     - manage_doc_tab
+    - replace_doc_section
 
 sheets:
   core:
