@@ -3519,6 +3519,25 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
     assert "Shared: True" in result
 
 
+@pytest.mark.asyncio
+async def test_check_drive_file_public_access_skips_trashed_files():
+    """Trashed files must not be matched by name, as in the other Drive listings."""
+    from gdrive.drive_tools import check_drive_file_public_access
+
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {"files": []}
+
+    result = await _unwrap(check_drive_file_public_access)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name="Report",
+    )
+
+    list_kwargs = mock_service.files.return_value.list.call_args.kwargs
+    assert list_kwargs["q"] == "name = 'Report' and trashed=false"
+    assert result == "No file found with name 'Report'"
+
+
 # ---------------------------------------------------------------------------
 # search_drive_files - Drive API v2 -> v3 query compat (title -> name)
 # ---------------------------------------------------------------------------
