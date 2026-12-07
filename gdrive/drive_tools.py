@@ -13,7 +13,6 @@ from typing import Optional, List, Dict, Any
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile
 from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
-from pathlib import Path
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
@@ -664,13 +663,13 @@ async def get_drive_file_download_url(
             export_mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             output_mime_type = export_mime_type
             if not output_filename.endswith(".docx"):
-                output_filename = f"{Path(output_filename).stem}.docx"
+                output_filename = f"{output_filename}.docx"
         else:
             # Default to PDF
             export_mime_type = "application/pdf"
             output_mime_type = export_mime_type
             if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
+                output_filename = f"{output_filename}.pdf"
 
     elif mime_type == "application/vnd.google-apps.spreadsheet":
         # Google Sheets
@@ -678,12 +677,12 @@ async def get_drive_file_download_url(
             export_mime_type = "text/csv"
             output_mime_type = export_mime_type
             if not output_filename.endswith(".csv"):
-                output_filename = f"{Path(output_filename).stem}.csv"
+                output_filename = f"{output_filename}.csv"
         elif export_format == "pdf":
             export_mime_type = "application/pdf"
             output_mime_type = export_mime_type
             if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
+                output_filename = f"{output_filename}.pdf"
         else:
             # Default to XLSX
             export_mime_type = (
@@ -691,7 +690,7 @@ async def get_drive_file_download_url(
             )
             output_mime_type = export_mime_type
             if not output_filename.endswith(".xlsx"):
-                output_filename = f"{Path(output_filename).stem}.xlsx"
+                output_filename = f"{output_filename}.xlsx"
 
     elif mime_type == "application/vnd.google-apps.presentation":
         # Google Slides
@@ -699,13 +698,13 @@ async def get_drive_file_download_url(
             export_mime_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             output_mime_type = export_mime_type
             if not output_filename.endswith(".pptx"):
-                output_filename = f"{Path(output_filename).stem}.pptx"
+                output_filename = f"{output_filename}.pptx"
         else:
             # Default to PDF
             export_mime_type = "application/pdf"
             output_mime_type = export_mime_type
             if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
+                output_filename = f"{output_filename}.pdf"
 
     elif mime_type == GOOGLE_DRAWINGS_MIME_TYPE:
         # Google Drawings
