@@ -1341,7 +1341,7 @@ _RATE_LIMIT_ERROR_REASONS = frozenset(
 )
 
 
-def _is_rate_limit_or_quota_error(error: HttpError) -> bool:
+def is_rate_limit_or_quota_error(error: HttpError) -> bool:
     """Return True when Google rejected the request for API rate or quota limits."""
     if error.resp.status == 429:
         return True
@@ -1473,7 +1473,7 @@ def handle_http_errors(
                             f"{APPS_SCRIPT_USER_SETTINGS_URL}, turn on 'Google Apps "
                             f"Script API', wait a minute, and retry."
                         )
-                    elif _is_rate_limit_or_quota_error(error):
+                    elif is_rate_limit_or_quota_error(error):
                         message = (
                             f"API error in {tool_name}: {error_summary}. "
                             "Google API rate limit or quota exceeded (not an authentication failure). "

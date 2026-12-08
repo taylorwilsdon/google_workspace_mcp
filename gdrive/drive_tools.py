@@ -59,6 +59,7 @@ from core.utils import (
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
+    is_rate_limit_or_quota_error,
     open_validated_file,
 )
 from core.server import server
@@ -2418,18 +2419,30 @@ async def get_drive_shareable_link(
         service.files()
         .get(
             fileId=file_id,
-            fields="id, name, mimeType, webViewLink, webContentLink, shared, "
+            fields="id, name, mimeType, driveId, webViewLink, webContentLink, shared, "
             "permissions(id, type, role, emailAddress, domain, expirationTime)",
             supportsAllDrives=True,
         )
         .execute
     )
 
+    permissions = file_metadata.get("permissions", [])
+    if file_metadata.get("driveId"):
+        try:
+            permissions = await asyncio.to_thread(
+                list_all_permissions, service, file_id
+            )
+        except HttpError as e:
+            if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
+                raise
+            # Readers often can't list permissions; the links still apply.
+            logger.info("Could not list permissions for %s: HTTP 403", file_id)
+
     output_parts = [
         f"File: {file_metadata.get('name', 'Unknown')}",
         f"ID: {file_id}",
         f"Type: {file_metadata.get('mimeType', 'Unknown')}",
-        f"Shared: {file_metadata.get('shared', False)}",
+        f"Shared: {derive_shared_state(file_metadata, permissions)}",
         "",
         "Links:",
         f"  View: {file_metadata.get('webViewLink', 'N/A')}",
@@ -2439,7 +2452,6 @@ async def get_drive_shareable_link(
     if web_content_link:
         output_parts.append(f"  Download: {web_content_link}")
 
-    permissions = file_metadata.get("permissions", [])
     if permissions:
         output_parts.append("")
         output_parts.append("Current permissions:")
