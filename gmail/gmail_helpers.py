@@ -17,9 +17,17 @@ import ssl
 import sys
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
+from email import message_from_bytes
+from email.errors import (
+    CloseBoundaryNotFoundDefect,
+    MissingHeaderBodySeparatorDefect,
+    MultipartInvariantViolationDefect,
+    StartBoundaryNotFoundDefect,
+)
 from email.header import Header
 from email.message import Message
 from email.parser import BytesParser
+from email.policy import SMTP
 from email.policy import default as default_email_policy
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
@@ -37,7 +45,7 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
-from core.utils import UserInputError
+from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
 from gmail.gmail_web_mime import (
     TextDirection,
     assemble_alternative,
@@ -637,13 +645,10 @@ async def fetch_attachment_backed_bodies(
     return errors
 
 
-async def send_message_once(service, send_body: Dict[str, Any]) -> Dict[str, Any]:
-    """Send a message without retries, flagging failures that may have delivered it."""
+async def send_message_once(request) -> Dict[str, Any]:
+    """Run a send request without retries, flagging failures that may have delivered it."""
     try:
-        return await asyncio.to_thread(
-            service.users().messages().send(userId="me", body=send_body).execute,
-            num_retries=0,
-        )
+        return await asyncio.to_thread(request.execute, num_retries=0)
     except (
         HttpError,
         httplib2.HttpLib2ErrorWithResponse,
@@ -1627,15 +1632,19 @@ def _prepare_gmail_message_web(
     from_email: Optional[str] = None,
     from_name: Optional[str] = None,
     priority: MessagePriority = "normal",
+    prefix_reply_subject: bool = True,
 ) -> str:
     """Assemble a Gmail-web faithful ``multipart/alternative`` raw message.
 
     ``plain_body`` and ``html_body`` are the finished text/plain and text/html
     parts. Headers are authored in Gmail's order; To/Cc/Bcc are validated and
     their non-ASCII display names RFC 2047 encoded. Message-ID is left for
-    Gmail to assign. Returns the base64url raw message.
+    Gmail to assign. ``prefix_reply_subject=False`` keeps a reply's subject as
+    given instead of adding ``Re:``. Returns the base64url raw message.
     """
-    subject = _reply_subject(_checked_header("Subject", subject), in_reply_to)
+    subject = _checked_header("Subject", subject)
+    if prefix_reply_subject:
+        subject = _reply_subject(subject, in_reply_to)
     if not subject.isascii():
         # Encode after the check: a long encoded subject folds with a legal CRLF.
         subject = Header(subject, "utf-8", header_name="Subject").encode(
@@ -1685,6 +1694,7 @@ def _build_web_compose_raw(
     direction: TextDirection,
     reply_target: Optional[Mapping[str, Any]],
     priority: MessagePriority,
+    prefix_reply_subject: bool = True,
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
 
@@ -1709,6 +1719,7 @@ def _build_web_compose_raw(
         from_email=from_email,
         from_name=from_name,
         priority=priority,
+        prefix_reply_subject=prefix_reply_subject,
     )
 
 
@@ -2121,3 +2132,308 @@ def format_filter_apply_result(result: Mapping[str, Any], dry_run: bool) -> str:
             "Stopped at max_messages; raise it to process the remaining matches."
         )
     return "\n".join(lines)
+
+
+def _extract_headers(payload: dict, header_names: List[str]) -> Dict[str, str]:
+    """
+    Extract specified headers from a Gmail message payload.
+
+    Args:
+        payload: The message payload from Gmail API
+        header_names: List of header names to extract
+
+    Returns:
+        Dict mapping header names to their values
+    """
+    headers = {}
+    target_headers = {name.lower(): name for name in header_names}
+    for header in payload.get("headers", []):
+        header_name_lower = header["name"].lower()
+        if header_name_lower in target_headers:
+            # Store using the original requested casing
+            target_name = target_headers[header_name_lower]
+            value = header["value"]
+            if header_name_lower in {"to", "cc", "bcc"} and target_name in headers:
+                headers[target_name] = ", ".join(
+                    part for part in (headers[target_name], value) if part
+                )
+            else:
+                headers[target_name] = value
+    return headers
+
+
+# Draft lifecycle
+
+_REBUILD_INSTEAD_HINT = (
+    "Nothing was written. To change this draft anyway, re-pass the body along "
+    "with the addressing to rebuild it; add clear_fields=['attachments'] to drop "
+    "large attachments."
+)
+
+_STALE_GMAIL_TAB_WARNING = (
+    " Note: if the draft is open in Gmail, reload it before editing so the old "
+    "copy is not saved back."
+)
+
+# The only headers an addressing-only update rewrites.
+_PATCHABLE_ADDRESS_HEADERS = ("To", "Cc", "Bcc", "Subject")
+
+# Write untouched headers back verbatim. Plain SMTP refolds long source headers,
+# which turns a long In-Reply-To/References Message-ID into an RFC 2047
+# encoded-word and breaks threading.
+_PATCH_POLICY = SMTP.clone(refold_source="none")
+
+# Gmail adds a Received header on every draft write; drop transport headers so
+# repeated patches do not accumulate them.
+_TRANSPORT_ADDED_HEADERS = ("Received", "X-Received", "Return-Path", "Delivered-To")
+
+# Defects meaning the header/body split or multipart structure was guessed, so
+# re-serialising could move or drop content.
+_STRUCTURAL_MIME_DEFECTS = (
+    MissingHeaderBodySeparatorDefect,
+    StartBoundaryNotFoundDefect,
+    CloseBoundaryNotFoundDefect,
+    MultipartInvariantViolationDefect,
+)
+
+
+def _draft_not_found(draft_id: str) -> UserInputError:
+    """Actionable error for a 404 from any drafts.* call."""
+    return UserInputError(
+        f"Draft '{draft_id}' was not found. It may have already been sent or "
+        "deleted, or its ID rotated after being discarded and recreated in the "
+        "Gmail UI. draft_gmail_message(action='list') returns the live Draft IDs."
+    )
+
+
+async def _execute_draft_request(request, draft_id: str) -> Dict[str, Any]:
+    """Execute a drafts.* request, turning a 404 into recovery guidance."""
+    try:
+        return await asyncio.to_thread(
+            request.execute, num_retries=GOOGLE_API_WRITE_RETRIES
+        )
+    except HttpError as exc:
+        if _http_error_status(exc) == 404:
+            raise _draft_not_found(draft_id) from exc
+        raise
+
+
+def _unfold_header(value: Optional[str]) -> Optional[str]:
+    """Join a folded header onto one line; header assignment rejects linefeeds."""
+    return re.sub(r"\r?\n[ \t]+", " ", value) if value else value
+
+
+async def _fetch_draft_metadata(service, draft_id: str) -> Dict[str, Any]:
+    """Read the threading, addressing, priority and payload of an existing draft.
+
+    drafts.update replaces the whole message, so a rebuild carries these values
+    forward for anything the caller did not re-supply. The threading keys are
+    None unless the draft has reply headers: Gmail gives every draft a threadId,
+    and restating it without In-Reply-To/References is rejected.
+    """
+    draft = await _execute_draft_request(
+        service.users().drafts().get(userId="me", id=draft_id, format="full"),
+        draft_id,
+    )
+    message = draft.get("message", {}) or {}
+    payload = message.get("payload", {}) or {}
+    headers = {
+        name: _unfold_header(value)
+        for name, value in _extract_headers(
+            payload,
+            [
+                "In-Reply-To",
+                "References",
+                "To",
+                "Cc",
+                "Bcc",
+                "Subject",
+                "From",
+                "Importance",
+            ],
+        ).items()
+    }
+    threaded = bool(headers.get("In-Reply-To") or headers.get("References"))
+    importance = (headers.get("Importance") or "").lower()
+    return {
+        "thread_id": message.get("threadId") if threaded else None,
+        "in_reply_to": headers.get("In-Reply-To") if threaded else None,
+        "references": headers.get("References") if threaded else None,
+        "to": headers.get("To"),
+        "cc": headers.get("Cc"),
+        "bcc": headers.get("Bcc"),
+        "subject": headers.get("Subject"),
+        "from": headers.get("From"),
+        "priority": importance if importance in ("high", "low") else "normal",
+        "message_id": message.get("id"),
+        "payload": payload,
+    }
+
+
+def _update_rebuild_reasons(
+    *,
+    attachments: Optional[List[Any]],
+    body_format: str,
+    quote_original: bool,
+    priority: Optional[str],
+    from_name: Optional[str],
+    from_email: Optional[str],
+    thread_id: Optional[str],
+    in_reply_to: Optional[str],
+    references: Optional[str],
+) -> List[str]:
+    """Names of supplied update arguments that a header-only patch cannot apply."""
+    candidates = (
+        ("attachments", attachments is not None),
+        ("body_format", body_format != "plain"),
+        ("quote_original", bool(quote_original)),
+        ("priority", priority is not None),
+        ("from_name", from_name is not None),
+        ("from_email", from_email is not None),
+        ("thread_id", thread_id is not None),
+        ("in_reply_to", in_reply_to is not None),
+        ("references", references is not None),
+    )
+    return [name for name, supplied in candidates if supplied]
+
+
+async def _fetch_draft_raw(service, draft_id: str) -> tuple[bytes, Dict[str, Any]]:
+    """Fetch a draft's RFC 2822 bytes and its message resource.
+
+    When WORKSPACE_MCP_MAX_FILE_BYTES is set, the draft's sizeEstimate is
+    checked first so an oversized message is never buffered. A missing size is
+    refused rather than treated as within the cap.
+    """
+    drafts = service.users().drafts()
+    if get_max_file_bytes() is not None:
+        probe = await _execute_draft_request(
+            drafts.get(userId="me", id=draft_id, format="metadata"), draft_id
+        )
+        size_estimate = (probe.get("message", {}) or {}).get("sizeEstimate")
+        if not isinstance(size_estimate, int) or isinstance(size_estimate, bool):
+            raise UserInputError(
+                f"Draft '{draft_id}' did not report a size, so it cannot be "
+                "checked against WORKSPACE_MCP_MAX_FILE_BYTES. " + _REBUILD_INSTEAD_HINT
+            )
+        try:
+            ensure_within_file_size_limit(size_estimate, file_id=draft_id, kind="draft")
+        except FileTooLargeError as exc:
+            raise UserInputError(f"{exc} {_REBUILD_INSTEAD_HINT}") from exc
+
+    draft = await _execute_draft_request(
+        drafts.get(userId="me", id=draft_id, format="raw"), draft_id
+    )
+    message = draft.get("message", {}) or {}
+    raw = message.get("raw")
+    if not raw:
+        raise UserInputError(
+            f"Draft '{draft_id}' returned no message content, so its recipients "
+            "cannot be changed without rebuilding it. Re-send the draft's body "
+            "along with the addressing you want."
+        )
+    return base64.urlsafe_b64decode(raw), message
+
+
+def _patch_draft_addressing(
+    raw_bytes: bytes,
+    *,
+    to: Optional[str],
+    cc: Optional[str],
+    bcc: Optional[str],
+    subject: Optional[str],
+) -> tuple[bytes, bool]:
+    """Rewrite To/Cc/Bcc/Subject on a stored message, leaving the rest intact.
+
+    Per header, None leaves it untouched, "" deletes it and a value replaces
+    it. Part payloads are never re-encoded, so the body and attachments
+    survive. Returns the new bytes and whether the message carries reply
+    headers, which decides if threadId may be restated.
+    """
+    try:
+        message = message_from_bytes(raw_bytes, policy=_PATCH_POLICY)
+    except Exception as exc:
+        raise UserInputError(
+            "The stored draft could not be parsed as an email message, so its "
+            f"recipients cannot be changed in place ({exc}). Re-send the body "
+            "along with the addressing to rebuild the draft instead."
+        ) from exc
+
+    unsafe = {
+        type(defect).__name__
+        for part in message.walk()
+        for defect in part.defects
+        if isinstance(defect, _STRUCTURAL_MIME_DEFECTS)
+    }
+    if any(
+        not value.isascii()
+        for part in message.walk()
+        for _name, value in part.raw_items()
+    ):
+        unsafe.add("raw non-ASCII header bytes")
+    if unsafe:
+        raise UserInputError(
+            f"The stored draft did not parse cleanly as an email message "
+            f"({', '.join(sorted(unsafe))}), so rewriting its headers could "
+            "move, drop or garble content. Nothing was written. Re-send the body "
+            "along with the addressing to rebuild the draft instead."
+        )
+
+    # `del` removes every occurrence and is a no-op for an absent header.
+    for transport_header in _TRANSPORT_ADDED_HEADERS:
+        del message[transport_header]
+
+    for name, value in zip(_PATCHABLE_ADDRESS_HEADERS, (to, cc, bcc, subject)):
+        if value is None:
+            continue
+        del message[name]
+        if value:
+            message[name] = value
+
+    is_threaded = bool(message["In-Reply-To"] or message["References"])
+
+    try:
+        return message.as_bytes(), is_threaded
+    except Exception as exc:
+        raise UserInputError(
+            "The stored draft could not be re-encoded after changing its "
+            f"addressing ({exc}), so nothing was written. Re-send the body "
+            "along with the addressing to rebuild the draft instead."
+        ) from exc
+
+
+async def _update_draft_addressing(
+    service,
+    draft_id: str,
+    *,
+    to: Optional[str],
+    cc: Optional[str],
+    bcc: Optional[str],
+    subject: Optional[str],
+) -> Dict[str, Any]:
+    """Patch a draft's addressing in place, keeping its body and attachments."""
+    raw_bytes, stored_message = await _fetch_draft_raw(service, draft_id)
+    patched_bytes, is_threaded = _patch_draft_addressing(
+        raw_bytes, to=to, cc=cc, bcc=bcc, subject=subject
+    )
+    message = {"raw": base64.urlsafe_b64encode(patched_bytes).decode("ascii")}
+    # threadId is not a header, so it does not ride along in the raw bytes.
+    if stored_message.get("threadId") and is_threaded:
+        message["threadId"] = stored_message["threadId"]
+    return await _execute_draft_request(
+        service.users()
+        .drafts()
+        .update(userId="me", id=draft_id, body={"message": message}),
+        draft_id,
+    )
+
+
+async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
+    """Send a stored draft via drafts.send, without retries."""
+    try:
+        return await send_message_once(
+            service.users().drafts().send(userId="me", body={"id": draft_id})
+        )
+    except HttpError as exc:
+        if _http_error_status(exc) == 404:
+            raise _draft_not_found(draft_id) from exc
+        raise

@@ -15,12 +15,12 @@ import html
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Annotated, Optional, List, Dict, Literal, Any, Union
+from typing import Annotated, Callable, Optional, List, Dict, Literal, Any, Union
 from urllib.parse import unquote, urlparse, urlunsplit
 
 from email.message import EmailMessage
 from email.policy import SMTP
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
 
 import httpx
 from fastmcp.exceptions import ToolError as ToolExecutionError
@@ -69,13 +69,18 @@ from gmail.gmail_helpers import (
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
     MessagePriority,
+    _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
     _build_forward_content,
     _build_web_compose_raw,
+    _checked_header,
     _clean_gmail_snippet,
     _derive_reply_all_recipients,
     _derive_reply_headers,
     _derive_web_bodies,
+    _execute_draft_request,
+    _extract_headers,
+    _fetch_draft_metadata,
     _fetch_with_retry,
     _format_id_list,
     _generate_gmail_web_url,
@@ -92,7 +97,10 @@ from gmail.gmail_helpers import (
     _resolve_reply_quote,
     _retryable_result_ids,
     _send_as_display_name,
+    _send_existing_draft,
     _signature_html_to_text,
+    _update_draft_addressing,
+    _update_rebuild_reasons,
     _wrap_signature_html,
     apply_gmail_filter_to_existing,
     build_label_color,
@@ -109,7 +117,7 @@ from gmail.gmail_helpers import (
     thread_message_status,
     update_gmail_filter,
 )
-from gmail.gmail_web_mime import TextDirection
+from gmail.gmail_web_mime import TextDirection, format_address_list
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +128,8 @@ GMAIL_BATCH_SIZE = 25
 GMAIL_SEARCH_HEADER_BATCH_SIZE = 10
 GMAIL_REQUEST_DELAY = 0.1
 GMAIL_RATE_LIMIT_BACKOFF = 2.0
+DRAFT_LIST_DEFAULT_PAGE_SIZE = 25
+DRAFT_LIST_MAX_PAGE_SIZE = 100
 HTML_BODY_TRUNCATE_LIMIT = 20000
 DIRECTION_DESCRIPTION = (
     "Base text direction of the body. 'auto' (default) takes it from the first "
@@ -614,6 +624,15 @@ def _build_message_get_request(
     return service.users().messages().get(**request_kwargs)
 
 
+def _lacks_granted_scope(service, scope: str) -> bool:
+    """True when the credential lists its granted scopes and none covers ``scope``."""
+    credentials = getattr(getattr(service, "_http", None), "credentials", None)
+    granted = getattr(credentials, "scopes", None)
+    return isinstance(
+        granted, (list, tuple, set, frozenset)
+    ) and not has_required_scopes(granted, [scope])
+
+
 def _validate_message_format_options(
     response_format: Literal["full", "metadata"],
     body_format: Literal["text", "html", "raw"],
@@ -843,7 +862,8 @@ def _extract_attachments(payload: dict) -> List[Dict[str, Any]]:
         payload: The message payload from Gmail API
 
     Returns:
-        List of attachment dictionaries with filename, mimeType, size, and attachmentId
+        List of attachment dictionaries with filename, mimeType, size, and
+        attachmentId, plus contentId for an inline part with a usable Content-ID
     """
     attachments = []
 
@@ -854,15 +874,23 @@ def _extract_attachments(payload: dict) -> List[Dict[str, Any]]:
         if part.get("filename") and part.get("body", {}).get("attachmentId"):
             # Files inside a wrapped message (message/rfc822) are fetched with the
             # outer message's ID, so keep them listed but flag their origin.
-            attachments.append(
-                {
-                    "filename": part["filename"],
-                    "mimeType": part.get("mimeType", "application/octet-stream"),
-                    "size": part.get("body", {}).get("size", 0),
-                    "attachmentId": part["body"]["attachmentId"],
-                    "inAttachedMessage": in_attached_message,
-                }
-            )
+            attachment = {
+                "filename": part["filename"],
+                "mimeType": part.get("mimeType", "application/octet-stream"),
+                "size": part.get("body", {}).get("size", 0),
+                "attachmentId": part["body"]["attachmentId"],
+                "inAttachedMessage": in_attached_message,
+            }
+            part_headers = _extract_headers(part, ["Content-ID", "Content-Disposition"])
+            # Regular attachments carry a Content-ID too, so go by the disposition.
+            if part_headers.get("Content-Disposition", "").lower().startswith("inline"):
+                try:
+                    attachment["contentId"] = _normalize_attachment_content_id(
+                        part_headers.get("Content-ID", "")
+                    )
+                except ValueError:
+                    pass
+            attachments.append(attachment)
 
         # Reverse the push order to preserve depth-first attachment ordering.
         if "parts" in part:
@@ -966,34 +994,6 @@ def _find_attachment_metadata(payload: dict, attachment_id: str) -> Optional[dic
         if match is not None:
             return match
     return None
-
-
-def _extract_headers(payload: dict, header_names: List[str]) -> Dict[str, str]:
-    """
-    Extract specified headers from a Gmail message payload.
-
-    Args:
-        payload: The message payload from Gmail API
-        header_names: List of header names to extract
-
-    Returns:
-        Dict mapping header names to their values
-    """
-    headers = {}
-    target_headers = {name.lower(): name for name in header_names}
-    for header in payload.get("headers", []):
-        header_name_lower = header["name"].lower()
-        if header_name_lower in target_headers:
-            # Store using the original requested casing
-            target_name = target_headers[header_name_lower]
-            value = header["value"]
-            if header_name_lower in {"to", "cc"} and target_name in headers:
-                headers[target_name] = ", ".join(
-                    part for part in (headers[target_name], value) if part
-                )
-            else:
-                headers[target_name] = value
-    return headers
 
 
 async def _fetch_thread_reply_context(
@@ -1313,6 +1313,7 @@ def _prepare_gmail_message(
     plain_body: Optional[str] = None,
     priority: MessagePriority = "normal",
     direction: TextDirection = "auto",
+    prefix_reply_subject: bool = True,
 ) -> tuple[str, Optional[str], int, List[str]]:
     """
     Prepare a Gmail message with threading and attachment support.
@@ -1333,6 +1334,8 @@ def _prepare_gmail_message(
         plain_body: Explicit text alternative for HTML, preserving a forwarded original.
         priority: Message priority ('high', 'normal' or 'low').
         direction: Base text direction of the HTML part derived from a plain body.
+        prefix_reply_subject: Add 'Re:' to a reply's subject. A draft update passes
+            False so a stored subject is written back unchanged.
 
     Returns:
         Tuple of (raw_message, thread_id, attached_count, attachment_errors)
@@ -1347,7 +1350,9 @@ def _prepare_gmail_message(
     attachment_errors: List[str] = []
     message = EmailMessage(policy=SMTP)
 
-    message["Subject"] = _reply_subject(subject, in_reply_to)
+    message["Subject"] = (
+        _reply_subject(subject, in_reply_to) if prefix_reply_subject else subject
+    )
 
     # Add sender if provided
     if from_email:
@@ -1534,9 +1539,14 @@ def _prepare_gmail_message(
 
 
 async def _fetch_search_result_headers(
-    service, message_ids: List[str]
+    service,
+    message_ids: List[str],
+    build_request: Optional[Callable[[str], Any]] = None,
 ) -> Dict[str, Optional[Dict[str, str]]]:
     """Fetch metadata headers for search result message IDs.
+
+    ``build_request`` swaps the per-ID metadata request, e.g. drafts.get for
+    Draft IDs; it defaults to messages.get.
 
     Uses the Gmail batch HTTP endpoint (one request per
     GMAIL_SEARCH_HEADER_BATCH_SIZE chunk, with a delay between chunks),
@@ -1547,6 +1557,21 @@ async def _fetch_search_result_headers(
     instead of failing the whole search.
     """
     headers_by_id: Dict[str, Optional[Dict[str, str]]] = {}
+
+    def default_request(message_id: str):
+        return _build_message_get_request(
+            service, message_id=message_id, message_format="metadata"
+        )
+
+    build_request = build_request or default_request
+
+    async def fetch_one(message_id: str):
+        return await _fetch_with_retry(
+            lambda: build_request(message_id),
+            item_id=message_id,
+            item_label="message",
+            log_prefix="search_gmail_messages",
+        )
 
     for chunk_start in range(0, len(message_ids), GMAIL_SEARCH_HEADER_BATCH_SIZE):
         if chunk_start:
@@ -1562,24 +1587,14 @@ async def _fetch_search_result_headers(
         try:
             batch = service.new_batch_http_request(callback=_batch_callback)
             for mid in chunk_ids:
-                batch.add(
-                    _build_message_get_request(
-                        service, message_id=mid, message_format="metadata"
-                    ),
-                    request_id=mid,
-                )
+                batch.add(build_request(mid), request_id=mid)
             await asyncio.to_thread(batch.execute)
         except Exception as batch_error:
             logger.warning(
                 f"[search_gmail_messages] Batch metadata fetch failed, falling back to sequential processing: {batch_error}"
             )
             for mid in chunk_ids:
-                mid_result, msg_data, error = await _fetch_message_with_retry(
-                    service,
-                    message_id=mid,
-                    message_format="metadata",
-                    log_prefix="search_gmail_messages",
-                )
+                mid_result, msg_data, error = await fetch_one(mid)
                 results[mid_result] = {"data": msg_data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
 
@@ -1609,12 +1624,7 @@ async def _fetch_search_result_headers(
         )
         for mid in failed_ids:
             await asyncio.sleep(GMAIL_REQUEST_DELAY)
-            _, msg_data, error = await _fetch_message_with_retry(
-                service,
-                message_id=mid,
-                message_format="metadata",
-                log_prefix="search_gmail_messages",
-            )
+            _, msg_data, error = await fetch_one(mid)
             if msg_data and not error:
                 try:
                     headers_by_id[mid] = _extract_search_metadata(msg_data)
@@ -1630,8 +1640,12 @@ async def _fetch_search_result_headers(
     return headers_by_id
 
 
-def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
-    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if any."""
+def _extract_search_metadata(resource: Dict[str, Any]) -> Dict[str, str]:
+    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if any.
+
+    ``resource`` is a message, or a draft wrapping one.
+    """
+    message = resource.get("message", resource)
     metadata = _extract_headers(message.get("payload") or {}, GMAIL_METADATA_HEADERS)
     if label_ids := message.get("labelIds"):
         metadata["Labels"] = ", ".join(label_ids)
@@ -2730,11 +2744,18 @@ async def send_gmail_message(
     priority: Annotated[
         MessagePriority, Field(description=PRIORITY_DESCRIPTION)
     ] = "normal",
+    draft_id: Annotated[
+        Optional[str],
+        Field(
+            description="Send this existing draft as it stands instead of composing; pass no content or addressing arguments with it.",
+        ),
+    ] = None,
 ) -> str:
     """
     Sends an email using the user's Gmail account. Supports new emails, replies, and
-    forwards, with optional attachments. Supports Gmail's "Send As" feature to send
-    from configured alias addresses.
+    forwards, with optional attachments, or sends an existing draft as it stands
+    via draft_id. Supports Gmail's "Send As" feature to send from configured alias
+    addresses.
 
     To forward an existing message, pass forward_message_id. The original subject,
     body (quoted with a "Forwarded message" header), and attachments are carried over.
@@ -2744,10 +2765,9 @@ async def send_gmail_message(
     THIS TOOL SENDS IMMEDIATELY AND CANNOT SCHEDULE. Gmail's REST API exposes no
     send-time parameter; Schedule send is a web-UI feature with no API equivalent,
     so no argument to this tool can defer delivery. Never tell a user a message
-    was scheduled. For "prepare now, deliver later", create a draft with
-    draft_gmail_message. An external scheduler must retain the message data to
-    create and send a new message via send_gmail_message at the chosen time, or
-    call users.drafts.send with the draft ID returned by draft_gmail_message.
+    was scheduled. For "prepare now, deliver later", compose the message with
+    draft_gmail_message and have an external scheduler call this tool again with
+    that draft_id at the chosen time.
     Alternatively, let the user schedule that draft in the Gmail UI.
 
     Args:
@@ -2798,6 +2818,8 @@ async def send_gmail_message(
             unless they are already in To (so an explicit 'to' that redirects the reply still
             keeps them on it).
         priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
+        draft_id (Optional[str]): Send this existing draft as it stands. Needs the
+            gmail.compose scope and takes no content or addressing arguments.
 
     Returns:
         str: Confirmation message with the sent email's message ID.
@@ -2805,6 +2827,9 @@ async def send_gmail_message(
     Examples:
         # Send a new email
         send_gmail_message(to="user@example.com", subject="Hello", body="Hi there!")
+
+        # Send an existing draft as it stands
+        send_gmail_message(draft_id="r-123")
 
         # Send with a custom display name
         send_gmail_message(to="user@example.com", subject="Hello", body="Hi there!", from_name="John Doe")
@@ -2888,6 +2913,43 @@ async def send_gmail_message(
             include_forwarded_attachments=False
         )
     """
+    if draft_id:
+        supplied = sorted(
+            name
+            for name, value in {
+                "to": to,
+                "subject": subject,
+                "body": body,
+                "cc": cc,
+                "bcc": bcc,
+                "from_name": from_name,
+                "from_email": from_email,
+                "thread_id": thread_id,
+                "in_reply_to": in_reply_to,
+                "references": references,
+                "attachments": attachments,
+                "forward_message_id": forward_message_id,
+                "reply_all": reply_all,
+                "quote_original": quote_original,
+                "priority": priority != "normal",
+            }.items()
+            if value
+        )
+        if supplied:
+            raise UserInputError(
+                "draft_id sends the draft as it stands and cannot be combined with "
+                f"{', '.join(supplied)}. Change the draft first with "
+                "draft_gmail_message(action='update')."
+            )
+        # Checked here, not in the decorator, so ordinary sends need no re-consent.
+        if _lacks_granted_scope(service, GMAIL_COMPOSE_SCOPE):
+            raise UserInputError(
+                "Sending a draft uses drafts.send, which needs the gmail.compose "
+                "scope, and this credential was not granted it."
+            )
+        sent = await _send_existing_draft(service, draft_id)
+        return f"Draft {draft_id} sent! Message ID: {sent.get('id')}"
+
     _reject_entity_escaped_html_body(body, body_format)
 
     # Forwarding reuses the original message's content, so it follows a dedicated
@@ -3088,7 +3150,9 @@ async def send_gmail_message(
         send_body["threadId"] = thread_id_final
 
     # Send the message
-    sent_message = await send_message_once(service, send_body)
+    sent_message = await send_message_once(
+        service.users().messages().send(userId="me", body=send_body)
+    )
     message_id = sent_message.get("id")
 
     if requested_attachment_count > 0:
@@ -3097,6 +3161,84 @@ async def send_gmail_message(
         )
         return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}"
     return f"Email sent! Message ID: {message_id}{quote_note}"
+
+
+async def _download_message_attachments(
+    service, message_id: str, payload: dict, include_attached_messages: bool = True
+) -> List[Dict[str, Any]]:
+    """Download a message's attachments as standard-base64 ``content`` dicts.
+
+    The result is ready for ``_prepare_gmail_message``. Shared by the forward
+    paths and by a draft update that carries the stored attachments over.
+    Raises UserInputError if any attachment exceeds the configured size cap or
+    cannot be downloaded, so a caller never builds a message that silently
+    lost a file. ``include_attached_messages=False`` skips files nested inside
+    an attached message, which the attached message itself already carries.
+    """
+    attachments: List[Dict[str, Any]] = []
+    failed_attachments = []
+    for att in _extract_attachments(payload):
+        if att.get("inAttachedMessage") and not include_attached_messages:
+            continue
+        try:
+            ensure_within_file_size_limit(
+                att.get("size"),
+                file_name=att.get("filename"),
+                file_id=att.get("attachmentId"),
+                kind="attachment",
+            )
+        except FileTooLargeError as exc:
+            # Do not let the broad per-attachment download handler turn a
+            # configured safety rejection into a generic partial failure.
+            raise UserInputError(str(exc)) from exc
+        try:
+            attachment_data = await asyncio.to_thread(
+                service.users()
+                .messages()
+                .attachments()
+                .get(userId="me", messageId=message_id, id=att["attachmentId"])
+                .execute
+            )
+            # Gmail normally repeats the decoded byte size in this
+            # response. Re-check it before making padded/decoded/re-encoded
+            # copies in case it differs from the message metadata.
+            ensure_within_file_size_limit(
+                attachment_data.get("size"),
+                file_name=att.get("filename"),
+                file_id=att.get("attachmentId"),
+                kind="attachment",
+            )
+            # Gmail returns URL-safe base64 (often unpadded). Decode it
+            # tolerantly and re-encode as standard, padded base64 so the
+            # downstream base64.b64decode() in _prepare_gmail_message succeeds.
+            urlsafe_data = attachment_data.get("data", "")
+            padded = urlsafe_data + "=" * (-len(urlsafe_data) % 4)
+            standard_b64 = base64.b64encode(base64.urlsafe_b64decode(padded)).decode()
+            attachment = {
+                "content": standard_b64,
+                "filename": att["filename"],
+                "mime_type": att["mimeType"],
+            }
+            if "contentId" in att:
+                attachment["content_id"] = att["contentId"]
+            attachments.append(attachment)
+            logger.info(f"[gmail] Downloaded attachment: {att['filename']}")
+        except FileTooLargeError as exc:
+            raise UserInputError(str(exc)) from exc
+        except Exception as e:
+            logger.warning(
+                f"[gmail] Failed to download attachment {att['filename']}: {e}"
+            )
+            failed_attachments.append(att["filename"])
+
+    # Fail loudly rather than silently building an incomplete message when the
+    # caller asked for the original attachments to be preserved.
+    if failed_attachments:
+        raise UserInputError(
+            "Failed to include requested attachment(s): "
+            + ", ".join(failed_attachments)
+        )
+    return attachments
 
 
 # Internal implementation function for testing
@@ -3140,76 +3282,11 @@ async def _forward_gmail_message_impl(
 
     payload = original_message.get("payload", {})
 
-    # Handle attachments
-    attachments_to_send = []
-    if include_attachments:
-        attachment_metadata = _extract_attachments(payload)
-        failed_attachments = []
-        for att in attachment_metadata:
-            try:
-                ensure_within_file_size_limit(
-                    att.get("size"),
-                    file_name=att.get("filename"),
-                    file_id=att.get("attachmentId"),
-                    kind="attachment",
-                )
-            except FileTooLargeError as exc:
-                # Do not let the broad per-attachment download handler turn a
-                # configured safety rejection into a generic partial-forward
-                # failure, and never send the message without requested files.
-                raise UserInputError(str(exc)) from exc
-            try:
-                # Download attachment content
-                attachment_data = await asyncio.to_thread(
-                    service.users()
-                    .messages()
-                    .attachments()
-                    .get(userId="me", messageId=message_id, id=att["attachmentId"])
-                    .execute
-                )
-                # Gmail normally repeats the decoded byte size in this
-                # response. Re-check it before making padded/decoded/re-encoded
-                # copies in case it differs from the message metadata.
-                ensure_within_file_size_limit(
-                    attachment_data.get("size"),
-                    file_name=att.get("filename"),
-                    file_id=att.get("attachmentId"),
-                    kind="attachment",
-                )
-                # Gmail returns URL-safe base64 (often unpadded). Decode it
-                # tolerantly and re-encode as standard, padded base64 so the
-                # downstream base64.b64decode() in _prepare_gmail_message succeeds.
-                urlsafe_data = attachment_data.get("data", "")
-                padded = urlsafe_data + "=" * (-len(urlsafe_data) % 4)
-                standard_b64 = base64.b64encode(
-                    base64.urlsafe_b64decode(padded)
-                ).decode()
-                attachments_to_send.append(
-                    {
-                        "content": standard_b64,
-                        "filename": att["filename"],
-                        "mime_type": att["mimeType"],
-                    }
-                )
-                logger.info(
-                    f"[forward_gmail_message] Downloaded attachment: {att['filename']}"
-                )
-            except FileTooLargeError as exc:
-                raise UserInputError(str(exc)) from exc
-            except Exception as e:
-                logger.warning(
-                    f"[forward_gmail_message] Failed to download attachment {att['filename']}: {e}"
-                )
-                failed_attachments.append(att["filename"])
-
-        # Fail loudly rather than silently delivering an incomplete forward when
-        # the caller asked for the original attachments to be preserved.
-        if failed_attachments:
-            raise Exception(
-                "Failed to include requested attachment(s): "
-                + ", ".join(failed_attachments)
-            )
-
+    attachments_to_send = (
+        await _download_message_attachments(service, message_id, payload)
+        if include_attachments
+        else []
+    )
     attachments_to_send.extend(await _resolve_url_attachments(attachments) or [])
 
     forward_subject, forward_plain, forward_html = _build_forward_content(
@@ -3280,16 +3357,67 @@ async def _forward_gmail_message_impl(
         return f"Forward draft created{attachment_info}! Draft ID: {draft_id}"
 
     # Send the message
-    sent_message = await send_message_once(service, send_body)
+    sent_message = await send_message_once(
+        service.users().messages().send(userId="me", body=send_body)
+    )
     sent_message_id = sent_message.get("id")
     return f"Email forwarded{attachment_info}! Message ID: {sent_message_id}"
+
+
+async def _list_drafts_summary(
+    service, page_size: int, page_token: Optional[str], query: Optional[str]
+) -> str:
+    """Render one page of the user's drafts with the IDs needed to act on them."""
+    listing = await asyncio.to_thread(
+        service.users()
+        .drafts()
+        # Some clients send "" for unset arguments; never send an empty cursor or query.
+        .list(
+            userId="me",
+            maxResults=page_size,
+            pageToken=page_token or None,
+            q=query or None,
+        )
+        .execute
+    )
+    drafts = listing.get("drafts") or []
+    if not drafts:
+        return "No drafts found."
+
+    headers_by_id = await _fetch_search_result_headers(
+        service,
+        [draft["id"] for draft in drafts],
+        lambda draft_id: (
+            service.users().drafts().get(userId="me", id=draft_id, format="metadata")
+        ),
+    )
+    lines = [f"Found {len(drafts)} draft(s):"]
+    for draft in drafts:
+        message = draft.get("message") or {}
+        headers = headers_by_id.get(draft["id"])
+        lines.append(
+            f"- Draft ID: {draft['id']} | Message ID: {message.get('id')} "
+            f"| Thread ID: {message.get('threadId')}"
+        )
+        if headers is None:
+            lines.append("    (headers unavailable)")
+            continue
+        lines.append(
+            f"    To: {headers.get('To') or '(none)'} "
+            f"| Subject: {headers.get('Subject') or '(no subject)'}"
+        )
+        if headers.get("Snippet"):
+            lines.append(f"    {headers['Snippet']}")
+    if next_token := listing.get("nextPageToken"):
+        lines.append(f"More drafts available; pass page_token='{next_token}'.")
+    return "\n".join(lines)
 
 
 @server.tool(
     title="Draft Gmail Message",
     annotations=ToolAnnotations(
         readOnlyHint=False,
-        destructiveHint=False,
+        destructiveHint=True,
         idempotentHint=False,
         openWorldHint=True,
     ),
@@ -3399,13 +3527,52 @@ async def draft_gmail_message(
         ),
     ] = False,
     priority: Annotated[
-        MessagePriority, Field(description=PRIORITY_DESCRIPTION)
-    ] = "normal",
+        Optional[MessagePriority],
+        Field(
+            description=PRIORITY_DESCRIPTION
+            + " Omitted means 'normal', or the draft's own priority on action='update'.",
+        ),
+    ] = None,
+    action: Annotated[
+        Literal["create", "update", "delete", "list"],
+        Field(
+            description="'create' (default) makes a new draft. 'update' revises draft_id in place, keeping its to/cc/bcc/subject/sender/attachments/priority unless passed: without a body only to/cc/bcc/subject change, with a body the message is rebuilt around it. 'delete' permanently deletes draft_id, bypassing Trash. 'list' returns drafts with their Draft IDs.",
+        ),
+    ] = "create",
+    draft_id: Annotated[
+        Optional[str],
+        Field(description="Draft to update or delete."),
+    ] = None,
+    page_size: Annotated[
+        int,
+        Field(
+            ge=1,
+            le=DRAFT_LIST_MAX_PAGE_SIZE,
+            description="Drafts per page for action='list'.",
+        ),
+    ] = DRAFT_LIST_DEFAULT_PAGE_SIZE,
+    page_token: Annotated[
+        Optional[str],
+        Field(description="Cursor from a previous action='list' page."),
+    ] = None,
+    query: Annotated[
+        Optional[str],
+        Field(
+            description="action='list' only: Gmail search query, e.g. 'older_than:14d'.",
+        ),
+    ] = None,
+    clear_fields: Annotated[
+        Optional[List[Literal["to", "cc", "bcc", "subject", "attachments"]]],
+        Field(
+            description="action='update' only: fields to empty, e.g. ['cc'].",
+        ),
+    ] = None,
 ) -> str:
     """
-    Creates a draft email in the user's Gmail account. Supports new, reply, and forward
-    drafts with optional attachments. Supports Gmail's "Send As" feature to draft from
-    configured alias addresses.
+    Creates a draft email in the user's Gmail account, or updates, deletes or lists
+    existing drafts via action. Supports new, reply, and forward drafts with optional
+    attachments. Supports Gmail's "Send As" feature to draft from configured alias
+    addresses.
 
     To save a forward as a draft for review, pass forward_message_id. The original
     subject, body (quoted with a "Forwarded message" header), and attachments are
@@ -3415,11 +3582,9 @@ async def draft_gmail_message(
     SCHEDULED SEND IS NOT AVAILABLE. Gmail's REST API exposes no send-time
     parameter; the Schedule send feature is web-UI only, and a message cannot be
     placed in the Scheduled folder through the API. Do not claim a message was
-    scheduled. To deliver at a chosen time, create a draft with
-    draft_gmail_message. An external scheduler must retain the message data to
-    create and send a new message via send_gmail_message then, or call
-    users.drafts.send with the draft ID returned by draft_gmail_message.
-    Alternatively, let the user schedule the draft in the Gmail UI.
+    scheduled. To deliver at a chosen time, create a draft and have an external
+    scheduler call send_gmail_message(draft_id=...) then. Alternatively, let the
+    user schedule the draft in the Gmail UI.
 
     Args:
         user_google_email (str): The user's Google email address. Required for authentication.
@@ -3470,11 +3635,18 @@ async def draft_gmail_message(
             sender being replied to, Cc = the other participants, excluding the authenticated
             account and from_email. Requires thread_id. Explicit to/cc win over the derived
             values; when cc is omitted, the sender being replied to is added to the derived Cc
-            unless they are already in To.
-        priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
+            unless they are already in To. Not accepted with action='update'.
+        priority (Optional[str]): 'high' or 'low' adds priority headers. Omitted means
+            'normal', or the draft's own priority on action='update'.
+        action (str): 'create' (default), 'update', 'delete' or 'list'.
+        draft_id (Optional[str]): Draft to update or delete.
+        page_size (int): Drafts per page for action='list', 1 to 100.
+        page_token (Optional[str]): Cursor from a previous action='list' page.
+        query (Optional[str]): action='list' only. Gmail search query.
+        clear_fields (Optional[List[str]]): action='update' only. Fields to empty.
 
     Returns:
-        str: Confirmation message with the created draft's ID.
+        str: Confirmation with the draft's ID, or the draft listing for action='list'.
 
     Examples:
         # Create a new draft
@@ -3530,8 +3702,176 @@ async def draft_gmail_message(
             forward_message_id="abc123",
             body="FYI - see below."
         )
+
+        # Replace a draft's body, keeping its recipients and attachments
+        draft_gmail_message(action="update", draft_id="r-123", body="Updated wording.")
+
+        # Add a Cc, leaving the body and attachments as stored
+        draft_gmail_message(action="update", draft_id="r-123", cc="manager@example.com")
+
+        # Remove the Cc
+        draft_gmail_message(action="update", draft_id="r-123", clear_fields=["cc"])
+
+        # List drafts with their IDs
+        draft_gmail_message(action="list")
+
+        # Permanently delete a draft, bypassing Trash
+        draft_gmail_message(action="delete", draft_id="r-123")
     """
+    logger.info(
+        f"[draft_gmail_message] Invoked. Action: '{action}', Email: '{user_google_email}', "
+        f"subject_len={len(subject) if subject else 0}"
+    )
+
+    if clear_fields and action != "update":
+        raise UserInputError("clear_fields only applies to action='update'.")
+    if query and action != "list":
+        raise UserInputError("query only applies to action='list'.")
+    if action == "update":
+        # Some clients send "" for every unset argument, so a blank keeps the
+        # stored value and clearing goes through clear_fields.
+        (
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            from_name,
+            from_email,
+            thread_id,
+            in_reply_to,
+            references,
+        ) = (
+            value if value and value.strip() else None
+            for value in (
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                from_name,
+                from_email,
+                thread_id,
+                in_reply_to,
+                references,
+            )
+        )
+        attachments = attachments or None
+        try:
+            to, cc, bcc = (
+                value and format_address_list(value) for value in (to, cc, bcc)
+            )
+            subject = subject and _checked_header("Subject", subject)
+        except ValueError as exc:
+            raise UserInputError(str(exc)) from exc
+        supplied = {
+            "to": to,
+            "cc": cc,
+            "bcc": bcc,
+            "subject": subject,
+            "attachments": attachments,
+        }
+        contradictory = sorted(
+            name for name in (clear_fields or []) if supplied[name] is not None
+        )
+        if contradictory:
+            raise UserInputError(
+                "clear_fields names field(s) that were also given a value: "
+                f"{', '.join(contradictory)}."
+            )
+        # "" and [] mark a field to clear.
+        to, cc, bcc, subject = (
+            "" if name in (clear_fields or []) else supplied[name]
+            for name in ("to", "cc", "bcc", "subject")
+        )
+        if "attachments" in (clear_fields or []):
+            attachments = []
+
+    supplied_content = sorted(
+        name
+        for name, value in (
+            ("subject", subject),
+            ("body", body),
+            ("to", to),
+            ("cc", cc),
+            ("bcc", bcc),
+            ("from_name", from_name),
+            ("from_email", from_email),
+            ("thread_id", thread_id),
+            ("in_reply_to", in_reply_to),
+            ("references", references),
+            ("attachments", attachments),
+            ("forward_message_id", forward_message_id),
+            ("reply_all", reply_all),
+        )
+        if value
+    )
+
+    if action == "create":
+        if draft_id:
+            raise UserInputError(
+                "draft_id was given with action='create'; pass action='update' to "
+                "revise that draft, or drop draft_id to make a new one."
+            )
+    elif action == "list":
+        extra = supplied_content + (["draft_id"] if draft_id else [])
+        if extra:
+            raise UserInputError(
+                "action='list' takes only page_size, page_token and query; got "
+                f"{', '.join(extra)}."
+            )
+        return await _list_drafts_summary(service, page_size, page_token, query)
+    elif not draft_id:
+        raise UserInputError(f"action='{action}' requires 'draft_id'.")
+
+    if action == "delete":
+        if supplied_content:
+            raise UserInputError(
+                "action='delete' takes only draft_id; got "
+                f"{', '.join(supplied_content)}. Did you mean action='update'?"
+            )
+        await _execute_draft_request(
+            service.users().drafts().delete(userId="me", id=draft_id), draft_id
+        )
+        return f"Draft {draft_id} permanently deleted; it does not go to Trash."
+
+    is_update = action == "update"
+    if is_update and (forward_message_id or reply_all):
+        raise UserInputError(
+            "action='update' cannot be combined with forward_message_id or reply_all."
+        )
+    if not is_update:
+        priority = priority or "normal"
+
     _reject_entity_escaped_html_body(body, body_format)
+
+    if is_update and body is None:
+        rebuild_reasons = _update_rebuild_reasons(
+            attachments=attachments,
+            body_format=body_format,
+            quote_original=quote_original,
+            priority=priority,
+            from_name=from_name,
+            from_email=from_email,
+            thread_id=thread_id,
+            in_reply_to=in_reply_to,
+            references=references,
+        )
+        if rebuild_reasons:
+            raise UserInputError(
+                f"action='update' with {', '.join(rebuild_reasons)} rebuilds the "
+                "message, so 'body' must be passed too; nothing was written."
+            )
+        # None means untouched; "" is a clear and still counts as a change.
+        if all(value is None for value in (to, cc, bcc, subject)):
+            raise UserInputError("action='update' was given nothing to change.")
+        await _update_draft_addressing(
+            service, draft_id, to=to, cc=cc, bcc=bcc, subject=subject
+        )
+        return (
+            f"Draft updated (addressing only)! Draft ID: {draft_id}"
+            + _STALE_GMAIL_TAB_WARNING
+        )
 
     if forward_message_id:
         # Resolve and validate the identity, and take its Gmail-web From
@@ -3566,7 +3906,9 @@ async def draft_gmail_message(
             priority=priority,
         )
 
-    if body is None or (not thread_id and not (subject or "").strip()):
+    if not is_update and (
+        body is None or (not thread_id and not (subject or "").strip())
+    ):
         raise UserInputError(
             "Both 'subject' and 'body' are required when drafting a message. "
             "'subject' may be omitted when replying with thread_id, where it is "
@@ -3580,9 +3922,36 @@ async def draft_gmail_message(
             "the message being replied to."
         )
 
-    logger.info(
-        f"[draft_gmail_message] Invoked. Email: '{user_google_email}', subject_len={len(subject) if subject else 0}"
-    )
+    carried_attachments: List[Dict[str, Any]] = []
+    if is_update:
+        # drafts.update replaces the whole message, so carry forward whatever
+        # the caller did not re-supply.
+        meta = await _fetch_draft_metadata(service, draft_id)
+        if not thread_id:
+            thread_id = meta["thread_id"]
+            in_reply_to = in_reply_to or meta["in_reply_to"]
+            references = references or meta["references"]
+        if to is None:
+            to = meta["to"]
+        if cc is None:
+            cc = meta["cc"]
+        if bcc is None:
+            bcc = meta["bcc"]
+        if subject is None:
+            subject = meta["subject"]
+        subject = subject or ""
+        if from_email is None:
+            stored_name, stored_email = parseaddr(meta["from"] or "")
+            from_email = stored_email or None
+            from_name = from_name or stored_name or None
+        priority = priority or meta["priority"]
+        if attachments is None:
+            carried_attachments = await _download_message_attachments(
+                service,
+                meta["message_id"],
+                meta["payload"],
+                include_attached_messages=False,
+            )
 
     # Prepare the email message. An explicit alias with its signature disabled
     # needs only its From displayName. Otherwise resolve the identity, signature
@@ -3613,10 +3982,9 @@ async def draft_gmail_message(
     if thread_id and (
         quote_original
         or reply_all
-        or not (subject or "").strip()
         or not in_reply_to
         or not references
-        or not to
+        or (not is_update and (not (subject or "").strip() or not to))
     ):
         reply_context = await _fetch_thread_reply_context(
             service,
@@ -3644,12 +4012,14 @@ async def draft_gmail_message(
         to, cc = _derive_reply_all_recipients(
             target_reply, {user_google_email, sender_email}, to, cc
         )
-    elif thread_id and not to and target_reply:
+    elif thread_id and not to and target_reply and not is_update:
         to = target_reply.get("reply_to") or target_reply.get("from") or to
-    if thread_id and not (subject or "").strip():
+    if thread_id and not (subject or "").strip() and not is_update:
         subject = _inherit_reply_subject(thread_id, target_reply)
 
-    resolved_attachments = await _resolve_url_attachments(attachments)
+    resolved_attachments = carried_attachments or await _resolve_url_attachments(
+        attachments
+    )
     quote_target, quote_note = (
         _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
         if thread_id and quote_original
@@ -3680,6 +4050,7 @@ async def draft_gmail_message(
                 from_name=from_name,
                 attachments=resolved_attachments,
                 priority=priority,
+                prefix_reply_subject=not is_update,
             )
         )
     else:
@@ -3698,10 +4069,11 @@ async def draft_gmail_message(
             direction=direction,
             reply_target=quote_target,
             priority=priority,
+            prefix_reply_subject=not is_update,
         )
         attached_count, attachment_errors = 0, []
 
-    requested_attachment_count = len(attachments or [])
+    requested_attachment_count = len(attachments or carried_attachments)
     if requested_attachment_count > 0 and attached_count == 0:
         details = (
             f" Details: {'; '.join(attachment_errors)}" if attachment_errors else ""
@@ -3709,6 +4081,12 @@ async def draft_gmail_message(
         raise UserInputError(
             "No valid attachments were added. Verify each attachment path/content and retry."
             f"{details}"
+        )
+    if carried_attachments and attached_count != requested_attachment_count:
+        raise UserInputError(
+            f"Only {attached_count} of the draft's {requested_attachment_count} "
+            "stored attachment(s) could be re-attached, so nothing was written. "
+            f"Details: {'; '.join(attachment_errors)}"
         )
 
     # Create a draft instead of sending. Gmail requires message.threadId plus
@@ -3719,15 +4097,25 @@ async def draft_gmail_message(
     if thread_id and in_reply_to and references:
         draft_body["message"]["threadId"] = thread_id
 
+    attachment_info = _format_attachment_result(
+        attached_count, requested_attachment_count
+    )
+    if is_update:
+        await _execute_draft_request(
+            service.users().drafts().update(userId="me", id=draft_id, body=draft_body),
+            draft_id,
+        )
+        return (
+            f"Draft updated{attachment_info}! Draft ID: {draft_id}{quote_note}"
+            + _STALE_GMAIL_TAB_WARNING
+        )
+
     # Create the draft
     created_draft = await asyncio.to_thread(
         service.users().drafts().create(userId="me", body=draft_body).execute,
         num_retries=GOOGLE_API_WRITE_RETRIES,
     )
     draft_id = created_draft.get("id")
-    attachment_info = _format_attachment_result(
-        attached_count, requested_attachment_count
-    )
     return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}"
 
 
@@ -4545,11 +4933,7 @@ async def manage_gmail_filter(
     elif action_lower == "apply":
         # Checked here, not in the decorator, so the other actions work with
         # only gmail.settings.basic.
-        credentials = getattr(getattr(service, "_http", None), "credentials", None)
-        granted = getattr(credentials, "scopes", None)
-        if isinstance(granted, (list, tuple, set, frozenset)) and not (
-            has_required_scopes(granted, [GMAIL_MODIFY_SCOPE])
-        ):
+        if _lacks_granted_scope(service, GMAIL_MODIFY_SCOPE):
             raise ToolExecutionError(
                 "apply needs the gmail.modify scope to change existing messages; "
                 "re-authenticate with Gmail modify access."
