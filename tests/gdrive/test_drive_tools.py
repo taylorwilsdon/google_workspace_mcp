@@ -29,6 +29,7 @@ from gdrive.drive_helpers import (
     resolve_drive_item,
 )
 from gdrive.drive_tools import (
+    check_drive_file_public_access,
     create_drive_file,
     get_drive_file_permissions,
     import_to_google_doc,
@@ -3471,7 +3472,6 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
     public-access check must request driveId and fall back to permissions.list()
     to detect the 'anyone with link' grant.
     """
-    from gdrive.drive_tools import check_drive_file_public_access
 
     mock_resolve.return_value = ("file123", {})
     mock_service = Mock()
@@ -3517,6 +3517,23 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
     assert "PUBLIC ACCESS ENABLED" in result
     assert "Shared: True" in result
+
+
+@pytest.mark.asyncio
+async def test_check_drive_file_public_access_skips_trashed_files():
+    """The name lookup excludes trashed files."""
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {"files": []}
+
+    result = await _unwrap(check_drive_file_public_access)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name="Report",
+    )
+
+    list_kwargs = mock_service.files.return_value.list.call_args.kwargs
+    assert list_kwargs["q"] == "name = 'Report' and trashed=false"
+    assert result == "No file found with name 'Report'"
 
 
 # ---------------------------------------------------------------------------
