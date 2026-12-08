@@ -137,6 +137,7 @@ Create, update, delete, or list drafts. Creating has the same capabilities as se
 | clear_fields | array | no | | update only: any of "to", "cc", "bcc", "subject", "attachments" to empty |
 | page_size | integer | no | 25 | list only, max 100 |
 | page_token | string | no | | list only |
+| query | string | no | | list only: Gmail search query, e.g. `older_than:14d` |
 | subject | string | conditional | | Required for a new draft. Optional when replying with thread_id (inherited) or forwarding (defaults to "Fwd: <original subject>"). Omit on update to keep the stored value |
 | body | string | conditional | | Required for a new draft unless forwarding, where it is an optional note prepended above the original. On update, passing a body rebuilds the message with the new body |
 | body_format | string | no | "plain" | "plain" or "html" |

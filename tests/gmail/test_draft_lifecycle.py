@@ -1227,13 +1227,43 @@ class TestListDrafts:
 
     @pytest.mark.asyncio
     async def test_the_list_request_uses_googles_wire_names(self):
-        """Our parameters are page_size/page_token - Gmail's are maxResults and
-        pageToken. The mapping has to happen, or paging silently ignores us."""
+        """Our parameters are page_size/page_token/query - Gmail's are maxResults,
+        pageToken and q. The mapping has to happen, or they are silently ignored."""
         service = _list_service(_TWO_DRAFTS)
-        await _call(service, action="list", page_size=5, page_token="tok-1")
-        assert service.users().drafts().list.call_args == call(
-            userId="me", maxResults=5, pageToken="tok-1"
+        await _call(
+            service,
+            action="list",
+            page_size=5,
+            page_token="tok-1",
+            query="older_than:14d",
         )
+        assert service.users().drafts().list.call_args == call(
+            userId="me", maxResults=5, pageToken="tok-1", q="older_than:14d"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_blank_query_is_not_sent(self):
+        service = _list_service(_TWO_DRAFTS)
+        await _call(service, action="list", query="")
+        assert service.users().drafts().list.call_args.kwargs["q"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"action": "create", "to": "a@example.com", "subject": "s", "body": "b"},
+            {"action": "update", "draft_id": "r-1", "body": "b"},
+            {"action": "delete", "draft_id": "r-1"},
+        ],
+        ids=["create", "update", "delete"],
+    )
+    async def test_query_is_rejected_outside_list(self, kwargs):
+        service = Mock()
+        with pytest.raises(UserInputError, match="query only applies"):
+            await _call(service, query="older_than:14d", **kwargs)
+        service.users().drafts().create.assert_not_called()
+        service.users().drafts().update.assert_not_called()
+        service.users().drafts().delete.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_per_draft_reads_never_pass_metadataHeaders(self):
@@ -2157,7 +2187,7 @@ class TestPolishPins:
         service = _list_service(_TWO_DRAFTS)
         await _call(service, action="list", page_token="")
         assert service.users().drafts().list.call_args == call(
-            userId="me", maxResults=25, pageToken=None
+            userId="me", maxResults=25, pageToken=None, q=None
         )
 
     @pytest.mark.asyncio

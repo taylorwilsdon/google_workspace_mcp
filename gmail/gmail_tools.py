@@ -3365,14 +3365,19 @@ async def _forward_gmail_message_impl(
 
 
 async def _list_drafts_summary(
-    service, page_size: int, page_token: Optional[str]
+    service, page_size: int, page_token: Optional[str], query: Optional[str]
 ) -> str:
     """Render one page of the user's drafts with the IDs needed to act on them."""
     listing = await asyncio.to_thread(
         service.users()
         .drafts()
-        # Some clients send "" for unset arguments; never page with an empty cursor.
-        .list(userId="me", maxResults=page_size, pageToken=page_token or None)
+        # Some clients send "" for unset arguments; never send an empty cursor or query.
+        .list(
+            userId="me",
+            maxResults=page_size,
+            pageToken=page_token or None,
+            q=query or None,
+        )
         .execute
     )
     drafts = listing.get("drafts") or []
@@ -3550,6 +3555,12 @@ async def draft_gmail_message(
         Optional[str],
         Field(description="Cursor from a previous action='list' page."),
     ] = None,
+    query: Annotated[
+        Optional[str],
+        Field(
+            description="action='list' only: Gmail search query, e.g. 'older_than:14d'.",
+        ),
+    ] = None,
     clear_fields: Annotated[
         Optional[List[Literal["to", "cc", "bcc", "subject", "attachments"]]],
         Field(
@@ -3631,6 +3642,7 @@ async def draft_gmail_message(
         draft_id (Optional[str]): Draft to update or delete.
         page_size (int): Drafts per page for action='list', 1 to 100.
         page_token (Optional[str]): Cursor from a previous action='list' page.
+        query (Optional[str]): action='list' only. Gmail search query.
         clear_fields (Optional[List[str]]): action='update' only. Fields to empty.
 
     Returns:
@@ -3713,6 +3725,8 @@ async def draft_gmail_message(
 
     if clear_fields and action != "update":
         raise UserInputError("clear_fields only applies to action='update'.")
+    if query and action != "list":
+        raise UserInputError("query only applies to action='list'.")
     if action == "update":
         # Some clients send "" for every unset argument, so a blank keeps the
         # stored value and clearing goes through clear_fields.
@@ -3803,10 +3817,10 @@ async def draft_gmail_message(
         extra = supplied_content + (["draft_id"] if draft_id else [])
         if extra:
             raise UserInputError(
-                "action='list' takes only page_size and page_token; got "
+                "action='list' takes only page_size, page_token and query; got "
                 f"{', '.join(extra)}."
             )
-        return await _list_drafts_summary(service, page_size, page_token)
+        return await _list_drafts_summary(service, page_size, page_token, query)
     elif not draft_id:
         raise UserInputError(f"action='{action}' requires 'draft_id'.")
 
