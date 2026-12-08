@@ -30,7 +30,6 @@ from email.parser import BytesParser
 from email.policy import SMTP
 from email.policy import default as default_email_policy
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
-from html import unescape as html_unescape
 from html.parser import HTMLParser
 from threading import Lock
 from time import monotonic
@@ -67,12 +66,6 @@ from gmail.gmail_web_mime import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Smaller chunks for search-result header fetches: the batch endpoint executes
-# every get in a chunk concurrently server-side, and chunks of 25 metadata gets
-# trip Gmail's per-user concurrency limit ("Too many concurrent requests").
-GMAIL_SEARCH_HEADER_BATCH_SIZE = 10
-GMAIL_REQUEST_DELAY = 0.1
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024
@@ -652,13 +645,10 @@ async def fetch_attachment_backed_bodies(
     return errors
 
 
-async def send_message_once(service, send_body: Dict[str, Any]) -> Dict[str, Any]:
-    """Send a message without retries, flagging failures that may have delivered it."""
+async def send_message_once(request) -> Dict[str, Any]:
+    """Run a send request without retries, flagging failures that may have delivered it."""
     try:
-        return await asyncio.to_thread(
-            service.users().messages().send(userId="me", body=send_body).execute,
-            num_retries=0,
-        )
+        return await asyncio.to_thread(request.execute, num_retries=0)
     except (
         HttpError,
         httplib2.HttpLib2ErrorWithResponse,
@@ -2174,30 +2164,15 @@ def _extract_headers(payload: dict, header_names: List[str]) -> Dict[str, str]:
 
 # Draft lifecycle
 
-# drafts.list returns only IDs, so each listed draft costs a second read.
-DRAFT_LIST_DEFAULT_PAGE_SIZE = 25
-DRAFT_LIST_MAX_PAGE_SIZE = 100
-
-# Search tools return Message and Thread IDs, which drafts.* calls reject, so
-# drafts.list is the only way to recover a Draft ID.
-_RECOVER_DRAFT_ID = (
-    "Use draft_gmail_message(action='list') to find the live Draft ID; it is "
-    "the only way to look one up, and it also finds drafts created outside "
-    "this conversation."
-)
-
 _REBUILD_INSTEAD_HINT = (
     "Nothing was written. To change this draft anyway, re-pass the body along "
     "with the addressing to rebuild it; add clear_fields=['attachments'] to drop "
     "large attachments."
 )
 
-# Gmail has no conditional write for drafts, and a Gmail tab that already loaded
-# a draft autosaves its stale copy over any API update.
 _STALE_GMAIL_TAB_WARNING = (
-    " If this draft is open in Gmail, refresh before touching it: a Gmail tab "
-    "that already loaded this draft may keep its old copy, and typing in it can "
-    "silently overwrite this update."
+    " Note: if the draft is open in Gmail, reload it before editing so the old "
+    "copy is not saved back."
 )
 
 # The only headers an addressing-only update rewrites.
@@ -2222,22 +2197,12 @@ _STRUCTURAL_MIME_DEFECTS = (
 )
 
 
-def _ambiguous_draft_send(draft_id: str, error: Exception) -> ToolExecutionError:
-    """Error for a drafts.send failure that may still have delivered the draft."""
-    return ToolExecutionError(
-        f"Sending draft '{draft_id}' failed with an ambiguous error ({error}), so "
-        "it may already have been delivered. Check the Sent folder, or "
-        "draft_gmail_message(action='list') to see whether the draft still exists, "
-        "before sending again."
-    )
-
-
 def _draft_not_found(draft_id: str) -> UserInputError:
     """Actionable error for a 404 from any drafts.* call."""
     return UserInputError(
         f"Draft '{draft_id}' was not found. It may have already been sent or "
         "deleted, or its ID rotated after being discarded and recreated in the "
-        "Gmail UI. " + _RECOVER_DRAFT_ID
+        "Gmail UI. draft_gmail_message(action='list') returns the live Draft IDs."
     )
 
 
@@ -2259,7 +2224,7 @@ def _unfold_header(value: Optional[str]) -> Optional[str]:
 
 
 async def _fetch_draft_metadata(service, draft_id: str) -> Dict[str, Any]:
-    """Read the threading, addressing and payload of an existing draft.
+    """Read the threading, addressing, priority and payload of an existing draft.
 
     drafts.update replaces the whole message, so a rebuild carries these values
     forward for anything the caller did not re-supply. The threading keys are
@@ -2276,10 +2241,20 @@ async def _fetch_draft_metadata(service, draft_id: str) -> Dict[str, Any]:
         name: _unfold_header(value)
         for name, value in _extract_headers(
             payload,
-            ["In-Reply-To", "References", "To", "Cc", "Bcc", "Subject", "From"],
+            [
+                "In-Reply-To",
+                "References",
+                "To",
+                "Cc",
+                "Bcc",
+                "Subject",
+                "From",
+                "Importance",
+            ],
         ).items()
     }
     threaded = bool(headers.get("In-Reply-To") or headers.get("References"))
+    importance = (headers.get("Importance") or "").lower()
     return {
         "thread_id": message.get("threadId") if threaded else None,
         "in_reply_to": headers.get("In-Reply-To") if threaded else None,
@@ -2289,139 +2264,10 @@ async def _fetch_draft_metadata(service, draft_id: str) -> Dict[str, Any]:
         "bcc": headers.get("Bcc"),
         "subject": headers.get("Subject"),
         "from": headers.get("From"),
+        "priority": importance if importance in ("high", "low") else "normal",
         "message_id": message.get("id"),
         "payload": payload,
     }
-
-
-async def _fetch_draft_header_summaries(
-    service, draft_ids: List[str]
-) -> Dict[str, Dict[str, str]]:
-    """Read Subject, To and snippet for each draft ID, batched.
-
-    drafts.get does not accept metadataHeaders, so format="metadata" returns
-    every header and the filtering happens here. Best effort: a draft whose
-    metadata cannot be read is omitted from the result.
-    """
-    summaries: Dict[str, Dict[str, str]] = {}
-
-    for chunk_start in range(0, len(draft_ids), GMAIL_SEARCH_HEADER_BATCH_SIZE):
-        if chunk_start:
-            await asyncio.sleep(GMAIL_REQUEST_DELAY)
-        chunk = draft_ids[chunk_start : chunk_start + GMAIL_SEARCH_HEADER_BATCH_SIZE]
-        results: Dict[str, Dict[str, Any]] = {}
-
-        def _batch_callback(request_id, response, exception):
-            results[request_id] = {"data": response, "error": exception}
-
-        try:
-            batch = service.new_batch_http_request(callback=_batch_callback)
-            for did in chunk:
-                batch.add(
-                    service.users()
-                    .drafts()
-                    .get(userId="me", id=did, format="metadata"),
-                    request_id=did,
-                )
-            await asyncio.to_thread(batch.execute)
-        except Exception as batch_error:
-            logger.warning(
-                f"[draft_gmail_message] Batch draft metadata fetch failed, "
-                f"falling back to sequential: {batch_error}"
-            )
-            for did in chunk:
-                try:
-                    data = await asyncio.to_thread(
-                        service.users()
-                        .drafts()
-                        .get(userId="me", id=did, format="metadata")
-                        .execute
-                    )
-                    results[did] = {"data": data, "error": None}
-                except Exception as exc:
-                    results[did] = {"data": None, "error": exc}
-                await asyncio.sleep(GMAIL_REQUEST_DELAY)
-
-        for did in chunk:
-            data = (results.get(did) or {}).get("data")
-            if not data:
-                continue
-            message = data.get("message", {}) or {}
-            headers = _extract_headers(
-                message.get("payload", {}) or {}, ["Subject", "To"]
-            )
-            summaries[did] = {
-                "subject": headers.get("Subject") or "(no subject)",
-                "to": headers.get("To") or "(no recipient)",
-                # Gmail returns snippets HTML-escaped.
-                "snippet": html_unescape(message.get("snippet") or "").strip(),
-            }
-
-    return summaries
-
-
-async def _list_drafts_summary(
-    service, *, page_size: int, page_token: Optional[str]
-) -> str:
-    """Render the user's drafts with the IDs needed to act on them."""
-    listing = await asyncio.to_thread(
-        service.users()
-        .drafts()
-        # Some clients send "" for unset arguments; never page with an empty cursor.
-        .list(userId="me", maxResults=page_size, pageToken=page_token or None)
-        .execute
-    )
-    drafts = listing.get("drafts", []) or []
-    if not drafts:
-        return (
-            "No drafts found. A draft ID is returned by "
-            "draft_gmail_message(action='create')."
-        )
-
-    draft_ids = [d.get("id") for d in drafts if d.get("id")]
-    summaries = await _fetch_draft_header_summaries(service, draft_ids)
-
-    lines = [f"Found {len(drafts)} draft(s):"]
-    for draft in drafts:
-        draft_id = draft.get("id")
-        message = draft.get("message", {}) or {}
-        summary = summaries.get(draft_id, {})
-        lines.append(
-            f"- Draft ID: {draft_id} | Message ID: {message.get('id') or '(unknown)'} "
-            f"| Thread ID: {message.get('threadId') or '(none)'}"
-        )
-        lines.append(
-            f"    To: {summary.get('to', '(metadata unavailable)')} "
-            f"| Subject: {summary.get('subject', '(metadata unavailable)')}"
-        )
-        if summary.get("snippet"):
-            lines.append(f"    {summary['snippet'][:140]}")
-
-    next_token = listing.get("nextPageToken")
-    if next_token:
-        lines.append(
-            f"\nMore drafts available; pass page_token='{next_token}' "
-            f"for the next page."
-        )
-    lines.append(
-        "\nTo revise one: draft_gmail_message(action='update', "
-        "draft_id='<Draft ID>', ...). "
-        "To send: send_gmail_message(draft_id='<Draft ID>')."
-    )
-    return "\n".join(lines)
-
-
-def _format_draft_ids(saved_draft: Dict[str, Any]) -> str:
-    """Render a saved draft's Draft, Message and Thread IDs."""
-    message = saved_draft.get("message")
-    if not isinstance(message, dict):
-        message = {}
-    parts = [f"Draft ID: {saved_draft.get('id')}"]
-    if isinstance(message.get("id"), str):
-        parts.append(f"Message ID: {message['id']}")
-    if isinstance(message.get("threadId"), str):
-        parts.append(f"Thread ID: {message['threadId']}")
-    return ", ".join(parts)
 
 
 def _update_rebuild_reasons(
@@ -2429,6 +2275,7 @@ def _update_rebuild_reasons(
     attachments: Optional[List[Any]],
     body_format: str,
     quote_original: bool,
+    priority: Optional[str],
     from_name: Optional[str],
     from_email: Optional[str],
     thread_id: Optional[str],
@@ -2440,6 +2287,7 @@ def _update_rebuild_reasons(
         ("attachments", attachments is not None),
         ("body_format", body_format != "plain"),
         ("quote_original", bool(quote_original)),
+        ("priority", priority is not None),
         ("from_name", from_name is not None),
         ("from_email", from_email is not None),
         ("thread_id", thread_id is not None),
@@ -2510,18 +2358,24 @@ def _patch_draft_addressing(
             "along with the addressing to rebuild the draft instead."
         ) from exc
 
-    structural = {
+    unsafe = {
         type(defect).__name__
         for part in message.walk()
         for defect in part.defects
         if isinstance(defect, _STRUCTURAL_MIME_DEFECTS)
     }
-    if structural:
+    if any(
+        not value.isascii()
+        for part in message.walk()
+        for _name, value in part.raw_items()
+    ):
+        unsafe.add("raw non-ASCII header bytes")
+    if unsafe:
         raise UserInputError(
             f"The stored draft did not parse cleanly as an email message "
-            f"({', '.join(sorted(structural))}), so rewriting its headers could "
-            "move or drop content. Nothing was written. Re-send the body along "
-            "with the addressing to rebuild the draft instead."
+            f"({', '.join(sorted(unsafe))}), so rewriting its headers could "
+            "move, drop or garble content. Nothing was written. Re-send the body "
+            "along with the addressing to rebuild the draft instead."
         )
 
     # `del` removes every occurrence and is a no-op for an absent header.
@@ -2574,54 +2428,12 @@ async def _update_draft_addressing(
 
 
 async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
-    """Send a stored draft via drafts.send, mapping errors to their remedy.
-
-    Like send_message_once, this never retries: a retry after an ambiguous
-    failure could report a delivered draft as missing.
-    """
+    """Send a stored draft via drafts.send, without retries."""
     try:
-        return await asyncio.to_thread(
-            service.users().drafts().send(userId="me", body={"id": draft_id}).execute,
-            num_retries=0,
+        return await send_message_once(
+            service.users().drafts().send(userId="me", body={"id": draft_id})
         )
-    except (
-        httplib2.HttpLib2ErrorWithResponse,
-        ssl.SSLError,
-        TimeoutError,
-        ConnectionError,
-    ) as error:
-        raise _ambiguous_draft_send(draft_id, error) from error
     except HttpError as exc:
-        status = _http_error_status(exc)
-        if status == 404:
+        if _http_error_status(exc) == 404:
             raise _draft_not_found(draft_id) from exc
-        if (status or 0) >= 500:
-            raise _ambiguous_draft_send(draft_id, exc) from exc
-        if status == 400:
-            # Gmail uses 400 both for a malformed ID and for an unsendable draft
-            # (e.g. no recipient), so report Google's reason and both remedies.
-            raise UserInputError(
-                f"Gmail rejected sending draft '{draft_id}'. Google reported: "
-                f"{exc}. If the draft is missing something it needs to be sent, "
-                "such as a recipient, fix it with "
-                "draft_gmail_message(action='update') and send again. If the "
-                "Draft ID itself is malformed or stale: " + _RECOVER_DRAFT_ID
-            ) from exc
-        if status == 403:
-            # handle_http_errors maps every 403 to re-auth guidance, which is
-            # wrong for quota errors, so classify here.
-            if _is_quota_or_rate_limit_error(exc):
-                raise UserInputError(
-                    f"Gmail refused to send draft '{draft_id}' because of a "
-                    "quota or rate limit, not a permissions problem; "
-                    "re-authenticating will not help. Retry after a pause. "
-                    f"Google reported: {exc}"
-                ) from exc
-            raise UserInputError(
-                f"Sending draft '{draft_id}' uses drafts.send, which needs the "
-                "gmail.compose scope, and this account's stored credential does "
-                "not include it. Re-authenticate this account to add it; "
-                "drafting with draft_gmail_message grants it as part of the same "
-                f"consent. Google reported: {exc}"
-            ) from exc
         raise

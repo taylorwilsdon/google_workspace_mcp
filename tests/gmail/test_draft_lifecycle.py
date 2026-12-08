@@ -1,6 +1,6 @@
 """draft_gmail_message lifecycle: action='update' / 'delete' on the one existing tool.
 
-Zero new tools by design — update and delete are Gmail API methods
+Zero new tools by design - update and delete are Gmail API methods
 (users.drafts.update / users.drafts.delete) surfaced as an action parameter,
 matching the server's manage_* consolidation style. All three actions ride the
 gmail.compose scope the tool already declares, so no deployment re-consents.
@@ -14,18 +14,26 @@ import base64
 import os
 import re
 import sys
-from typing import Dict, List, Optional
+from email import message_from_bytes
+from email.message import EmailMessage
+from email.policy import SMTP
+from typing import Dict, List, Optional, get_type_hints
 from unittest.mock import Mock, call
 
 import pytest
+from fastmcp.exceptions import ToolError as ToolExecutionError
 from googleapiclient.errors import HttpError
+from pydantic import TypeAdapter, ValidationError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 from core.utils import UserInputError  # noqa: E402
-from gmail import gmail_helpers  # noqa: E402
+from gmail import gmail_tools  # noqa: E402
 from gmail.gmail_helpers import _patch_draft_addressing  # noqa: E402
-from gmail.gmail_tools import draft_gmail_message  # noqa: E402
+from gmail.gmail_tools import (  # noqa: E402
+    _extract_attachments,
+    draft_gmail_message,
+)
 
 
 def _unwrap(tool):
@@ -130,7 +138,7 @@ class TestActionValidation:
 
     @pytest.mark.asyncio
     async def test_delete_rejects_content_args_naming_them(self):
-        """Content args with delete mean the caller probably wanted update —
+        """Content args with delete mean the caller probably wanted update -
         refuse loudly BEFORE an unrecoverable delete, and name the culprits."""
         service = Mock()
         with pytest.raises(UserInputError, match=r"body, subject.*action='update'"):
@@ -184,7 +192,7 @@ class TestDelete:
 
         service.users().drafts().delete.assert_called_once_with(userId="me", id="r-1")
         assert "permanently deleted" in result
-        assert "cannot be recovered" in result
+        assert "does not go to Trash" in result
 
     @pytest.mark.asyncio
     async def test_delete_404_becomes_actionable_error(self):
@@ -263,7 +271,7 @@ class TestUpdate:
         """THE regression this guards: drafts.update destroys and replaces the
         underlying message, so a reply draft updated with only new body text
         would silently leave its conversation. The existing threading must be
-        read back and re-supplied — asserted on the REQUEST, not the fixture,
+        read back and re-supplied - asserted on the REQUEST, not the fixture,
         because a fixture that merely returns a threadId proves nothing about
         what we sent."""
         service = _mock_service(draft_headers=_THREADED_DRAFT_HEADERS)
@@ -289,8 +297,8 @@ class TestUpdate:
         assert "References: <root@mail.example.com> <parent@mail.example.com>" in raw
 
         # Pin the READ request too, not just the write. drafts.get accepts only
-        # (userId, id, format) — it does NOT take metadataHeaders, unlike
-        # messages.get/threads.get — and googleapiclient rejects unknown kwargs
+        # (userId, id, format) - it does NOT take metadataHeaders, unlike
+        # messages.get/threads.get - and googleapiclient rejects unknown kwargs
         # at request-build time, before any network call. A bare Mock() swallows
         # them, so without this assertion an invalid kwarg passes CI and fails
         # for every real caller.
@@ -351,7 +359,7 @@ class TestUpdate:
 
     @pytest.mark.asyncio
     async def test_unreadable_draft_fails_loudly_rather_than_detaching(self):
-        """If the existing threading cannot be read, refuse — proceeding would
+        """If the existing threading cannot be read, refuse - proceeding would
         rebuild the message unthreaded with no signal to the caller.
 
         A 5xx is re-raised rather than retyped as a UserInputError: it is not
@@ -410,56 +418,6 @@ class TestCreateUnchanged:
         assert "refresh before touching it" not in result
 
 
-@pytest.mark.asyncio
-class TestTrashDraftNotice:
-    """modify_gmail_message_labels warns when TRASH hits a message backing a DRAFT.
-
-    Trashing a draft's underlying message leaves the draft listed — the trap that
-    produced duplicate 'Draft, Draft' threads twice in real use. The notice costs
-    nothing: the modify response already carries the post-modify labelIds.
-    """
-
-    async def _modify(self, service, **kwargs):
-        from gmail.gmail_tools import modify_gmail_message_labels
-
-        kwargs.setdefault("user_google_email", "user@example.com")
-        return await _unwrap(modify_gmail_message_labels)(service=service, **kwargs)
-
-    async def test_trashing_a_draft_message_appends_the_notice(self):
-        service = Mock()
-        service.users().messages().modify().execute.return_value = {
-            "id": "m1",
-            "labelIds": ["DRAFT", "TRASH"],
-        }
-
-        result = await self._modify(service, message_id="m1", add_label_ids=["TRASH"])
-
-        assert "does NOT" in result and "remove the draft" in result
-        assert "action='delete'" in result
-
-    async def test_trashing_a_normal_message_stays_quiet(self):
-        service = Mock()
-        service.users().messages().modify().execute.return_value = {
-            "id": "m2",
-            "labelIds": ["TRASH"],
-        }
-
-        result = await self._modify(service, message_id="m2", add_label_ids=["TRASH"])
-
-        assert "DRAFT" not in result
-
-    async def test_non_trash_modify_on_a_draft_stays_quiet(self):
-        service = Mock()
-        service.users().messages().modify().execute.return_value = {
-            "id": "m3",
-            "labelIds": ["DRAFT", "STARRED"],
-        }
-
-        result = await self._modify(service, message_id="m3", add_label_ids=["STARRED"])
-
-        assert "remove the draft" not in result
-
-
 # A stored draft that already carries addressing. drafts.update replaces the
 # message wholesale, so every one of these headers is lost unless re-sent.
 _ADDRESSED_DRAFT_HEADERS = [
@@ -479,8 +437,8 @@ class TestUpdatePreservesAddressing:
     Omitted or blank means keep, clear_fields means clear, a value means
     replace.
 
-    Every assertion reads the REQUEST — the MIME actually handed to
-    drafts().update — never the fixture. A fixture that returns a Cc proves
+    Every assertion reads the REQUEST - the MIME actually handed to
+    drafts().update - never the fixture. A fixture that returns a Cc proves
     nothing about whether one was sent.
     """
 
@@ -560,7 +518,7 @@ class TestUpdatePreservesAddressing:
     async def test_subject_survives_even_when_to_is_supplied(self):
         """The asymmetry this change closes. The reply-context fetch that used
         to recover the subject was gated on `not to`, so passing a recipient
-        silently cost the subject — supplying MORE information produced a WORSE
+        silently cost the subject - supplying MORE information produced a WORSE
         result. The stored subject is now read directly."""
         service = self._service()
         await _call(
@@ -656,7 +614,7 @@ class TestUpdateClearBeatsReplyDerivation:
     """A cleared field must not be quietly refilled from the thread.
 
     The create path derives a missing subject/recipient from the message being
-    replied to. That is a feature, and it stays — but on update it must not
+    replied to. That is a feature, and it stays - but on update it must not
     override a caller who asked for the field to be empty, or the clear half of
     the contract silently fails in exactly the case (a threaded draft) where it
     is most likely to be used.
@@ -673,7 +631,7 @@ class TestUpdateClearBeatsReplyDerivation:
         _stub_thread(service)
         return service
 
-    # Threaded, and carrying no To — which is what lets the reply-context
+    # Threaded, and carrying no To - which is what lets the reply-context
     # lookup run at all.
     _HEADERS = _THREADED_DRAFT_HEADERS + [
         {"name": "Subject", "value": "Stored subject"}
@@ -712,7 +670,7 @@ class TestUpdateClearBeatsReplyDerivation:
     async def test_update_never_derives_from_the_reply_target(self):
         """On update the stored draft is the source of truth. A draft whose To
         was cleared by an EARLIER update has no stored To, so the next body-only
-        update inherits nothing — and must not have the reply target's sender
+        update inherits nothing - and must not have the reply target's sender
         put back, which is what happened when only a same-call clear was
         guarded. "Omitted fields are kept" has to include kept-empty."""
         service = self._service(_THREADED_DRAFT_HEADERS)  # no stored To/Subject
@@ -724,7 +682,7 @@ class TestUpdateClearBeatsReplyDerivation:
     @pytest.mark.asyncio
     async def test_update_does_not_derive_even_when_the_thread_is_fetched(self):
         """quote_original forces the reply-context fetch, so the reply target IS
-        in hand — the case where skipping the fetch alone would not be enough."""
+        in hand - the case where skipping the fetch alone would not be enough."""
         service = self._service(_THREADED_DRAFT_HEADERS)  # no stored To/Subject
         await _call(
             service,
@@ -779,9 +737,9 @@ class TestUpdateClearBeatsReplyDerivation:
         assert "Re:" not in raw
 
     @pytest.mark.asyncio
-    async def test_a_supplied_subject_is_still_prefixed_for_a_reply(self):
-        """Unchanged behaviour: Gmail needs matching subjects to keep a draft in
-        its thread, so a subject composed in this call gets the prefix."""
+    async def test_a_supplied_subject_is_stored_as_given(self):
+        """The addressing-only path stores a supplied subject as given, so a
+        rebuild must too."""
         service = self._service(self._HEADERS)
         await _call(
             service,
@@ -791,7 +749,7 @@ class TestUpdateClearBeatsReplyDerivation:
             subject="Fresh subject",
         )
         raw = _decoded_raw(service.users().drafts().update.call_args.kwargs["body"])
-        assert "Subject: Re: Fresh subject" in raw
+        assert "Subject: Fresh subject" in raw
 
 
 # ---------------------------------------------------------------------------
@@ -812,10 +770,7 @@ def _stored_draft_raw(
 ) -> str:
     """A real multipart draft: text body + binary attachment, base64url encoded
     exactly as drafts.get(format='raw') returns it."""
-    from email.message import EmailMessage as _EM
-    from email.policy import SMTP as _SMTP
-
-    msg = _EM(policy=_SMTP)
+    msg = EmailMessage(policy=SMTP)
     msg["Subject"] = subject
     msg["From"] = "user@example.com"
     if to:
@@ -838,11 +793,8 @@ def _stored_draft_raw(
 def _semantic_parts(raw_bytes: bytes) -> dict:
     """Decode a message down to what actually matters: the body text, and each
     attachment's filename, content type and decoded bytes. Byte-identical
-    re-serialisation is NOT the bar — this is."""
-    from email import message_from_bytes as _mfb
-    from email.policy import SMTP as _SMTP
-
-    msg = _mfb(raw_bytes, policy=_SMTP)
+    re-serialisation is NOT the bar - this is."""
+    msg = message_from_bytes(raw_bytes, policy=SMTP)
     body = None
     attachments = []
     for part in msg.walk():
@@ -886,7 +838,7 @@ class TestAddressingOnlyUpdatePatchesInPlace:
 
     drafts.update replaces the whole message, so rebuilding is only safe when
     the caller supplied the content. When they supplied none of it, the stored
-    message is fetched raw and its headers rewritten — nothing is regenerated,
+    message is fetched raw and its headers rewritten - nothing is regenerated,
     so the body, attachments and part structure come through untouched.
     """
 
@@ -931,7 +883,7 @@ class TestAddressingOnlyUpdatePatchesInPlace:
     @pytest.mark.asyncio
     async def test_the_raw_fetch_is_the_only_read(self):
         """One call, and its shape is pinned. drafts.get takes (userId, id,
-        format) and nothing else — an unsupported kwarg raises TypeError at
+        format) and nothing else - an unsupported kwarg raises TypeError at
         request-build time, which a bare Mock would swallow."""
         service = _patch_service()
         await _call(service, action="update", draft_id="r-1", cc="new@example.com")
@@ -960,9 +912,8 @@ class TestAddressingOnlyUpdatePatchesInPlace:
         result = await _call(
             service, action="update", draft_id="r-1", cc="new@example.com"
         )
-        assert "addressing only" in result
-        assert "refresh before touching it" in result
-        assert "body and attachments untouched" in result
+        assert result.startswith("Draft updated (addressing only)! Draft ID: r-1")
+        assert "reload it" in result
 
     @pytest.mark.asyncio
     async def test_passing_a_body_takes_the_rebuild_path(self):
@@ -992,8 +943,8 @@ class TestAddressingOnlyUpdatePatchesInPlace:
         assert "Cc: new@example.com" in raw
         # A's inheritance still applies on that path.
         assert "To: rcpt@example.com" in raw
-        assert "message rebuilt" in result
-        assert "refresh before touching it" in result
+        assert result.startswith("Draft updated! Draft ID: r-1")
+        assert "reload it" in result
 
     @pytest.mark.asyncio
     async def test_create_never_reads_a_draft(self):
@@ -1084,7 +1035,7 @@ class TestPatchRoundTripFidelity:
     @pytest.mark.asyncio
     async def test_normalisation_alone_does_not_block_the_patch(self):
         """A bare-LF message re-serialises to different BYTES (CRLF) with no
-        defects — it is valid, just normalised. Byte-identity was measured as a
+        defects - it is valid, just normalised. Byte-identity was measured as a
         gate and rejected for exactly this reason: it would refuse ordinary
         drafts. The content is what must survive, and it does."""
         lf = b"Subject: hi\nFrom: a@b.c\nTo: d@e.f\n\nbody line\n"
@@ -1094,7 +1045,7 @@ class TestPatchRoundTripFidelity:
         assert patched != lf  # normalised
         # The one semantic change normalisation makes: body line endings become
         # CRLF, which is what RFC 5322 requires on the wire. It cannot arise for
-        # a draft fetched from Gmail — those are already CRLF, which is why the
+        # a draft fetched from Gmail - those are already CRLF, which is why the
         # realistic fixture above round-trips byte-for-byte.
         before = _semantic_parts(lf)["body"].replace("\n", "\r\n")
         assert _semantic_parts(patched)["body"] == before
@@ -1102,7 +1053,7 @@ class TestPatchRoundTripFidelity:
 
     @pytest.mark.asyncio
     async def test_structurally_broken_message_refuses_rather_than_corrupting(self):
-        """Python's email parser almost never raises — it records a defect and
+        """Python's email parser almost never raises - it records a defect and
         guesses. Garbage comes back as a body-only message with
         MissingHeaderBodySeparatorDefect and re-serialises to different content.
         Falling back to a rebuild would silently drop the body, the exact loss
@@ -1116,6 +1067,24 @@ class TestPatchRoundTripFidelity:
                 subject=None,
             )
 
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "Subject: Café\r\nTo: d@e.f\r\n\r\nbody\r\n".encode(),
+            (
+                'To: a@x.com\r\nContent-Type: multipart/mixed; boundary="b1"\r\n\r\n'
+                "--b1\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+                '--b1\r\nContent-Disposition: attachment; filename="Café.pdf"\r\n'
+                "\r\nQUJD\r\n--b1--\r\n"
+            ).encode(),
+        ],
+        ids=["root-header", "attachment-header"],
+    )
+    def test_raw_non_ascii_header_bytes_refuse_rather_than_garbling(self, raw):
+        """Re-serialising relabels such a header as charset unknown-8bit."""
+        with pytest.raises(UserInputError, match="raw non-ASCII header bytes"):
+            _patch_draft_addressing(raw, to=None, cc="x@y.z", bcc=None, subject=None)
+
 
 class TestUpdateMustChangeSomething:
     """An update carrying only draft_id used to wipe the draft.
@@ -1128,19 +1097,10 @@ class TestUpdateMustChangeSomething:
     @pytest.mark.asyncio
     async def test_bare_draft_id_is_rejected(self):
         service = _patch_service()
-        with pytest.raises(UserInputError, match="nothing to change") as excinfo:
+        with pytest.raises(UserInputError, match="nothing to change"):
             await _call(service, action="update", draft_id="r-1")
         service.users().drafts().update.assert_not_called()
         service.users().drafts().get.assert_not_called()
-
-        # An LLM caller acts on error text literally, so the recovery advice must
-        # be something it can actually send. At least one MCP client was observed
-        # to be unable to emit an empty string for an Optional[str] parameter (it
-        # produced malformed JSON client-side), so steering a model toward ""
-        # can send it into a retry loop. Name clear_fields; never "".
-        message = str(excinfo.value)
-        assert "clear_fields" in message
-        assert "empty string" not in message
 
     @pytest.mark.asyncio
     async def test_clearing_the_cc_alone_is_a_real_update(self):
@@ -1171,7 +1131,7 @@ class TestUpdateMustChangeSomething:
 
     @pytest.mark.asyncio
     async def test_delete_with_only_draft_id_still_works(self):
-        """delete takes ONLY draft_id by design — the guard must not catch it."""
+        """delete takes ONLY draft_id by design - the guard must not catch it."""
         service = _mock_service()
         result = await _call(service, action="delete", draft_id="r-1")
         service.users().drafts().delete.assert_called_with(userId="me", id="r-1")
@@ -1179,7 +1139,7 @@ class TestUpdateMustChangeSomething:
 
 
 # ---------------------------------------------------------------------------
-# action='list' — the only way to obtain a Draft ID you were not handed.
+# action='list' - the only way to obtain a Draft ID you were not handed.
 # ---------------------------------------------------------------------------
 
 
@@ -1267,7 +1227,7 @@ class TestListDrafts:
 
     @pytest.mark.asyncio
     async def test_the_list_request_uses_googles_wire_names(self):
-        """Our parameters are page_size/page_token — Gmail's are maxResults and
+        """Our parameters are page_size/page_token - Gmail's are maxResults and
         pageToken. The mapping has to happen, or paging silently ignores us."""
         service = _list_service(_TWO_DRAFTS)
         await _call(service, action="list", page_size=5, page_token="tok-1")
@@ -1278,12 +1238,16 @@ class TestListDrafts:
     @pytest.mark.asyncio
     async def test_per_draft_reads_never_pass_metadataHeaders(self):
         """THE trap on this resource. users.drafts.get takes only
-        (userId, id, format) — unlike users.messages.get and users.threads.get
+        (userId, id, format) - unlike users.messages.get and users.threads.get
         it has no metadataHeaders, and googleapiclient rejects unknown kwargs at
         request-build time. The fork was bitten by exactly this once, and this
         PR reintroduced it once."""
         service = _list_service(
-            _TWO_DRAFTS, metadata={"r-1": _draft_meta("S", "a@b.c")}
+            _TWO_DRAFTS,
+            metadata={
+                "r-1": _draft_meta("S", "a@b.c"),
+                "r-2": _draft_meta("T", "d@e.f"),
+            },
         )
         await _call(service, action="list")
         gets = [c for c in service.users().drafts().get.call_args_list if c.kwargs]
@@ -1299,19 +1263,20 @@ class TestListDrafts:
             _TWO_DRAFTS,
             metadata={
                 "r-1": _draft_meta("Readable", "a@example.com"),
-                "r-2": _http_error(500),
+                "r-2": _http_error(404),
             },
         )
+        service.users().drafts().get().execute.side_effect = _http_error(404)
+
         result = await _call(service, action="list")
+
         assert "Draft ID: r-2" in result
-        assert "metadata unavailable" in result
+        assert "headers unavailable" in result
 
     @pytest.mark.asyncio
-    async def test_no_drafts_says_where_ids_come_from(self):
+    async def test_no_drafts(self):
         service = _list_service([])
-        result = await _call(service, action="list")
-        assert "No drafts found" in result
-        assert "action='create'" in result
+        assert await _call(service, action="list") == "No drafts found."
 
     @pytest.mark.asyncio
     async def test_next_page_token_is_surfaced(self):
@@ -1322,7 +1287,7 @@ class TestListDrafts:
     @pytest.mark.asyncio
     async def test_draft_id_is_rejected(self):
         service = _list_service(_TWO_DRAFTS)
-        with pytest.raises(UserInputError, match="takes no id"):
+        with pytest.raises(UserInputError, match="got draft_id"):
             await _call(service, action="list", draft_id="r-1")
         service.users().drafts().list.assert_not_called()
 
@@ -1375,7 +1340,7 @@ class TestListDrafts:
     @pytest.mark.asyncio
     async def test_more_drafts_than_one_batch_are_all_read(self, monkeypatch):
         """Twelve drafts, batch size ten: the second chunk must not be dropped."""
-        monkeypatch.setattr(gmail_helpers, "GMAIL_REQUEST_DELAY", 0)
+        monkeypatch.setattr(gmail_tools, "GMAIL_REQUEST_DELAY", 0)
         drafts = [
             {"id": f"r-{i}", "message": {"id": f"m-{i}", "threadId": f"t-{i}"}}
             for i in range(12)
@@ -1390,16 +1355,15 @@ class TestListDrafts:
         assert service.new_batch_http_request.call_count == 2
         for i in range(12):
             assert f"Subject {i}" in result
-        assert "metadata unavailable" not in result
+        assert "headers unavailable" not in result
 
-    @pytest.mark.asyncio
-    async def test_page_size_is_bounded(self):
-        service = _list_service(_TWO_DRAFTS)
-        with pytest.raises(UserInputError, match="between 1 and 100"):
-            await _call(service, action="list", page_size=500)
-        with pytest.raises(UserInputError, match="between 1 and 100"):
-            await _call(service, action="list", page_size=0)
-        service.users().drafts().list.assert_not_called()
+    @pytest.mark.parametrize("page_size", [0, 101])
+    def test_page_size_is_bounded_by_the_schema(self, page_size):
+        hints = get_type_hints(_unwrap(draft_gmail_message), include_extras=True)
+        adapter = TypeAdapter(hints["page_size"])
+        assert adapter.validate_python(100) == 100
+        with pytest.raises(ValidationError):
+            adapter.validate_python(page_size)
 
     @pytest.mark.asyncio
     async def test_list_is_not_caught_by_the_no_op_update_guard(self):
@@ -1411,7 +1375,7 @@ class TestListDrafts:
 
 
 # ---------------------------------------------------------------------------
-# clear_fields — the transport-safe way to clear. Some clients cannot send an
+# clear_fields - the transport-safe way to clear. Some clients cannot send an
 # empty string for an Optional[str] parameter at all, so "" alone is not enough.
 # ---------------------------------------------------------------------------
 
@@ -1459,7 +1423,7 @@ class TestClearFields:
         assert "Cc:" not in raw and "Bcc:" not in raw
         assert "To: rcpt@example.com" in raw  # still inherited
         assert "Subject: Quarterly numbers" in raw
-        assert "message rebuilt" in result
+        assert "addressing only" not in result
 
     @pytest.mark.asyncio
     async def test_cleared_to_is_not_refilled_from_the_reply_target(self):
@@ -1491,7 +1455,7 @@ class TestClearFields:
     @pytest.mark.asyncio
     async def test_clearing_and_setting_the_same_field_is_an_error(self):
         service = _patch_service()
-        with pytest.raises(UserInputError, match="not both"):
+        with pytest.raises(UserInputError, match="also given a value"):
             await _call(
                 service,
                 action="update",
@@ -1570,7 +1534,7 @@ class TestClearFields:
         """Pins the strict-function-calling case. Clients such as OpenAI strict
         mode send an explicit null for EVERY unset optional parameter. If null
         ever came to mean "clear", a plain body-only update would wipe the
-        recipients — the very bug the preserve contract fixes."""
+        recipients - the very bug the preserve contract fixes."""
         service = _mock_service(draft_headers=_ADDRESSED_DRAFT_HEADERS)
         service.users().drafts().update().execute.return_value = {
             "id": "r-1",
@@ -1607,13 +1571,9 @@ class TestClearFields:
         """The Literal is the guard: a misspelt field must be refused by the
         schema, not silently ignored (which would read as "cleared").
 
-        Validates against the tool's REAL annotation, read off the function —
+        Validates against the tool's REAL annotation, read off the function -
         not a copy of it, and not the global server registry, which other test
         modules filter and would make this order-dependent."""
-        from typing import get_type_hints
-
-        from pydantic import TypeAdapter, ValidationError
-
         hints = get_type_hints(_unwrap(draft_gmail_message), include_extras=True)
         adapter = TypeAdapter(hints["clear_fields"])
 
@@ -1651,16 +1611,13 @@ class TestPatchStripsTransportHeaders:
 
     @pytest.mark.asyncio
     async def test_transport_headers_go_and_everything_composed_stays(self):
-        from email import message_from_bytes as _mfb
-        from email.policy import SMTP as _SMTP
-
         stored = _with_transport_headers(_stored_draft_raw(threaded=True))
         before = _semantic_parts(stored)
 
         patched, is_threaded = _patch_draft_addressing(
             stored, to=None, cc="new@example.com", bcc=None, subject=None
         )
-        msg = _mfb(patched, policy=_SMTP)
+        msg = message_from_bytes(patched, policy=SMTP)
 
         for gone in ("Received", "X-Received", "Return-Path", "Delivered-To"):
             assert msg.get_all(gone) is None, gone
@@ -1680,9 +1637,6 @@ class TestPatchStripsTransportHeaders:
     @pytest.mark.asyncio
     async def test_repeated_patches_do_not_accumulate(self):
         """Feed each patch's output back in with a fresh stamp, as Gmail would."""
-        from email import message_from_bytes as _mfb
-        from email.policy import SMTP as _SMTP
-
         current = base64.urlsafe_b64decode(_stored_draft_raw())
         for i in range(3):
             restamped = (
@@ -1692,7 +1646,7 @@ class TestPatchStripsTransportHeaders:
             current, _ = _patch_draft_addressing(
                 restamped, to=None, cc=f"round{i}@example.com", bcc=None, subject=None
             )
-        assert _mfb(current, policy=_SMTP).get_all("Received") is None
+        assert message_from_bytes(current, policy=SMTP).get_all("Received") is None
 
     @pytest.mark.asyncio
     async def test_end_to_end_through_the_tool(self):
@@ -1719,18 +1673,15 @@ _LONG_MSG_ID = (
 class TestPatchDoesNotRefoldSourceHeaders:
     """Plain email.policy.SMTP refolds any SOURCE header over 78 chars when it
     serialises. In-Reply-To/References are unstructured to the email package, so
-    a Message-ID too long for one line came out as an RFC 2047 encoded-word —
+    a Message-ID too long for one line came out as an RFC 2047 encoded-word -
     illegal inside a msg-id, and fatal to threading. Exchange/Outlook IDs are
     routinely this long; Gmail's are not, which is why live testing missed it."""
 
     @staticmethod
     def _stored() -> bytes:
-        from email.message import EmailMessage as _EM
-        from email.policy import SMTP as _SMTP
-
         # Assemble by hand: the source must contain the long headers VERBATIM,
         # as Gmail would return them, not as the email package would fold them.
-        inner = _EM(policy=_SMTP)
+        inner = EmailMessage(policy=SMTP)
         inner["Subject"] = "Re: Contract"
         inner["From"] = "user@example.com"
         inner["To"] = "rcpt@example.com"
@@ -1873,7 +1824,7 @@ class TestRebuildCarriesAttachments:
     @pytest.mark.asyncio
     async def test_clearing_attachments_still_requires_a_body(self):
         service = self._service()
-        with pytest.raises(UserInputError, match="does not keep the existing body"):
+        with pytest.raises(UserInputError, match="'body' must be passed too"):
             await _call(
                 service, action="update", draft_id="r-1", clear_fields=["attachments"]
             )
@@ -1882,7 +1833,7 @@ class TestRebuildCarriesAttachments:
     @pytest.mark.asyncio
     async def test_clearing_and_passing_attachments_is_an_error(self):
         service = self._service()
-        with pytest.raises(UserInputError, match="not both"):
+        with pytest.raises(UserInputError, match="also given a value"):
             await _call(
                 service,
                 action="update",
@@ -1892,6 +1843,118 @@ class TestRebuildCarriesAttachments:
                 clear_fields=["attachments"],
             )
         service.users().drafts().update.assert_not_called()
+
+
+class TestRebuildKeepsInlineImages:
+    """An inline part stays inline under its Content-ID, so a cid: reference in
+    the re-passed body still resolves."""
+
+    @staticmethod
+    def _image_part(headers: List[Dict[str, str]]) -> dict:
+        return {
+            "mimeType": "image/png",
+            "filename": "logo.png",
+            "headers": headers,
+            "body": {"attachmentId": "att-1", "size": 3},
+        }
+
+    _INLINE = [
+        {"name": "Content-ID", "value": "<logo123>"},
+        {"name": "Content-Disposition", "value": 'inline; filename="logo.png"'},
+    ]
+
+    @pytest.mark.parametrize(
+        "headers,expected",
+        [
+            (_INLINE, "logo123"),
+            (
+                [
+                    {"name": "Content-ID", "value": "<f_abc>"},
+                    {"name": "Content-Disposition", "value": "attachment"},
+                ],
+                None,
+            ),
+            (
+                [
+                    {"name": "Content-ID", "value": "<bad id!>"},
+                    {"name": "Content-Disposition", "value": "inline"},
+                ],
+                None,
+            ),
+            ([{"name": "Content-Disposition", "value": "inline"}], None),
+            ([], None),
+        ],
+        ids=["inline", "regular-with-cid", "unusable-cid", "inline-no-cid", "bare"],
+    )
+    def test_only_an_inline_part_with_a_usable_content_id_is_marked(
+        self, headers, expected
+    ):
+        (attachment,) = _extract_attachments({"parts": [self._image_part(headers)]})
+        assert attachment.get("contentId") == expected
+
+    @pytest.mark.asyncio
+    async def test_body_update_keeps_the_image_inline(self):
+        service = TestRebuildCarriesAttachments._service()
+        stored = service.users().drafts().get().execute.return_value
+        stored["message"]["payload"]["parts"][1] = self._image_part(self._INLINE)
+
+        await _call(
+            service,
+            action="update",
+            draft_id="r-1",
+            body='<p>Hi <img src="cid:logo123"></p>',
+            body_format="html",
+        )
+
+        body = service.users().drafts().update.call_args.kwargs["body"]
+        message = message_from_bytes(
+            base64.urlsafe_b64decode(body["message"]["raw"]), policy=SMTP
+        )
+        (image,) = [part for part in message.walk() if part.get_filename()]
+        assert image["Content-ID"] == "<logo123>"
+        assert image.get_content_disposition() == "inline"
+
+
+class TestRebuildPriority:
+    """An omitted priority keeps the draft's own; any explicit value sets it."""
+
+    @staticmethod
+    def _service():
+        service = _mock_service(
+            draft_headers=[
+                *_ADDRESSED_DRAFT_HEADERS,
+                {"name": "Importance", "value": "High"},
+            ]
+        )
+        service.users().drafts().update.reset_mock()
+        return service
+
+    @pytest.mark.parametrize(
+        "kwargs,importance",
+        [
+            ({}, "Importance: High"),
+            ({"priority": "low"}, "Importance: Low"),
+            ({"priority": "normal"}, None),
+        ],
+        ids=["omitted-keeps", "low-replaces", "normal-removes"],
+    )
+    @pytest.mark.asyncio
+    async def test_priority_on_a_body_update(self, kwargs, importance):
+        service = self._service()
+        await _call(service, action="update", draft_id="r-1", body="New.", **kwargs)
+        raw = _decoded_raw(service.users().drafts().update.call_args.kwargs["body"])
+        if importance:
+            assert importance in raw
+        else:
+            assert "Importance:" not in raw
+
+    @pytest.mark.asyncio
+    async def test_a_new_draft_defaults_to_normal(self):
+        service = _mock_service()
+        service.users().drafts().create().execute.return_value = {"id": "r-new"}
+        await _call(service, to="a@example.com", subject="S", body="B")
+        raw = _decoded_raw(service.users().drafts().create.call_args.kwargs["body"])
+        assert "Importance:" not in raw
 
 
 class TestRebuildRequiresABody:
@@ -1914,14 +1977,14 @@ class TestRebuildRequiresABody:
             ({"in_reply_to": "<p@example.com>", "cc": "x@example.com"}, "in_reply_to"),
             ({"references": "<p@example.com>", "cc": "x@example.com"}, "references"),
             ({"from_email": "alias@example.com", "cc": "x@example.com"}, "from_email"),
+            ({"priority": "high", "cc": "x@example.com"}, "priority"),
+            ({"priority": "normal", "cc": "x@example.com"}, "priority"),
         ],
     )
     @pytest.mark.asyncio
     async def test_rejected_with_nothing_written(self, kwargs, named):
         service = _patch_service()
-        with pytest.raises(
-            UserInputError, match="does not keep the existing body"
-        ) as exc:
+        with pytest.raises(UserInputError, match="'body' must be passed too") as exc:
             await _call(service, action="update", draft_id="r-1", **kwargs)
         assert named in str(exc.value)
         service.users().drafts().update.assert_not_called()
@@ -1949,7 +2012,7 @@ class TestRebuildRequiresABody:
             in_reply_to="<p@example.com>",
             references="<p@example.com>",
         )
-        assert "message rebuilt" in result and "addressing only" not in result
+        assert "addressing only" not in result
         body = service.users().drafts().update.call_args.kwargs["body"]
         assert body["message"]["threadId"] == "t-NEW"
 
@@ -1965,7 +2028,7 @@ class TestRebuildRequiresABody:
     @pytest.mark.asyncio
     async def test_a_blank_body_does_not_satisfy_the_body_required_guard(self):
         service = _patch_service()
-        with pytest.raises(UserInputError, match="does not keep the existing body"):
+        with pytest.raises(UserInputError, match="'body' must be passed too"):
             await _call(
                 service, action="update", draft_id="r-1", body="", from_name="X"
             )
@@ -2011,17 +2074,29 @@ class TestPatchPathEdges:
         service.users().drafts().update.assert_not_called()
 
     @pytest.mark.parametrize("path_kwargs", [{}, {"body": "B"}])
+    @pytest.mark.parametrize(
+        "field,value,message",
+        [
+            ("cc", "a@example.com\nBcc: evil@example.com", "Invalid address list"),
+            ("to", "not-an-email", "Invalid address list"),
+            ("bcc", "a@example.com; b@example.com", "Invalid address list"),
+            ("subject", "a\nb", "line breaks not allowed"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_a_line_break_in_an_address_is_a_clean_error(self, path_kwargs):
+    async def test_an_invalid_header_value_is_rejected_before_any_call(
+        self, path_kwargs, field, value, message
+    ):
         service = _patch_service()
-        with pytest.raises(UserInputError, match="line break"):
+        with pytest.raises(UserInputError, match=message):
             await _call(
                 service,
                 action="update",
                 draft_id="r-1",
-                cc="a@example.com\nBcc: evil@example.com",
+                **{field: value},
                 **path_kwargs,
             )
+        service.users().drafts().get.assert_not_called()
         service.users().drafts().update.assert_not_called()
 
     @pytest.mark.asyncio
@@ -2046,16 +2121,6 @@ class TestPatchPathEdges:
         raw = _decoded_raw(service.users().drafts().update.call_args.kwargs["body"])
         for addr in ("a@example.com", "b@example.com", "c@example.com"):
             assert addr in raw
-
-    @pytest.mark.asyncio
-    async def test_the_stale_tab_notice_claims_only_what_was_observed(self):
-        service = _patch_service()
-        result = await _call(
-            service, action="update", draft_id="r-1", cc="x@example.com"
-        )
-        assert "refresh before touching it" in result
-        assert "can silently overwrite" in result
-        assert "will silently overwrite" not in result
 
 
 class TestPolishPins:
@@ -2096,18 +2161,6 @@ class TestPolishPins:
         )
 
     @pytest.mark.asyncio
-    async def test_the_line_break_hint_fits_the_field(self):
-        service = _patch_service()
-        with pytest.raises(UserInputError) as subject_exc:
-            await _call(service, action="update", draft_id="r-1", subject="a\nb")
-        assert "one line" in str(subject_exc.value)
-        assert "addresses" not in str(subject_exc.value)
-
-        with pytest.raises(UserInputError) as cc_exc:
-            await _call(service, action="update", draft_id="r-1", cc="a@b.c\nd@e.f")
-        assert "commas" in str(cc_exc.value)
-
-    @pytest.mark.asyncio
     async def test_the_unknown_size_error_mentions_attachments(self, monkeypatch):
         monkeypatch.setenv("WORKSPACE_MCP_MAX_FILE_BYTES", "1048576")
         service = _patch_service()
@@ -2123,13 +2176,13 @@ class TestRebuildEdgeCases:
     """Review follow-ups for the rebuild path on the current upstream."""
 
     @pytest.mark.asyncio
-    async def test_a_stale_stored_sender_is_named_and_nothing_is_written(self):
+    async def test_a_stale_stored_sender_fails_and_nothing_is_written(self):
         service = _mock_service(
             [{"name": "From", "value": "Old Alias <old@example.com>"}]
         )
         service.users().drafts().update.reset_mock()
 
-        with pytest.raises(UserInputError, match="stored sender 'old@example.com'"):
+        with pytest.raises(ToolExecutionError, match="old@example.com"):
             await _call(
                 service,
                 action="update",
