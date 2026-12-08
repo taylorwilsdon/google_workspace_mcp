@@ -72,6 +72,13 @@ def test_recycled_connection_is_reused():
     assert not google_auth._idle_http
 
 
+def test_built_client_renders_no_schema_docstrings():
+    service = build_google_service("sheets", "v4", AnonymousCredentials())
+    service.spreadsheets().values()
+
+    assert not service._schema.pretty
+
+
 def test_stale_connection_is_closed_and_replaced(monkeypatch):
     stale_http = MagicMock()
     google_auth._idle_http.append((0.0, stale_http))

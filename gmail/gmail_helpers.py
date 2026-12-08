@@ -8,6 +8,7 @@ import binascii
 import codecs
 import contextlib
 import hashlib
+import html
 import itertools
 import logging
 import re
@@ -480,6 +481,11 @@ def _normalize_email(address: str) -> str:
     return f"{local}@{domain}"
 
 
+def _clean_gmail_snippet(snippet: Optional[str]) -> str:
+    """Return Gmail's HTML-escaped snippet as one line of plain text."""
+    return " ".join(html.unescape(snippet or "").split())
+
+
 def _new_attachment_id() -> str:
     """Return a random attachment id in the shape Gmail web uses (``f_...``)."""
     return f"f_{secrets.token_hex(5)}"
@@ -490,12 +496,12 @@ def _generate_gmail_web_url(
 ) -> str:
     """Return the Gmail web URL for a message or thread ID in any label (#all).
 
-    The account is addressed by email when known, else by browser account index.
+    Selects the account by ``authuser`` email when known, else by index in the path.
     """
-    account = (
-        quote(user_google_email, safe="@") if user_google_email else str(account_index)
-    )
-    return f"https://mail.google.com/mail/u/{account}/#all/{item_id}"
+    if user_google_email:
+        authuser = quote(user_google_email, safe="@")
+        return f"https://mail.google.com/mail/?authuser={authuser}#all/{item_id}"
+    return f"https://mail.google.com/mail/u/{account_index}/#all/{item_id}"
 
 
 def _http_error_status(error: HttpError) -> Optional[int]:
@@ -839,6 +845,17 @@ def _derive_reply_all_recipients(
     return derived_to or None, derived_cc
 
 
+def thread_message_status(message: Mapping[str, Any]) -> str:
+    """Return a header suffix such as " [DRAFT, NOT SENT]" for draft or trashed mail."""
+    labels = set(message.get("labelIds") or ())
+    parts = []
+    if "DRAFT" in labels:
+        parts.append("DRAFT, NOT SENT")
+    if "TRASH" in labels:
+        parts.append("IN TRASH")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
 def _analyze_thread_ownership_impl(
     thread_response: dict,
     user_google_email: str,
@@ -1102,17 +1119,25 @@ def _decode_base64url(data: str) -> bytes:
 
 
 def decode_part_body(part: Mapping[str, Any]) -> str:
-    """Decode a Gmail payload part's inline body using its declared charset."""
+    """Decode a Gmail payload part's body.
+
+    Gmail converts inline ``format="full"`` data to UTF-8 but serves
+    attachment-backed bodies in their declared charset.
+    """
     raw = _decode_base64url(part["body"]["data"])
     headers = Message()
     for header in part.get("headers", []):
         headers[header["name"]] = header["value"]
     charset = headers.get_content_charset() or "utf-8"
     attempts = [(charset, "strict"), ("utf-8", "strict"), (charset, "ignore")]
-    # WHATWG reads these labels as windows-1252, and they often mislabel UTF-8.
     with contextlib.suppress(LookupError):
-        if codecs.lookup(charset).name in {"ascii", "cp1252", "iso8859-1"}:
+        name = codecs.lookup(charset).name
+        if name in {"ascii", "cp1252", "iso8859-1"}:
+            # WHATWG reads these labels as windows-1252, and they often mislabel UTF-8.
             attempts = [("utf-8", "strict"), ("cp1252", "strict"), ("cp1252", "ignore")]
+        elif not part["body"].get("attachmentId") and not name.startswith("iso2022"):
+            # Raw ISO-2022 bytes are also valid UTF-8, so that codec stays first.
+            attempts = [("utf-8", "strict"), (charset, "strict"), (charset, "ignore")]
     for codec, errors in attempts:
         try:
             return raw.decode(codec, errors)
@@ -1434,20 +1459,45 @@ def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
     return plain, html_body
 
 
+def _web_quote_attribution(
+    target: Mapping[str, Any],
+) -> Optional[tuple[str, str, datetime]]:
+    """Return the (name, email, date) of Gmail's reply attribution, or None if unparseable."""
+    parent_name, parent_email = parseaddr(target.get("from") or "")
+    parent_dt = _parse_message_date(target.get("date") or "")
+    if "@" not in parent_email or parent_dt is None:
+        return None
+    return parent_name.strip() or parent_email, parent_email, parent_dt
+
+
+def _resolve_reply_quote(
+    target: Optional[Mapping[str, Any]], web_path: bool
+) -> tuple[Optional[Mapping[str, Any]], str]:
+    """Return the parent to quote, or None and a tool-result note saying why not."""
+    if target is None:
+        reason = "the message being replied to could not be loaded from the thread"
+    elif target.get("body_error"):
+        reason = f"its body could not be fetched ({target['body_error']})"
+    elif web_path and _web_quote_attribution(target) is None:
+        reason = "it has no parseable From address or Date header"
+    else:
+        return target, ""
+    return None, f" Note: the original message was not quoted because {reason}."
+
+
 def _build_web_reply_bodies(
     new_plain: str, new_html: str, target: Mapping[str, Any]
 ) -> tuple[str, str]:
     """Append a Gmail-web ``gmail_quote`` reply trail to both body parts.
 
     ``target`` is the parent message from the thread reply context. When it
-    lacks a usable sender address or date, the bodies are returned unchanged so
-    the reply still sends, just without a quote.
+    lacks a usable sender address or date (see ``_web_quote_attribution``), the
+    bodies are returned unchanged so the reply still sends, just without a quote.
     """
-    parent_name, parent_email = parseaddr(target.get("from") or "")
-    parent_dt = _parse_message_date(target.get("date") or "")
-    if "@" not in parent_email or parent_dt is None:
+    attribution = _web_quote_attribution(target)
+    if attribution is None:
         return new_plain, new_html
-    parent_name = parent_name.strip() or parent_email
+    parent_name, parent_email, parent_dt = attribution
     parent_text, parent_html = _fill_missing_body(
         target.get("text_body") or "", target.get("html_body") or ""
     )
@@ -1551,6 +1601,35 @@ def _checked_header(field: str, value: str) -> str:
     return value
 
 
+MessagePriority = Literal["high", "normal", "low"]
+
+PRIORITY_DESCRIPTION = (
+    "'high' or 'low' sets the Importance/X-Priority headers that Outlook, Apple Mail "
+    "and Thunderbird flag; Gmail ignores them. 'normal' adds none."
+)
+
+_PRIORITY_HEADERS: Dict[str, tuple[tuple[str, str], ...]] = {
+    "high": (
+        ("Importance", "High"),
+        ("X-Priority", "1 (Highest)"),
+        ("Priority", "urgent"),
+    ),
+    "normal": (),
+    "low": (
+        ("Importance", "Low"),
+        ("X-Priority", "5 (Lowest)"),
+        ("Priority", "non-urgent"),
+    ),
+}
+
+
+def _priority_headers(priority: str) -> tuple[tuple[str, str], ...]:
+    """Return the headers that mark a message with ``priority``."""
+    if priority not in _PRIORITY_HEADERS:
+        raise ValueError("priority must be one of 'high', 'normal' or 'low'.")
+    return _PRIORITY_HEADERS[priority]
+
+
 def _prepare_gmail_message_web(
     subject: str,
     plain_body: str,
@@ -1562,6 +1641,7 @@ def _prepare_gmail_message_web(
     references: Optional[str] = None,
     from_email: Optional[str] = None,
     from_name: Optional[str] = None,
+    priority: MessagePriority = "normal",
     prefix_reply_subject: bool = True,
 ) -> str:
     """Assemble a Gmail-web faithful ``multipart/alternative`` raw message.
@@ -1598,6 +1678,8 @@ def _prepare_gmail_message_web(
     if cc:
         headers.append(("Cc", format_address_list(_checked_header("Cc", cc))))
 
+    headers.extend(_priority_headers(priority))
+
     message = assemble_alternative(
         headers=headers,
         plain_text=plain_body,
@@ -1621,6 +1703,7 @@ def _build_web_compose_raw(
     references: Optional[str],
     direction: TextDirection,
     reply_target: Optional[Mapping[str, Any]],
+    priority: MessagePriority,
     prefix_reply_subject: bool = True,
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
@@ -1645,6 +1728,7 @@ def _build_web_compose_raw(
         references=references,
         from_email=from_email,
         from_name=from_name,
+        priority=priority,
         prefix_reply_subject=prefix_reply_subject,
     )
 
@@ -1809,6 +1893,16 @@ async def _get_send_as_identity_and_signature(
         signature_html = selected_entry.get("signature", "") or ""
 
     return sender_email, display_name, signature_html
+
+
+async def _send_as_display_name(service: Any, sender_email: str) -> str:
+    """Return the Send-As displayName of ``sender_email``, or "" if unlisted or unreadable."""
+    try:
+        entries = await _get_send_as_entries(service)
+    except ToolExecutionError:
+        return ""
+    entry = _find_send_as_entry(entries, sender_email)
+    return ((entry or {}).get("displayName") or "").strip()
 
 
 async def modify_gmail_thread_labels(

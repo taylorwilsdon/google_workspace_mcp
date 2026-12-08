@@ -131,14 +131,14 @@ async def test_default_output_is_unchanged():
             "",
             "📧 MESSAGES:",
             "  1. Message ID: msg-1",
-            "     Web Link: https://mail.google.com/mail/u/user@example.com/#all/msg-1",
+            "     Web Link: https://mail.google.com/mail/?authuser=user@example.com#all/msg-1",
             "     Thread ID: thread-msg-1",
-            "     Thread Link: https://mail.google.com/mail/u/user@example.com/#all/thread-msg-1",
+            "     Thread Link: https://mail.google.com/mail/?authuser=user@example.com#all/thread-msg-1",
             "",
             "  2. Message ID: msg-2",
-            "     Web Link: https://mail.google.com/mail/u/user@example.com/#all/msg-2",
+            "     Web Link: https://mail.google.com/mail/?authuser=user@example.com#all/msg-2",
             "     Thread ID: thread-msg-2",
-            "     Thread Link: https://mail.google.com/mail/u/user@example.com/#all/thread-msg-2",
+            "     Thread Link: https://mail.google.com/mail/?authuser=user@example.com#all/thread-msg-2",
             "",
             "💡 USAGE:",
             "  • Pass the Message IDs **as a list** to get_gmail_messages_content_batch()",
@@ -423,3 +423,35 @@ async def test_include_headers_without_label_ids_adds_no_labels_line():
 
     assert "Subject: Example subject" in result
     assert "Labels:" not in result
+
+
+@pytest.mark.asyncio
+async def test_include_headers_returns_gmail_snippet_as_one_plain_line():
+    message = _metadata_response("m1")
+    message["snippet"] = "Your order &amp; receipt\n  can&#39;t   wait"
+    service = _build_service(
+        list_response=_list_response(["m1"]),
+        message_responses={("m1", "metadata"): message},
+    )
+
+    result = await _run_search(service, include_headers=True)
+
+    assert "     Snippet: Your order & receipt can't wait\n" in result
+
+
+@pytest.mark.asyncio
+async def test_include_headers_without_snippet_adds_no_snippet_line():
+    blank = _metadata_response("m1")
+    blank["snippet"] = "   "
+    service = _build_service(
+        list_response=_list_response(["m1", "m2"]),
+        message_responses={
+            ("m1", "metadata"): blank,
+            ("m2", "metadata"): _metadata_response("m2"),
+        },
+    )
+
+    result = await _run_search(service, include_headers=True)
+
+    assert "Subject: Example subject" in result
+    assert "Snippet:" not in result

@@ -1,10 +1,13 @@
 import base64
+from collections.abc import Awaitable, Callable
 from email import policy
 from email.parser import BytesParser
 import os
+from pathlib import Path
 import ssl
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 from contextlib import asynccontextmanager
 
@@ -23,6 +26,7 @@ from gmail.gmail_tools import (
     _resolve_url_attachments,
     _try_read_local_attachment,
 )
+from tests.conftest import FileRace
 
 
 def _unwrap(tool):
@@ -228,6 +232,28 @@ async def test_draft_gmail_message_raises_when_no_attachments_are_added(
             attachments=[{"path": str(missing_path)}],
             include_signature=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_refuses_attachment_swapped_for_outside_link(
+    file_race: FileRace,
+) -> None:
+    attachment_path = file_race.link_out("sample.txt")
+    mock_service = _mock_gmail_service()
+    create = mock_service.users.return_value.drafts.return_value.create
+
+    with pytest.raises(UserInputError, match="No valid attachments were added"):
+        await _unwrap(draft_gmail_message)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            to="recipient@example.com",
+            subject="Attachment test",
+            body="Please see attached.",
+            attachments=[{"path": str(attachment_path)}],
+            include_signature=False,
+        )
+
+    create.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -454,7 +480,8 @@ async def test_draft_gmail_message_explicit_send_as_overrides_default():
 
 
 @pytest.mark.asyncio
-async def test_draft_gmail_message_explicit_send_as_skips_lookup_without_signature():
+async def test_draft_gmail_message_unlisted_alias_without_signature_gets_no_name():
+    """An alias with no Send-As entry never borrows another identity's name."""
     mock_service = _mock_gmail_service()
     mock_service.users().drafts().create().execute.return_value = {
         "id": "draft_explicit_alias_no_signature"
@@ -478,7 +505,7 @@ async def test_draft_gmail_message_explicit_send_as_skips_lookup_without_signatu
     parsed = _parse_raw_message(raw_message)
 
     assert parsed["From"] == "alias@example.com"
-    assert list_mock.call_count == 0
+    assert list_mock.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -726,9 +753,7 @@ async def test_send_gmail_message_skips_signature_when_disabled():
         include_signature=False,
     )
 
-    # When include_signature is False we must NOT call the settings endpoint
-    # at all (avoids requiring the gmail.settings.basic scope).
-    assert list_mock.call_count == 0
+    assert list_mock.call_count == 1
 
     send_kwargs = (
         mock_service.users.return_value.messages.return_value.send.call_args.kwargs
@@ -2198,9 +2223,9 @@ async def test_forward_uses_send_as_display_name(tool, from_name, expected_from)
 
 
 @pytest.mark.asyncio
-async def test_send_forward_without_signature_skips_send_as_lookup():
-    """With signatures disabled the send-forward path never touches the
-    settings endpoint, matching the regular send path; From stays bare."""
+async def test_send_forward_without_signature_keeps_send_as_name():
+    """With signatures disabled the send-forward path still reads the Send-As
+    display name, matching the regular send path."""
     service = _mock_gmail_service()
     service.users().messages().get().execute.return_value = _thread_message(
         "original", text="Original body"
@@ -2216,8 +2241,8 @@ async def test_send_forward_without_signature_skips_send_as_lookup():
     )
 
     raw = service.users().messages().send.call_args.kwargs["body"]["raw"]
-    assert str(_parse_raw_message(raw)["From"]) == "user@example.com"
-    service.users().settings().sendAs().list.assert_not_called()
+    assert str(_parse_raw_message(raw)["From"]) == "Example User <user@example.com>"
+    service.users().settings().sendAs().list.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -2523,3 +2548,433 @@ async def test_draft_gmail_message_forward_honors_direction(monkeypatch):
 
     assert captured["direction"] == "rtl"
     assert captured["as_draft"] is True
+
+
+_ReplyTool = Callable[..., Awaitable[str]]
+_ThreadFetch = dict[str, Any] | Exception
+
+
+def _reply_quote_service(thread: _ThreadFetch) -> Mock:
+    """Gmail double for one send or draft, with ``thread`` as the thread fetch."""
+    service = _mock_gmail_service()
+    service.users().messages().send().execute.return_value = {"id": "sent_reply"}
+    service.users().drafts().create().execute.return_value = {"id": "draft_reply"}
+    if isinstance(thread, Exception):
+        service.users().threads().get().execute.side_effect = thread
+    else:
+        service.users().threads().get().execute.return_value = thread
+    # Count only the calls the tool makes, not the setup above.
+    service.users.return_value.threads.return_value.get.reset_mock()
+    return service
+
+
+def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
+    """The HTML body of the message ``tool`` sent or drafted."""
+    users = service.users.return_value
+    if tool is send_gmail_message:
+        raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
+    else:
+        raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
+            "raw"
+        ]
+    return _parse_raw_message(raw).get_body(preferencelist=("html",)).get_content()
+
+
+_QUOTABLE_THREAD: dict[str, Any] = {
+    "messages": [
+        _thread_message(
+            "<parent@example.com>",
+            from_value="Ada Lovelace <ada@example.com>",
+            text="Original line",
+            html="<div>Original line</div>",
+        )
+    ]
+}
+
+_REPLY_TOOLS = pytest.mark.parametrize(
+    "tool", [send_gmail_message, draft_gmail_message], ids=["send", "draft"]
+)
+_RESULT_ID: dict[_ReplyTool, str] = {
+    send_gmail_message: "Message ID: sent_reply",
+    draft_gmail_message: "Draft ID: draft_reply",
+}
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_quotes_original_when_requested(tool: _ReplyTool) -> None:
+    service = _reply_quote_service(_QUOTABLE_THREAD)
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+    )
+
+    html_body = _reply_quote_html(service, tool)
+    assert "gmail_quote" in html_body
+    assert "Ada Lovelace" in html_body
+    assert "<div>Original line</div>" in html_body
+    assert "not quoted" not in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+@pytest.mark.parametrize(
+    "quote_kwargs", [{}, {"quote_original": False}], ids=["default", "explicit"]
+)
+async def test_reply_does_not_quote_unless_requested(
+    tool: _ReplyTool, quote_kwargs: dict[str, Any]
+) -> None:
+    service = _reply_quote_service(_QUOTABLE_THREAD)
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        **quote_kwargs,
+    )
+
+    thread_get = service.users.return_value.threads.return_value.get
+    assert "fields" in thread_get.call_args.kwargs
+    assert "gmail_quote" not in _reply_quote_html(service, tool)
+    assert "Original line" not in _reply_quote_html(service, tool)
+    assert "not quoted" not in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+@pytest.mark.parametrize(
+    "quote_kwargs", [{}, {"quote_original": True}], ids=["default", "explicit"]
+)
+async def test_non_reply_never_quotes(
+    tool: _ReplyTool, quote_kwargs: dict[str, Any]
+) -> None:
+    service = _reply_quote_service(_QUOTABLE_THREAD)
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Hello",
+        include_signature=False,
+        **quote_kwargs,
+    )
+
+    assert service.users.return_value.threads.return_value.get.call_count == 0
+    assert "gmail_quote" not in _reply_quote_html(service, tool)
+    assert "not quoted" not in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+@pytest.mark.parametrize(
+    ("thread", "reason"),
+    [
+        (
+            {"messages": [_thread_message("<parent@example.com>", date="not a date")]},
+            "it has no parseable From address or Date header",
+        ),
+        (
+            RuntimeError("fetch failed"),
+            "the message being replied to could not be loaded from the thread",
+        ),
+    ],
+    ids=["unparseable-date", "fetch-failed"],
+)
+async def test_reply_reports_dropped_quote(
+    tool: _ReplyTool, thread: _ThreadFetch, reason: str
+) -> None:
+    service = _reply_quote_service(thread)
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+    )
+
+    assert "gmail_quote" not in _reply_quote_html(service, tool)
+    assert result.endswith(
+        f" Note: the original message was not quoted because {reason}."
+    )
+
+
+def _attachment_backed_parent() -> dict[str, Any]:
+    """A parent whose text and HTML bodies Gmail stores behind an attachmentId."""
+    message = _thread_message(
+        "<parent@example.com>", from_value="Ada Lovelace <ada@example.com>"
+    )
+    message["id"] = "parent123"
+    message["payload"]["mimeType"] = "multipart/alternative"
+    message["payload"]["parts"] = [
+        {"mimeType": mime_type, "body": {"attachmentId": f"att-{n}", "size": 10}}
+        for n, mime_type in enumerate(("text/plain", "text/html"))
+    ]
+    return {"messages": [message]}
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_reports_unfetchable_parent_body(tool: _ReplyTool) -> None:
+    service = _reply_quote_service(_attachment_backed_parent())
+    service.users().messages().attachments().get().execute.side_effect = ValueError(
+        "body fetch failed"
+    )
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+    )
+
+    assert "gmail_quote" not in _reply_quote_html(service, tool)
+    assert "wrote:" not in _reply_quote_html(service, tool)
+    assert (
+        " Note: the original message was not quoted because its body could not be fetched"
+        in result
+    )
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_quotes_parent_when_only_one_body_part_is_unfetchable(
+    tool: _ReplyTool,
+) -> None:
+    thread = _attachment_backed_parent()
+    thread["messages"][0]["payload"]["parts"][1]["body"] = {
+        "data": _encode_part("<div>Original line</div>")
+    }
+    service = _reply_quote_service(thread)
+    service.users().messages().attachments().get().execute.side_effect = ValueError(
+        "body fetch failed"
+    )
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+    )
+
+    assert "<div>Original line</div>" in _reply_quote_html(service, tool)
+    assert "not quoted" not in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+@pytest.mark.parametrize(
+    ("thread", "quoted", "note"),
+    [
+        (
+            {
+                "messages": [
+                    _thread_message(
+                        "<parent@example.com>", date="not a date", text="Original line"
+                    )
+                ]
+            },
+            True,
+            "",
+        ),
+        (
+            RuntimeError("fetch failed"),
+            False,
+            " Note: the original message was not quoted because the message being"
+            " replied to could not be loaded from the thread.",
+        ),
+    ],
+    ids=["unparseable-date", "fetch-failed"],
+)
+async def test_reply_with_attachment_quotes_or_reports(
+    tool: _ReplyTool,
+    thread: _ThreadFetch,
+    quoted: bool,
+    note: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    attachment_path = tmp_path / "sample.txt"
+    attachment_path.write_text("hello attachment", encoding="utf-8")
+    service = _reply_quote_service(thread)
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+        body_format="html",
+        attachments=[{"path": str(attachment_path)}],
+    )
+
+    assert ("Original line" in _reply_quote_html(service, tool)) is quoted
+    assert result.endswith(f"with 1 attachment(s)! {_RESULT_ID[tool]}{note}")
+
+
+def _sent_or_drafted_from(service: Mock, tool: Any) -> str:
+    users = service.users.return_value
+    if tool is send_gmail_message:
+        raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
+    else:
+        raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
+            "raw"
+        ]
+    return str(_parse_raw_message(raw)["From"])
+
+
+def _mock_gmail_service_with_aliases() -> Mock:
+    service = _mock_gmail_service()
+    send_as = service.users.return_value.settings.return_value.sendAs.return_value
+    send_as.list.return_value.execute.return_value["sendAs"] += [
+        {"sendAsEmail": "Alias@Example.com", "displayName": "Alias Person"},
+        {"sendAsEmail": "blank@example.com", "displayName": "  "},
+    ]
+    return service
+
+
+_SIGNATURE_OFF_CASES = pytest.mark.parametrize(
+    ("tool", "extra", "sender", "name"),
+    [
+        (send_gmail_message, {}, "user@example.com", "Example User"),
+        (
+            send_gmail_message,
+            {"from_email": "alias@example.com"},
+            "alias@example.com",
+            "Alias Person",
+        ),
+        (
+            draft_gmail_message,
+            {"from_email": "alias@example.com"},
+            "alias@example.com",
+            "Alias Person",
+        ),
+    ],
+    ids=["send", "send-alias", "draft-alias"],
+)
+
+
+async def _call_without_signature(tool: Any, service: Mock, **extra: Any) -> None:
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Hello",
+        body="Hi",
+        include_signature=False,
+        **extra,
+    )
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+async def test_signature_off_still_writes_the_send_as_display_name(
+    tool, extra, sender, name
+):
+    service = _mock_gmail_service_with_aliases()
+
+    await _call_without_signature(tool, service, **extra)
+
+    assert _sent_or_drafted_from(service, tool) == f"{name} <{sender}>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [send_gmail_message, draft_gmail_message])
+@pytest.mark.parametrize("from_email", ["blank@example.com", "other@example.com"])
+async def test_signature_off_blank_or_unlisted_alias_gets_no_name(tool, from_email):
+    service = _mock_gmail_service_with_aliases()
+
+    await _call_without_signature(tool, service, from_email=from_email)
+
+    assert _sent_or_drafted_from(service, tool) == from_email
+
+
+@pytest.mark.asyncio
+async def test_send_as_display_name_strips_whitespace() -> None:
+    service = _mock_gmail_service_with_aliases()
+
+    assert await gmail_tools._send_as_display_name(service, "blank@example.com") == ""
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+@pytest.mark.parametrize(
+    "error",
+    [
+        HttpError(httplib2.Response({"status": 403}), b"insufficient scope"),
+        HttpError(httplib2.Response({"status": 500}), b"backend error"),
+        RuntimeError("settings down"),
+    ],
+    ids=["403", "500", "other"],
+)
+async def test_signature_off_unreadable_send_as_leaves_from_bare(
+    tool, extra, sender, name, error
+):
+    service = _mock_gmail_service_with_aliases()
+    service.users().settings().sendAs().list().execute.side_effect = error
+
+    await _call_without_signature(tool, service, **extra)
+
+    assert _sent_or_drafted_from(service, tool) == sender
+
+
+@pytest.mark.asyncio
+@_SIGNATURE_OFF_CASES
+async def test_signature_off_with_from_name_skips_the_settings_lookup(
+    tool, extra, sender, name
+):
+    service = _mock_gmail_service_with_aliases()
+
+    await _call_without_signature(tool, service, from_name="Ada Sender", **extra)
+
+    assert _sent_or_drafted_from(service, tool) == f"Ada Sender <{sender}>"
+    service.users().settings().sendAs().list.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_signature", [True, False])
+async def test_send_forward_unreadable_send_as_leaves_from_bare(include_signature):
+    service = _mock_gmail_service()
+    service.users().messages().get().execute.return_value = _thread_message(
+        "original", text="Original body"
+    )
+    service.users().settings().sendAs().list().execute.side_effect = HttpError(
+        httplib2.Response({"status": 500}), b"backend error"
+    )
+
+    await _unwrap(send_gmail_message)(
+        service=service,
+        user_google_email="user@example.com",
+        to="recipient@example.com",
+        forward_message_id="original",
+        include_signature=include_signature,
+    )
+
+    assert _sent_or_drafted_from(service, send_gmail_message) == "user@example.com"

@@ -8,13 +8,23 @@ LLMs receive a machine-readable contract instead of a free-form object array.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Annotated, Any, Literal, Optional, Union
+from zoneinfo import available_timezones
 
-from pydantic import BaseModel, ConfigDict, Field, BeforeValidator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    BeforeValidator,
+    field_validator,
+    model_validator,
+)
 
 
 ParagraphBorderEdge = Literal["top", "bottom", "left", "right", "between"]
 TableBorderEdge = Literal["top", "bottom", "left", "right"]
+_IANA_TIME_ZONES = frozenset(available_timezones())
 
 
 def _coerce_json_str_to_list(v: Any) -> Any:
@@ -407,6 +417,113 @@ class InsertPersonOperation(InsertionLocationOperation, SegmentTargetDocOperatio
     )
 
 
+DropdownDefinitionId = Annotated[str, Field(pattern=r"^kix\.[a-zA-Z0-9_-]{2,14}$")]
+DropdownOptionId = Annotated[str, Field(pattern=r"^dropdownItem\.[a-zA-Z0-9_-]{2,14}$")]
+DropdownColor = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
+
+
+class DropdownOption(BaseModel):
+    """A native dropdown choice; only foreground/background colours are supported."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_value: str = Field(min_length=1, max_length=200)
+    option_id: Optional[DropdownOptionId] = None
+    text_color: Optional[DropdownColor] = None
+    background_color: Optional[DropdownColor] = None
+
+
+class CreateDropdownDefinitionOperation(StrictDocOperation):
+    type: Literal["create_dropdown_definition"]
+    title: str = Field(min_length=1, max_length=200)
+    options: list[DropdownOption] = Field(min_length=2, max_length=50)
+    dropdown_definition_id: Optional[DropdownDefinitionId] = Field(
+        default=None,
+        description="Unique within the tab. Omit for a server-generated ID returned in the result.",
+    )
+
+    @model_validator(mode="after")
+    def validate_option_ids(self) -> "CreateDropdownDefinitionOperation":
+        ids = [
+            option.option_id for option in self.options if option.option_id is not None
+        ]
+        if len(ids) != len(set(ids)):
+            raise ValueError("option_id must be unique within a dropdown definition.")
+        return self
+
+
+class InsertDropdownOperation(InsertionLocationOperation, SegmentTargetDocOperation):
+    type: Literal["insert_dropdown"]
+    dropdown_definition_id: DropdownDefinitionId
+    selected_option_id: Optional[DropdownOptionId] = Field(
+        default=None, description="Omit to select the first option in the definition."
+    )
+
+
+class InsertDateOperation(InsertionLocationOperation, SegmentTargetDocOperation):
+    type: Literal["insert_date"]
+    date: str = Field(
+        min_length=1,
+        description="YYYY-MM-DD, or an ISO 8601 timestamp with an offset (displayed in UTC unless timezone is set).",
+    )
+    date_format: Optional[
+        Literal[
+            "DATE_FORMAT_MONTH_DAY_ABBREVIATED",
+            "DATE_FORMAT_MONTH_DAY_FULL",
+            "DATE_FORMAT_MONTH_DAY_YEAR_ABBREVIATED",
+            "DATE_FORMAT_ISO8601",
+        ]
+    ] = Field(
+        default=None,
+        description="Defaults to DATE_FORMAT_MONTH_DAY_YEAR_ABBREVIATED.",
+    )
+    time_format: Optional[
+        Literal[
+            "TIME_FORMAT_DISABLED",
+            "TIME_FORMAT_HOUR_MINUTE",
+            "TIME_FORMAT_HOUR_MINUTE_TIMEZONE",
+        ]
+    ] = Field(default=None, description="Omit to show no time.")
+    timezone: Optional[str] = Field(
+        default=None,
+        description="IANA time zone ID shown on the chip. Requires time_format TIME_FORMAT_HOUR_MINUTE_TIMEZONE.",
+    )
+
+    @field_validator("date")
+    @classmethod
+    def _validate_date(cls, value: str) -> str:
+        """Accept YYYY-MM-DD or an ISO 8601 timestamp that carries a time zone."""
+        try:
+            if len(value) == 10:
+                datetime.strptime(value, "%Y-%m-%d")
+            else:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if "T" not in value or parsed.tzinfo is None:
+                    raise ValueError(value)
+        except ValueError as exc:
+            raise ValueError(
+                "date must be YYYY-MM-DD or an ISO 8601 timestamp with a time zone, "
+                "e.g. 2026-11-03T09:30:00Z"
+            ) from exc
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        """Reject names the IANA time zone database does not know."""
+        if value is not None and value not in _IANA_TIME_ZONES:
+            raise ValueError(f"unknown IANA time zone: {value}")
+        return value
+
+    @model_validator(mode="after")
+    def validate_timezone_format(self) -> "InsertDateOperation":
+        if self.timezone and self.time_format != "TIME_FORMAT_HOUR_MINUTE_TIMEZONE":
+            raise ValueError(
+                "timezone requires time_format TIME_FORMAT_HOUR_MINUTE_TIMEZONE."
+            )
+        return self
+
+
 class InsertDocTabOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -461,6 +578,9 @@ BatchDocOperation = Annotated[
         CreateHeaderFooterOperation,
         InsertImageOperation,
         InsertPersonOperation,
+        InsertDateOperation,
+        CreateDropdownDefinitionOperation,
+        InsertDropdownOperation,
         InsertDocTabOperation,
         DeleteDocTabOperation,
         UpdateDocTabOperation,

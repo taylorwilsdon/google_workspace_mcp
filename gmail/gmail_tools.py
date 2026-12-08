@@ -47,7 +47,7 @@ from core.http_utils import ssrf_safe_stream
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     handle_http_errors,
-    validate_file_path,
+    open_validated_file,
     UserInputError,
     StringList,
     JsonDict,
@@ -69,12 +69,15 @@ from gmail.gmail_helpers import (
     GMAIL_METADATA_HEADERS,
     GMAIL_REQUEST_DELAY,
     GMAIL_SEARCH_HEADER_BATCH_SIZE,
+    PRIORITY_DESCRIPTION,
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
+    MessagePriority,
     _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
     _build_forward_content,
     _build_web_compose_raw,
+    _clean_gmail_snippet,
     _derive_reply_all_recipients,
     _derive_reply_headers,
     _derive_web_bodies,
@@ -93,9 +96,12 @@ from gmail.gmail_helpers import (
     _list_drafts_summary,
     _new_attachment_id,
     _prepare_gmail_message_web,
+    _priority_headers,
     _reject_entity_escaped_html_body,
     _reply_subject,
+    _resolve_reply_quote,
     _retryable_result_ids,
+    _send_as_display_name,
     _send_existing_draft,
     _signature_html_to_text,
     _update_draft_addressing,
@@ -113,6 +119,7 @@ from gmail.gmail_helpers import (
     modify_gmail_thread_labels,
     read_gmail_message_page,
     send_message_once,
+    thread_message_status,
     update_gmail_filter,
 )
 from gmail.gmail_web_mime import TextDirection
@@ -1058,10 +1065,13 @@ async def _fetch_thread_reply_context(
         target_msg = next(
             msg for msg, context in zip(messages, message_contexts) if context is target
         )
-        await fetch_attachment_backed_bodies(service, [target_msg])
+        body_errors = await fetch_attachment_backed_bodies(service, [target_msg])
         bodies = _extract_message_bodies(target_msg.get("payload", {}))
         target["text_body"] = bodies.get("text", "")
         target["html_body"] = bodies.get("html", "")
+        # A part that failed to load is derived from the other one.
+        if body_errors and not (target["text_body"] or target["html_body"]):
+            target["body_error"] = "; ".join(body_errors)
 
     return {
         "messages": eligible_contexts,
@@ -1281,6 +1291,7 @@ def _prepare_gmail_message(
     from_name: Optional[str] = None,
     attachments: Optional[List[Dict[str, str]]] = None,
     plain_body: Optional[str] = None,
+    priority: MessagePriority = "normal",
     direction: TextDirection = "auto",
     prefix_reply_subject: bool = True,
 ) -> tuple[str, Optional[str], int, List[str]]:
@@ -1301,6 +1312,7 @@ def _prepare_gmail_message(
         from_name: Optional sender display name (e.g., "Peter Hartree")
         attachments: Optional list of attachments. Each can have 'path' (file path) OR 'content' (base64) + 'filename'
         plain_body: Explicit text alternative for HTML, preserving a forwarded original.
+        priority: Message priority ('high', 'normal' or 'low').
         direction: Base text direction of the HTML part derived from a plain body.
         prefix_reply_subject: Add 'Re:' to a reply's subject. A draft update passes
             False so a stored subject is written back unchanged.
@@ -1348,6 +1360,9 @@ def _prepare_gmail_message(
     if references:
         message["References"] = references
 
+    for name, value in _priority_headers(priority):
+        message[name] = value
+
     if normalized_format == "html":
         # Include a text/plain fallback so reply drafts and recipients don't
         # depend on clients successfully parsing HTML-only bodies. This is what
@@ -1386,13 +1401,9 @@ def _prepare_gmail_message(
                 if not mime_type:
                     mime_type = "application/octet-stream"
             elif file_path:
-                path_obj = validate_file_path(file_path)
-                if not path_obj.exists():
-                    logger.error(f"File not found: path_len={len(file_path)}")
-                    continue
-
-                with open(path_obj, "rb") as f:
+                with open_validated_file(file_path) as f:
                     file_data = f.read()
+                    path_obj = Path(f.name)
 
                 if not filename:
                     filename = path_obj.name
@@ -1605,10 +1616,12 @@ async def _fetch_search_result_headers(
 
 
 def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
-    """Return a metadata fetch's headers, plus its label IDs under ``Labels`` if any."""
+    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if any."""
     metadata = _extract_headers(message.get("payload") or {}, GMAIL_METADATA_HEADERS)
     if label_ids := message.get("labelIds"):
         metadata["Labels"] = ", ".join(label_ids)
+    if snippet := _clean_gmail_snippet(message.get("snippet")):
+        metadata["Snippet"] = snippet
     return metadata
 
 
@@ -1681,6 +1694,8 @@ def _format_gmail_results_plain(
                 )
                 if headers.get("Labels"):
                     lines.append(f"     Labels: {headers['Labels']}")
+                if headers.get("Snippet"):
+                    lines.append(f"     Snippet: {headers['Snippet']}")
 
         lines.extend(
             [
@@ -1741,14 +1756,14 @@ async def search_gmail_messages(
         page_size (int): The maximum number of messages to return. Defaults to 10.
         page_token (Optional[str]): Token for retrieving the next page of results. Use the next_page_token from a previous response.
         include_headers (bool): If True, also fetch each message's metadata and include
-            Subject, From, Date and label IDs (e.g. DRAFT, SENT) per result. Costs one
-            metadata get per result, grouped into HTTP batches of up to 10, plus retries
-            for transient failures.
+            Subject, From, Date, label IDs (e.g. DRAFT, SENT) and Gmail's short preview
+            text (Snippet) per result. Costs one metadata get per result, grouped into
+            HTTP batches of up to 10, plus retries for transient failures.
             Defaults to False (output unchanged from prior versions).
 
     Returns:
         str: LLM-friendly structured results with Message IDs, Thread IDs, and clickable Gmail web interface URLs for each found message.
-        With include_headers=True, each result also includes Subject, From, Date and Labels.
+        With include_headers=True, each result also includes Subject, From, Date, Labels and Snippet.
         Includes pagination token if more results are available.
     """
     logger.info(
@@ -2690,7 +2705,7 @@ async def send_gmail_message(
     quote_original: Annotated[
         bool,
         Field(
-            description="Whether to include the message being replied to as a quoted original. Only has an effect when thread_id is provided. Defaults to false.",
+            description="Whether to include the message being replied to as a quoted original, as Gmail web does. Only has an effect when thread_id is provided. Defaults to false; pass true on replies whose recipients should see the earlier message.",
         ),
     ] = False,
     reply_all: Annotated[
@@ -2699,6 +2714,9 @@ async def send_gmail_message(
             description="Whether to derive reply-all recipients from the thread: To = the sender being replied to, Cc = the other participants, excluding the authenticated account and from_email. Requires thread_id. Explicit to/cc win; when cc is omitted the sender being replied to is added to the derived Cc if they are not already in To. Defaults to false.",
         ),
     ] = False,
+    priority: Annotated[
+        MessagePriority, Field(description=PRIORITY_DESCRIPTION)
+    ] = "normal",
     draft_id: Annotated[
         Optional[str],
         Field(
@@ -2750,7 +2768,7 @@ async def send_gmail_message(
               - 'mime_type' (optional): MIME type (defaults to 'application/octet-stream')
         cc (Optional[str]): Optional CC email address.
         bcc (Optional[str]): Optional BCC email address.
-        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'.
+        from_name (Optional[str]): Optional sender display name, written to the From header as 'Name <email>'. Defaults to the sender's Gmail Send-As display name, if any.
         from_email (Optional[str]): Optional 'Send As' alias email address. The alias must be
             configured in Gmail settings (Settings > Accounts > Send mail as). If not provided,
             the email will be sent from the authenticated user's primary email address.
@@ -2768,13 +2786,16 @@ async def send_gmail_message(
             Non-benign failures such as quota/rate-limit or API errors raise ToolError and abort
             the send.
         quote_original (bool): Whether to append the message being replied to as a quoted
-            original. Only has an effect when thread_id is provided.
+            original, as Gmail web does. Only has an effect when thread_id is provided.
+            Defaults to False. When the quote cannot be built, the reply still sends and the
+            result says why it was left out.
         reply_all (bool): Whether to derive reply-all recipients from the thread: To = the
             sender being replied to, Cc = the other participants, excluding the authenticated
             account and from_email. Requires thread_id. Explicit to/cc win over the derived
             values; when cc is omitted, the sender being replied to is added to the derived Cc
             unless they are already in To (so an explicit 'to' that redirects the reply still
             keeps them on it).
+        priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
         draft_id (Optional[str]): Send this EXISTING draft instead of composing. Takes
             ONLY draft_id; content/addressing arguments are rejected alongside it.
             Requires the gmail.compose scope.
@@ -2920,17 +2941,13 @@ async def send_gmail_message(
         logger.info(
             f"[send_gmail_message] Forwarding message '{forward_message_id}' for '{user_google_email}'"
         )
-        # An explicit alias is always validated. Otherwise the Send-As
-        # displayName is only looked up when signatures are enabled, so the
-        # settings endpoint stays optional, as on a regular send.
-        if from_email or (include_signature and not from_name):
+        if from_email:
             _, sender_display_name, _ = await _get_send_as_identity_and_signature(
-                service,
-                from_email=from_email or user_google_email,
-                fallback_email=user_google_email,
-                require_match=bool(from_email),
+                service, from_email=from_email, fallback_email=user_google_email
             )
             from_name = from_name or sender_display_name or None
+        elif not from_name:
+            from_name = await _send_as_display_name(service, user_google_email) or None
         return await _forward_gmail_message_impl(
             service=service,
             message_id=forward_message_id,
@@ -2946,6 +2963,7 @@ async def send_gmail_message(
             from_email=from_email,
             user_google_email=user_google_email,
             direction=direction,
+            priority=priority,
         )
 
     if body is None or (not thread_id and not (subject or "").strip()):
@@ -2972,8 +2990,7 @@ async def send_gmail_message(
     )
 
     # The Send-As entry carries both the signature and the displayName Gmail web
-    # renders in the From line. With signatures disabled the settings endpoint
-    # is never touched and From stays the bare address unless from_name is given.
+    # renders in the From line.
     sender_email = from_email or user_google_email
     sender_display_name = signature_html = ""
     if include_signature:
@@ -2987,6 +3004,8 @@ async def send_gmail_message(
             fallback_email=user_google_email,
             require_match=bool(from_email),
         )
+    elif not from_name:
+        sender_display_name = await _send_as_display_name(service, sender_email)
     from_name = from_name or sender_display_name or None
 
     # A reply's headers, recipients and quoted original are all derivable from the
@@ -3039,8 +3058,12 @@ async def send_gmail_message(
         # caller's body, before any signature or quoted original is attached.
         body = html_newlines_to_br(body)
 
-    quote_target = target_reply if quote_original else None
     resolved_attachments = await _resolve_url_attachments(attachments)
+    quote_target, quote_note = (
+        _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
+        if thread_id and quote_original
+        else (None, "")
+    )
     if resolved_attachments:
         if quote_target:
             send_body_content = _build_quoted_reply_body(
@@ -3065,6 +3088,7 @@ async def send_gmail_message(
                 from_email=sender_email,
                 from_name=from_name,
                 attachments=resolved_attachments,
+                priority=priority,
             )
         )
     else:
@@ -3082,6 +3106,7 @@ async def send_gmail_message(
             references=references,
             direction=direction,
             reply_target=quote_target,
+            priority=priority,
         )
         thread_id_final, attached_count, attachment_errors = thread_id, 0, []
 
@@ -3109,8 +3134,8 @@ async def send_gmail_message(
         attachment_info = _format_attachment_result(
             attached_count, requested_attachment_count
         )
-        return f"Email sent{attachment_info}! Message ID: {message_id}"
-    return f"Email sent! Message ID: {message_id}"
+        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}"
+    return f"Email sent! Message ID: {message_id}{quote_note}"
 
 
 # Internal implementation function for testing
@@ -3207,6 +3232,7 @@ async def _forward_gmail_message_impl(
     direction: TextDirection = "auto",
     as_draft: bool = False,
     attachments: Optional[List[Dict[str, Any]]] = None,
+    priority: MessagePriority = "normal",
 ) -> str:
     """Build a forward of an existing Gmail message and send it or save it as a draft.
 
@@ -3262,6 +3288,7 @@ async def _forward_gmail_message_impl(
             from_email=sender_email,
             from_name=from_name,
             attachments=attachments_to_send,
+            priority=priority,
         )
     else:
         raw_message = _prepare_gmail_message_web(
@@ -3273,6 +3300,7 @@ async def _forward_gmail_message_impl(
             bcc=bcc,
             from_email=sender_email,
             from_name=from_name,
+            priority=priority,
         )
         attached_count, attachment_errors = 0, []
     if attachments_to_send and attached_count != len(attachments_to_send):
@@ -3412,7 +3440,7 @@ async def draft_gmail_message(
     quote_original: Annotated[
         bool,
         Field(
-            description="Whether to include the original message as a quoted reply. Only has an effect when thread_id is provided. Defaults to false.",
+            description="Whether to include the original message as a quoted reply, as Gmail web does. Only has an effect when thread_id is provided. Defaults to false; pass true on replies whose recipients should see the earlier message.",
         ),
     ] = False,
     reply_all: Annotated[
@@ -3421,6 +3449,9 @@ async def draft_gmail_message(
             description="Whether to derive reply-all recipients from the thread: To = the sender being replied to, Cc = the other participants, excluding the authenticated account and from_email. Requires thread_id. Explicit to/cc win; when cc is omitted the sender being replied to is added to the derived Cc if they are not already in To. Defaults to false.",
         ),
     ] = False,
+    priority: Annotated[
+        MessagePriority, Field(description=PRIORITY_DESCRIPTION)
+    ] = "normal",
     action: Annotated[
         Literal["create", "update", "delete", "list"],
         Field(
@@ -3495,7 +3526,7 @@ async def draft_gmail_message(
         to (Optional[str]): Optional recipient email address. Can be left empty for drafts.
         cc (Optional[str]): Optional CC email address.
         bcc (Optional[str]): Optional BCC email address.
-        from_name (Optional[str]): Optional sender display name. If provided, the From header will be formatted as 'Name <email>'.
+        from_name (Optional[str]): Optional sender display name, written to the From header as 'Name <email>'. Defaults to the sender's Gmail Send-As display name, if any.
         from_email (Optional[str]): Optional 'Send As' alias email address. The alias must be
             configured in Gmail settings (Settings > Accounts > Send mail as). If not provided,
             the draft uses the account's default Send As address, then the primary or first
@@ -3523,14 +3554,17 @@ async def draft_gmail_message(
             authenticated sender and without a signature.
             Non-benign failures such as quota/rate-limit or API errors raise ToolError and abort
             the draft.
-        quote_original (bool): Whether to include the original message as a quoted reply.
-            Only has an effect when thread_id is provided. When enabled, fetches the
-            original message and appends it below the signature. Defaults to False.
+        quote_original (bool): Whether to include the original message as a quoted reply, as
+            Gmail web does. Only has an effect when thread_id is provided. Defaults to False.
+            When enabled, fetches the original message and appends it below the signature.
+            When the quote cannot be built, the draft is still created and the result says
+            why it was left out.
         reply_all (bool): Whether to derive reply-all recipients from the thread: To = the
             sender being replied to, Cc = the other participants, excluding the authenticated
             account and from_email. Requires thread_id. Explicit to/cc win over the derived
             values; when cc is omitted, the sender being replied to is added to the derived Cc
             unless they are already in To. Not accepted with action='update'.
+        priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
         action (Literal['create', 'update', 'delete', 'list']): Draft lifecycle action,
             default 'create'. 'update' revises draft_id in place, keeping its Draft ID
             and thread. Omitted to/cc/bcc/subject are kept; an update that passes only
@@ -3876,6 +3910,7 @@ async def draft_gmail_message(
             user_google_email=user_google_email,
             direction=direction,
             as_draft=True,
+            priority=priority,
         )
 
     if not is_update and (
@@ -3934,12 +3969,15 @@ async def draft_gmail_message(
                 include_attached_messages=False,
             )
 
-    # Prepare the email message. An explicit alias needs no settings lookup when
-    # its signature is disabled. Otherwise resolve the identity, signature and
-    # Gmail-web From displayName together so Gmail's default sender and its
+    # Prepare the email message. An explicit alias with its signature disabled
+    # needs only its From displayName. Otherwise resolve the identity, signature
+    # and Gmail-web From displayName together so Gmail's default sender and its
     # signature stay aligned.
     if from_email and not include_signature:
-        sender_email, sender_display_name, resolved_signature_html = from_email, "", ""
+        sender_email, resolved_signature_html = from_email, ""
+        sender_display_name = (
+            "" if from_name else await _send_as_display_name(service, from_email)
+        )
     else:
         try:
             (
@@ -4005,10 +4043,14 @@ async def draft_gmail_message(
     if thread_id and not (subject or "").strip() and not is_update:
         subject = _inherit_reply_subject(thread_id, target_reply)
 
-    quote_target = target_reply if quote_original else None
     resolved_attachments = await _resolve_url_attachments(attachments)
     if carried_attachments:
         resolved_attachments = carried_attachments + (resolved_attachments or [])
+    quote_target, quote_note = (
+        _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
+        if thread_id and quote_original
+        else (None, "")
+    )
     if resolved_attachments:
         if quote_target:
             draft_body = _build_quoted_reply_body(
@@ -4033,6 +4075,7 @@ async def draft_gmail_message(
                 from_email=sender_email,
                 from_name=from_name,
                 attachments=resolved_attachments,
+                priority=priority,
                 prefix_reply_subject=prefix_reply_subject,
             )
         )
@@ -4051,6 +4094,7 @@ async def draft_gmail_message(
             references=references,
             direction=direction,
             reply_target=quote_target,
+            priority=priority,
             prefix_reply_subject=prefix_reply_subject,
         )
         attached_count, attachment_errors = 0, []
@@ -4104,7 +4148,7 @@ async def draft_gmail_message(
         f"Draft {verb}{attachment_info}{rebuild_note}! {_format_draft_ids(saved_draft)}. "
         f"To send later: send_gmail_message(draft_id='{saved_draft.get('id')}'). "
         "If this ID stops working the draft was discarded and recreated in the "
-        "Gmail UI; draft_gmail_message(action='list') finds the live one."
+        f"Gmail UI; draft_gmail_message(action='list') finds the live one.{quote_note}"
     )
     if is_update:
         result += _STALE_GMAIL_TAB_WARNING
@@ -4193,7 +4237,7 @@ def _format_thread_content(
         # Add message to content
         content_lines.extend(
             [
-                f"=== Message {i} ===",
+                f"=== Message {i}{thread_message_status(message)} ===",
                 f"From: {sender}",
                 f"Date: {date}",
             ]
