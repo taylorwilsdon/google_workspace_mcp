@@ -3520,6 +3520,86 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
 
 # ---------------------------------------------------------------------------
+# get_drive_shareable_link — Shared Drive sharing status
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_shared_drive_uses_permissions_list(
+    mock_resolve,
+):
+    """files.get() leaves out permissions and shared for Shared Drive items."""
+    from gdrive.drive_tools import get_drive_shareable_link
+
+    mock_resolve.return_value = ("file123", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "id": "file123",
+        "name": "spec.pdf",
+        "mimeType": "application/pdf",
+        "driveId": "0ASharedDriveId",
+        "webViewLink": "https://drive.google.com/file/d/file123/view",
+    }
+    mock_service.permissions().list().execute.return_value = {
+        "permissions": [
+            {"id": "anyoneWithLink", "type": "anyone", "role": "reader"},
+        ]
+    }
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file123",
+    )
+
+    get_kwargs = mock_service.files.return_value.get.call_args.kwargs
+    assert "driveId" in get_kwargs["fields"]
+    list_kwargs = mock_service.permissions.return_value.list.call_args.kwargs
+    assert list_kwargs["fileId"] == "file123"
+    assert list_kwargs["supportsAllDrives"] is True
+
+    assert "Shared: True" in result
+    assert "Current permissions:" in result
+    assert "Anyone with the link" in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_my_drive_uses_inline(mock_resolve):
+    """My Drive files keep the inline permissions with no permissions.list call."""
+    from gdrive.drive_tools import get_drive_shareable_link
+
+    mock_resolve.return_value = ("file456", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "id": "file456",
+        "name": "private.pdf",
+        "mimeType": "application/pdf",
+        "shared": False,
+        "permissions": [
+            {
+                "id": "1",
+                "type": "user",
+                "role": "owner",
+                "emailAddress": "user@example.com",
+            }
+        ],
+        "webViewLink": "https://drive.google.com/file/d/file456/view",
+    }
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file456",
+    )
+
+    mock_service.permissions.return_value.list.return_value.execute.assert_not_called()
+    assert "Shared: False" in result
+    assert "user@example.com" in result
+
+
+# ---------------------------------------------------------------------------
 # search_drive_files - Drive API v2 -> v3 query compat (title -> name)
 # ---------------------------------------------------------------------------
 
