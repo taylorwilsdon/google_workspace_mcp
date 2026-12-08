@@ -72,6 +72,7 @@ async def list_spaces(
     page_size: int = 100,
     space_type: str = "all",  # "all", "room", "dm"
     space_id: Optional[str] = None,
+    page_token: Optional[str] = None,
 ) -> str:
     """
     Lists Google Chat spaces (rooms and direct messages) accessible to the user,
@@ -81,11 +82,15 @@ async def list_spaces(
         space_id: Space (spaces/X or a bare ID X) whose members to list instead
             of spaces, up to page_size: people, apps and groups with role and
             invite state.
+        page_token: Token for the next page of spaces, taken from a previous
+            response. Keep all other arguments unchanged. Not used with space_id.
 
     Returns:
         str: A formatted list of Google Chat spaces, or of the members of space_id.
+            When more spaces remain, a "Next page token" line is appended.
     """
     space_id = _none_if_blank(space_id)
+    page_token = _none_if_blank(page_token)
     if space_id is not None:
         space_id = _normalize_space_resource_name(space_id)
         logger.info(f"[list_spaces] Members of {space_id}")
@@ -105,13 +110,23 @@ async def list_spaces(
     request_params = {"pageSize": page_size}
     if filter_param:
         request_params["filter"] = filter_param
+    if page_token:
+        request_params["pageToken"] = page_token
 
     response = await asyncio.to_thread(
         chat_service.spaces().list(**request_params).execute
     )
 
     spaces = response.get("spaces", [])
+    next_page_token = response.get("nextPageToken")
     if not spaces:
+        if next_page_token:
+            return (
+                f"No Chat spaces on this page for type '{space_type}', "
+                f"and more pages remain.\nNext page token: {next_page_token}"
+            )
+        if page_token:
+            return f"No more Chat spaces for type '{space_type}'."
         return f"No Chat spaces found for type '{space_type}'."
 
     space_labels = await _name_spaces(
@@ -124,6 +139,8 @@ async def list_spaces(
         space_type_actual = space.get("spaceType", "UNKNOWN")
         output.append(f"- {space_name} (ID: {space_id}, Type: {space_type_actual})")
 
+    if next_page_token:
+        output.append(f"Next page token: {next_page_token}")
     return "\n".join(output)
 
 
