@@ -3566,6 +3566,41 @@ async def test_get_drive_shareable_link_shared_drive_uses_permissions_list(
 
 @pytest.mark.asyncio
 @patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_shared_drive_keeps_links_without_permission_access(
+    mock_resolve,
+):
+    """A caller who can't list a Shared Drive file's permissions still gets its links."""
+    from types import SimpleNamespace
+
+    from googleapiclient.errors import HttpError
+
+    from gdrive.drive_tools import get_drive_shareable_link
+
+    mock_resolve.return_value = ("file123", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "id": "file123",
+        "name": "spec.pdf",
+        "mimeType": "application/pdf",
+        "driveId": "0ASharedDriveId",
+        "webViewLink": "https://drive.google.com/file/d/file123/view",
+    }
+    mock_service.permissions().list().execute.side_effect = HttpError(
+        SimpleNamespace(status=403, reason="Forbidden"), b"{}"
+    )
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file123",
+    )
+
+    assert "https://drive.google.com/file/d/file123/view" in result
+    assert "Current permissions:" not in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
 async def test_get_drive_shareable_link_my_drive_uses_inline(mock_resolve):
     """My Drive files keep the inline permissions with no permissions.list call."""
     from gdrive.drive_tools import get_drive_shareable_link

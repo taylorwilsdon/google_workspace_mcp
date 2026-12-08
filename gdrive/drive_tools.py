@@ -2455,7 +2455,13 @@ async def get_drive_shareable_link(
     permissions = file_metadata.get("permissions", [])
     # Shared Drive items omit inline permissions and `shared` on files.get().
     if file_metadata.get("driveId"):
-        permissions = await asyncio.to_thread(list_all_permissions, service, file_id)
+        try:
+            permissions = await asyncio.to_thread(
+                list_all_permissions, service, file_id
+            )
+        except HttpError as e:
+            # Readers often can't list permissions; the links still apply.
+            logger.info("Could not list permissions for %s: %s", file_id, e)
 
     output_parts = [
         f"File: {file_metadata.get('name', 'Unknown')}",
