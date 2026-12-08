@@ -29,6 +29,7 @@ from gdrive.drive_helpers import (
     resolve_drive_item,
 )
 from gdrive.drive_tools import (
+    check_drive_file_public_access,
     create_drive_file,
     get_drive_file_permissions,
     import_to_google_doc,
@@ -3471,7 +3472,6 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
     public-access check must request driveId and fall back to permissions.list()
     to detect the 'anyone with link' grant.
     """
-    from gdrive.drive_tools import check_drive_file_public_access
 
     mock_resolve.return_value = ("file123", {})
     mock_service = Mock()
@@ -3521,9 +3521,7 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
 @pytest.mark.asyncio
 async def test_check_drive_file_public_access_skips_trashed_files():
-    """Trashed files must not be matched by name, as in the other Drive listings."""
-    from gdrive.drive_tools import check_drive_file_public_access
-
+    """The name lookup excludes trashed files."""
     mock_service = Mock()
     mock_service.files().list().execute.return_value = {"files": []}
 
