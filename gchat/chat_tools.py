@@ -90,6 +90,7 @@ async def list_spaces(
             When more spaces remain, a "Next page token" line is appended.
     """
     space_id = _none_if_blank(space_id)
+    page_token = _none_if_blank(page_token)
     if space_id is not None:
         space_id = _normalize_space_resource_name(space_id)
         logger.info(f"[list_spaces] Members of {space_id}")

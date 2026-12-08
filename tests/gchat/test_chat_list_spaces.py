@@ -100,6 +100,17 @@ async def test_list_spaces_sends_the_page_token() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("page_token", ["null", "None", "  "])
+async def test_list_spaces_treats_null_or_blank_page_token_as_first_page(
+    page_token: str,
+) -> None:
+    output, request = await _list_spaces_page({"spaces": []}, page_token=page_token)
+
+    assert "pageToken" not in request
+    assert output == "No Chat spaces found for type 'all'."
+
+
+@pytest.mark.asyncio
 async def test_list_spaces_last_page_has_no_next_page_token() -> None:
     output, _ = await _list_spaces_page(
         {
