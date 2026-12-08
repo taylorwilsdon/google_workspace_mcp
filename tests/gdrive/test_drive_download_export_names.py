@@ -1,10 +1,7 @@
-"""Tests that get_drive_file_download_url keeps the full title of exported files.
-
-Google-native files have no extension in their name, so a dot in the title is
-part of the title and must survive the export (as it does for Drawings).
-"""
+"""Tests that get_drive_file_download_url keeps the full title of exported files."""
 
 import base64
+from typing import Any, BinaryIO, Callable, Optional
 from unittest.mock import Mock, patch
 
 import pytest
@@ -20,7 +17,7 @@ PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentatio
 PDF = "application/pdf"
 
 
-def _unwrap(tool):
+def _unwrap(tool: Any) -> Callable[..., Any]:
     fn = tool.fn if hasattr(tool, "fn") else tool
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
@@ -28,17 +25,19 @@ def _unwrap(tool):
 
 
 class _FakeDownloader:
-    def __init__(self, fh, request, chunksize=None):
+    def __init__(
+        self, fh: BinaryIO, request: object, chunksize: Optional[int] = None
+    ) -> None:
         self._fh = fh
 
-    def next_chunk(self):
+    def next_chunk(self) -> tuple[None, bool]:
         self._fh.write(b"exported-bytes")
         return None, True
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "google_mime, name, export_format, mime_type, filename",
+    "google_mime, name, export_format, mime_type, uri_name",
     [
         (DOC, "Plan.v1.2", None, PDF, "Plan.v1.2.pdf"),
         (DOC, "Plan.v1.2", "docx", DOCX, "Plan.v1.2.docx"),
@@ -48,11 +47,16 @@ class _FakeDownloader:
         (SLIDES, "Deck.v2", None, PDF, "Deck.v2.pdf"),
         (SLIDES, "Deck.v2", "pptx", PPTX, "Deck.v2.pptx"),
         (DOC, "Notes.pdf", "pdf", PDF, "Notes.pdf"),
+        (DOC, "Q1/Q2", None, PDF, "Q1%2FQ2.pdf"),
     ],
 )
 async def test_download_url_keeps_dotted_title(
-    google_mime, name, export_format, mime_type, filename
-):
+    google_mime: str,
+    name: str,
+    export_format: Optional[str],
+    mime_type: str,
+    uri_name: str,
+) -> None:
     mock_service = Mock()
     mock_service.files().export_media.return_value = "req"
     metadata = {
@@ -82,5 +86,5 @@ async def test_download_url_keeps_dotted_title(
         fileId="file123", mimeType=mime_type
     )
     _, resource = result.content
-    assert resource.resource.uri == f"gdrive://file123/{filename}"
+    assert resource.resource.uri == f"gdrive://file123/{uri_name}"
     assert base64.b64decode(resource.resource.blob) == b"exported-bytes"
