@@ -17,6 +17,8 @@ from auth.scopes import (
     BASE_SCOPES,
     CALENDAR_READONLY_SCOPE,
     CALENDAR_SCOPE,
+    CHAT_READONLY_SCOPE,
+    CHAT_SPACES_READONLY_SCOPE,
     CONTACTS_READONLY_SCOPE,
     CONTACTS_SCOPE,
     DRIVE_FILE_SCOPE,
@@ -156,6 +158,21 @@ class TestChatScopes:
         assert has_required_scopes(
             get_scopes_for_tools(["chat"]), tool._required_google_scopes
         )
+
+    @pytest.mark.parametrize(
+        "tool",
+        [get_messages, search_messages],
+        ids=lambda tool: tool.__name__,
+    )
+    def test_chat_read_tools_request_spaces_readonly(self, tool):
+        """get_messages and search_messages call spaces().get() / spaces().list().
+
+        They must request chat.spaces.readonly in addition to chat.messages.readonly,
+        or service-account (DWD) tokens are minted without the scope the API calls
+        require, and every call fails with ACCESS_TOKEN_SCOPE_INSUFFICIENT.
+        """
+        assert CHAT_READONLY_SCOPE in tool._required_google_scopes
+        assert CHAT_SPACES_READONLY_SCOPE in tool._required_google_scopes
 
 
 class TestHasRequiredScopes:
