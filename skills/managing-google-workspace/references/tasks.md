@@ -92,4 +92,6 @@ Create, update, delete, or move a task.
 
 **Due dates**: The `due` field uses RFC 3339 format (e.g. `2026-03-20T00:00:00Z`). Google Tasks only stores the date portion, so the time component is ignored.
 
+**Repeating tasks**: The Tasks API has no recurrence field, so a task's repeat schedule can be neither read nor set. For something that repeats, create a recurring Calendar event with `manage_event` and `recurrence` instead.
+
 **Subtasks**: Pass the `parent` parameter when creating or moving a task to nest it under another task as a subtask.
