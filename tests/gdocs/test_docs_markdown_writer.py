@@ -2,6 +2,8 @@
 
 import pathlib
 
+import pytest
+
 from gdocs.docs_markdown_writer import (
     build_markdown_insert_requests,
     markdown_to_docs_requests,
@@ -645,11 +647,11 @@ def test_empty_lists_and_blockquotes_emit_no_zero_length_ranges() -> None:
     """Empty lists/blockquotes must not emit invalid startIndex == endIndex ranges."""
     for md in (
         ">",
-        "> # Heading",
-        "> ```\n> code\n> ```",
+        "> ---",
+        "> ```\n> ```",
         "-",
         "1.",
-        "- ```\n  code\n  ```",
+        "- ```\n  ```",
     ):
         assert markdown_to_docs_requests(md) == [], md
 
@@ -681,3 +683,172 @@ def test_build_markdown_insert_requests_treats_empty_block_as_noop() -> None:
         build_markdown_insert_requests("-", 10, split_paragraph=True, drop_bullet=True)
         == []
     )
+
+
+def _replay(requests: list[dict]) -> list[tuple[bool, str]]:
+    """Apply text and bullet requests as Docs documents them.
+
+    Returns (has bullet, text) for each paragraph. Tabs that lead a paragraph
+    when bullets are created are removed, which shifts every later index.
+    """
+    units: list[str] = ["\n"]  # UTF-16 code units; index 1 is units[0]
+    bullets: list[bool] = [False]  # one per paragraph
+
+    def paragraphs(rng: dict) -> range:
+        start, end = rng["startIndex"] - 1, rng["endIndex"] - 1
+        assert 0 <= start < end <= len(units), rng
+        return range(units[:start].count("\n"), units[: end - 1].count("\n") + 1)
+
+    for request in requests:
+        kind, body = next(iter(request.items()))
+        if kind == "insertText":
+            at = body["location"]["index"] - 1
+            assert 0 <= at < len(units), body
+            data = body["text"].encode("utf-16-le")
+            new = [
+                data[i : i + 2].decode("utf-16-le", "surrogatepass")
+                for i in range(0, len(data), 2)
+            ]
+            para = units[:at].count("\n")
+            bullets[para:para] = [bullets[para]] * new.count("\n")
+            units[at:at] = new
+            continue
+        touched = paragraphs(body["range"])
+        if kind == "deleteParagraphBullets":
+            bullets[touched.start : touched.stop] = [False] * len(touched)
+        elif kind == "createParagraphBullets":
+            bullets[touched.start : touched.stop] = [True] * len(touched)
+            lines = "".join(units).split("\n")
+            for para in touched:
+                lines[para] = lines[para].lstrip("\t")
+            units = list("\n".join(lines))
+
+    text = "".join(units).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    return list(zip(bullets, text.split("\n")[:-1], strict=True))[:-1]
+
+
+def _styled_text(requests: list[dict], field: str) -> list[str]:
+    """Return the text each updateTextStyle for ``field`` covers.
+
+    Reads ranges against the final text, so use ASCII input in which no style
+    is followed by an insert before it.
+    """
+    text = "".join(line + "\n" for _, line in _replay(requests))
+    return [
+        text[style["range"]["startIndex"] - 1 : style["range"]["endIndex"] - 1]
+        for style in (r.get("updateTextStyle") for r in requests)
+        if style and style["fields"] == field
+    ]
+
+
+def test_list_item_keeps_code_block_without_restarting_numbers() -> None:
+    requests = markdown_to_docs_requests(
+        "1. Install:\n\n   ```bash\n   pip install x\n\n   x --version\n   ```\n\n2. Restart"
+    )
+    assert _replay(requests) == [
+        (True, "Install:"),
+        (False, "pip install x"),
+        (False, ""),
+        (False, "x --version"),
+        (True, "Restart"),
+    ]
+    # A second createParagraphBullets after the code would start a new list at 1.
+    assert sum("createParagraphBullets" in r for r in requests) == 1
+    assert _styled_text(requests, "weightedFontFamily") == [
+        "pip install x\n\nx --version"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("- a\n\n  b\n\n  c\n- d", [(1, "a"), (0, "b"), (0, "c"), (1, "d")]),
+        ("- a\n\n  > q\n- d", [(1, "a"), (0, "q"), (1, "d")]),
+        ("- a\n\n  ## h\n- d", [(1, "a"), (0, "h"), (1, "d")]),
+        ("- a\n\n      code\n- d", [(1, "a"), (0, "code"), (1, "d")]),
+        ("- > q\n  >\n  > r\n- d", [(1, "q"), (0, "r"), (1, "d")]),
+        ("- ```\n  x\n  y\n  ```\n- d", [(1, "x"), (0, "y"), (1, "d")]),
+        (
+            "- a\n  - b\n    - c\n\n      p\n\n    q\n\n  r\n- d",
+            [(1, "a"), (1, "b"), (1, "c"), (0, "p"), (0, "q"), (0, "r"), (1, "d")],
+        ),
+        ("- a\n  -\n\n  p\n- d", [(1, "a"), (0, "p"), (1, "d")]),
+        (
+            "- a\n\n  | H |\n  |---|\n  | c |\n\n  p",
+            [(1, "a"), (1, "H"), (1, "c"), (0, "p")],
+        ),
+    ],
+)
+def test_list_item_bullets_only_its_first_line(
+    markdown: str, expected: list[tuple[int, str]]
+) -> None:
+    assert _replay(markdown_to_docs_requests(markdown)) == expected
+
+
+def test_code_in_list_item_keeps_leading_tabs_and_later_indexes() -> None:
+    """createParagraphBullets eats leading tabs, so code must get them back."""
+    requests = markdown_to_docs_requests(
+        "- 빌드 😀:\n\n  ```make\n  all:\n  \t\tcc 한글 😀\n  \trm x\n  ```\n\n"
+        "  `\tz` then **bold**\n\n- ```\n  \tfirst\n  ```\n\nAfter `it`"
+    )
+    assert _replay(requests) == [
+        (True, "빌드 😀:"),
+        (False, "all:"),
+        (False, "\t\tcc 한글 😀"),
+        (False, "\trm x"),
+        (False, "\tz then bold"),
+        (True, "\tfirst"),
+        (False, "After it"),
+    ]
+
+
+def test_styles_after_restored_tabs_cover_the_right_text() -> None:
+    requests = markdown_to_docs_requests(
+        "- a\n\n  ```\n  \tone\n  \t\ttwo\n  ```\n\nthen **bold**"
+    )
+    assert _styled_text(requests, "weightedFontFamily") == ["\tone\n\t\ttwo"]
+    assert _styled_text(requests, "bold") == ["bold"]
+    gap = requests[-1]["updateParagraphStyle"]["range"]
+    assert gap["endIndex"] == 1 + len("a\n\tone\n\t\ttwo\nthen bold\n")
+
+
+def test_blockquote_keeps_code_and_headings_inside_its_indent() -> None:
+    requests = markdown_to_docs_requests(
+        "> # Check\n>\n> ```\n> \tx --version\n> ```\n>\n>     indented\n>\n> done"
+    )
+    text = "Check\n\tx --version\nindented\ndone\n"
+    assert _replay(requests) == [(False, line) for line in text.splitlines()]
+    assert _styled_text(requests, "weightedFontFamily") == [
+        "\tx --version",
+        "indented",
+    ]
+    quote = next(
+        r["updateParagraphStyle"]
+        for r in requests
+        if "indentStart" in r.get("updateParagraphStyle", {}).get("paragraphStyle", {})
+    )
+    assert quote["range"] == {"startIndex": 1, "endIndex": 1 + len(text)}
+
+
+def test_nested_list_blocks_thread_tab_id_through_all_requests() -> None:
+    requests = markdown_to_docs_requests(
+        "- a\n\n  ```\n  \tcode\n  ```", tab_id="t.1", start_index=7
+    )
+    assert any("deleteParagraphBullets" in r for r in requests)
+    for request in requests:
+        body = next(iter(request.values()))
+        assert (body.get("range") or body["location"])["tabId"] == "t.1", request
+
+
+@pytest.mark.parametrize(
+    "markdown", ["- a\n\n  ```\n  {}x\n  ```", "> ```\n> {}x\n> ```"]
+)
+@pytest.mark.parametrize("stripped", ["\x1b", "\ue0b0"])
+def test_characters_docs_strips_do_not_shift_later_indexes(
+    markdown: str, stripped: str
+) -> None:
+    """insertText drops these characters, so they must not advance the cursor."""
+    dirty, clean = (markdown.format(char) + "\n\nAfter" for char in (stripped, ""))
+    requests = markdown_to_docs_requests(dirty)
+    assert requests == markdown_to_docs_requests(clean)
+    assert [text for _, text in _replay(requests)][-2:] == ["x", "After"]
