@@ -5,6 +5,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -29,7 +31,7 @@ def _listener(port: int = 0, host: str = "127.0.0.1") -> socket.socket:
 
 
 @pytest.fixture
-def ipv6_listener():
+def ipv6_listener() -> Iterator[socket.socket]:
     try:
         listener = _listener(host="::1")
     except OSError:
@@ -100,7 +102,7 @@ def test_unused_port_is_free():
 
 
 @pytest.mark.parametrize("host", ["::", "::1"])
-def test_unused_ipv6_port_is_free(host, ipv6_listener):
+def test_unused_ipv6_port_is_free(host: str, ipv6_listener: socket.socket) -> None:
     port = ipv6_listener.getsockname()[1]
     ipv6_listener.close()
 
@@ -108,7 +110,9 @@ def test_unused_ipv6_port_is_free(host, ipv6_listener):
 
 
 @pytest.mark.parametrize("host", ["::", "::1"])
-def test_ipv6_listener_conflict_has_bracketed_address(host, ipv6_listener):
+def test_ipv6_listener_conflict_has_bracketed_address(
+    host: str, ipv6_listener: socket.socket
+) -> None:
     port = ipv6_listener.getsockname()[1]
 
     assert main._http_port_conflict(host, port) == (
@@ -116,7 +120,10 @@ def test_ipv6_listener_conflict_has_bracketed_address(host, ipv6_listener):
     )
 
 
-def test_ipv6_wildcard_probe_ignores_ipv4_listener(ipv6_listener):
+def test_ipv6_wildcard_probe_ignores_ipv4_listener(
+    ipv6_listener: socket.socket,
+) -> None:
+    ipv6_listener.close()
     with _listener(host="0.0.0.0") as ipv4_listener:
         port = ipv4_listener.getsockname()[1]
 
@@ -148,7 +155,9 @@ def _start_server(tmp_path, *args: str, **env: str) -> subprocess.CompletedProce
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
-def test_streamable_http_port_conflict_is_logged_at_error(tmp_path, host, request):
+def test_streamable_http_port_conflict_is_logged_at_error(
+    tmp_path: Path, host: str, request: pytest.FixtureRequest
+) -> None:
     srv = request.getfixturevalue("ipv6_listener") if host == "::1" else _listener()
     with srv:
         port = srv.getsockname()[1]
