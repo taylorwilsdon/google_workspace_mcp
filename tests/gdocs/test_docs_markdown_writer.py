@@ -1,6 +1,7 @@
 """Unit tests for gdocs.docs_markdown_writer."""
 
 import pathlib
+import re
 
 import pytest
 
@@ -688,8 +689,9 @@ def test_build_markdown_insert_requests_treats_empty_block_as_noop() -> None:
 def _replay(requests: list[dict]) -> list[tuple[bool, str]]:
     """Apply text and bullet requests as Docs documents them.
 
-    Returns (has bullet, text) for each paragraph. Tabs that lead a paragraph
-    when bullets are created are removed, which shifts every later index.
+    Returns (has bullet, text) for each paragraph. insertText drops some
+    characters, and creating bullets removes the tabs that lead a paragraph;
+    both shift every later index.
     """
     units: list[str] = ["\n"]  # UTF-16 code units; index 1 is units[0]
     bullets: list[bool] = [False]  # one per paragraph
@@ -704,7 +706,8 @@ def _replay(requests: list[dict]) -> list[tuple[bool, str]]:
         if kind == "insertText":
             at = body["location"]["index"] - 1
             assert 0 <= at < len(units), body
-            data = body["text"].encode("utf-16-le")
+            text = re.sub(r"[\x00-\x08\x0c-\x1f\ue000-\uf8ff]", "", body["text"])
+            data = text.encode("utf-16-le")
             new = [
                 data[i : i + 2].decode("utf-16-le", "surrogatepass")
                 for i in range(0, len(data), 2)
@@ -852,3 +855,25 @@ def test_characters_docs_strips_do_not_shift_later_indexes(
     requests = markdown_to_docs_requests(dirty)
     assert requests == markdown_to_docs_requests(clean)
     assert [text for _, text in _replay(requests)][-2:] == ["x", "After"]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("&#xE000;x", [(0, "x")]),
+        ("a&#13;&#12;b", [(0, "ab")]),
+        ("# &#xE000;**x**", [(0, "x")]),
+        ("- a &#xE000;", [(1, "a ")]),
+        ("- a\n\n  &#xE000;", [(1, "a"), (0, "")]),
+        ("> &#xE000;[x](http://e)", [(0, "x")]),
+        ("- `\tx`", [(1, "\tx")]),
+        ("- &#9;**x**  \n  &#9;y", [(1, "\tx"), (1, "\ty")]),
+        ("- > `\tx`\n\n  p", [(1, "\tx"), (0, "p")]),
+        ("- | `\tx` |\n  |---|\n  | &#9;y |", [(1, "\tx"), (1, "\ty")]),
+    ],
+)
+def test_decoded_entities_and_leading_tabs_keep_later_indexes(
+    markdown: str, expected: list[tuple[int, str]]
+) -> None:
+    requests = markdown_to_docs_requests(markdown + "\n\nAfter")
+    assert _replay(requests) == [*expected, (0, "After")]

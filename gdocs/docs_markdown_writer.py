@@ -20,6 +20,7 @@ import re
 from typing import Optional
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from gdocs.docs_helpers import (
     create_delete_bullet_list_request,
@@ -32,8 +33,8 @@ _BLOCK_GAP = {"spaceBelow": {"magnitude": 12, "unit": "PT"}}
 _DOCS_MAX_TABLE_ROWS = 1000
 _DOCS_MAX_TABLE_COLS = 20
 _LEADING_TABS = re.compile(r"^\t+", re.MULTILINE)
-# Characters insertText drops. NUL and CR are left for markdown-it to replace.
-_DOCS_STRIPPED_CHARS = re.compile(r"[\x01-\x08\x0c\x0e-\x1f\ue000-\uf8ff]")
+# Characters insertText drops, which would shift every index after them.
+_DOCS_STRIPPED_CHARS = re.compile(r"[\x00-\x08\x0c-\x1f\ue000-\uf8ff]")
 
 
 def markdown_to_docs_requests(
@@ -51,13 +52,15 @@ def markdown_to_docs_requests(
     Returns:
         Ordered list of request dicts. Empty list for empty input.
     """
-    # Docs would drop these on insert and shift every index after them.
-    markdown_text = _DOCS_STRIPPED_CHARS.sub("", markdown_text)
     if not markdown_text.strip():
         return []
 
     md = MarkdownIt("commonmark").enable("table")
     tokens = md.parse(markdown_text)
+    # Filter after parsing, which is when entities such as &#xE000; are decoded.
+    for tok in tokens:
+        for part in (tok, *(tok.children or [])):
+            part.content = _DOCS_STRIPPED_CHARS.sub("", part.content)
 
     requests: list[dict] = []
     _emit_requests(tokens, requests, tab_id, start_index)
@@ -124,30 +127,36 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                 j += 1
             # Iterate items between i and j
             open_items: list[bool] = []  # for each open item, whether it has a bullet
-            # (start, text, styles, has_bullet) of blocks to finish after bullets
-            nested_blocks: list[tuple[int, str, list[dict], bool]] = []
+            # (start, text, styles, bullet_lines) of blocks to finish after bullets
+            unfinished: list[tuple[int, str, list[dict], int]] = []
             k = i + 1
             while k < j:
                 item = tokens[k]
+                blocks: list[tuple[str, list[dict], int]] = []
                 if item.type == "list_item_open":
                     open_items.append(False)
                 elif item.type == "list_item_close":
                     open_items.pop()
                 elif item.type == "table_open":
                     row_cells, k = _collect_table_cells(tokens, k)
-                    _emit_table_rows_as_text(row_cells, requests, cursor, tab_id)
-                    open_items = [True] * len(open_items)
+                    rows = _table_rows_as_text(row_cells, tab_id)
+                    blocks = [(row, [], row.count("\n")) for row in rows]
                 else:
                     text, styles = _render_nested_block(item, cursor[0], tab_id)
-                    if text:
-                        has_bullet = open_items[-1]
-                        if has_bullet or item.type != "inline":
-                            nested_blocks.append((cursor[0], text, styles, has_bullet))
-                            text, styles = _LEADING_TABS.sub("", text), []
-                        requests.append(_build_insert_text(cursor[0], text, tab_id))
-                        cursor[0] += _utf16_len(text)
-                        requests.extend(styles)
-                        open_items = [True] * len(open_items)
+                    if text and open_items[-1]:
+                        blocks = [(text, styles, 0)]
+                    elif text:
+                        # An item that starts with code has one bullet, not one per line.
+                        bullet_lines = text.count("\n") if item.type == "inline" else 1
+                        blocks = [(text, styles, bullet_lines)]
+                for text, styles, bullet_lines in blocks:
+                    if bullet_lines < text.count("\n") or _LEADING_TABS.search(text):
+                        unfinished.append((cursor[0], text, styles, bullet_lines))
+                        text, styles = _LEADING_TABS.sub("", text), []
+                    requests.append(_build_insert_text(cursor[0], text, tab_id))
+                    cursor[0] += _utf16_len(text)
+                    requests.extend(styles)
+                    open_items = [True] * len(open_items)
                 k += 1
             list_end = cursor[0]
             if list_end > list_start:
@@ -167,8 +176,8 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                     }
                 )
                 # Last to first, so the start of each earlier block still holds.
-                for block in reversed(nested_blocks):
-                    cursor[0] += _finish_nested_list_block(requests, *block, tab_id)
+                for block in reversed(unfinished):
+                    cursor[0] += _finish_list_block(requests, *block, tab_id)
                 _append_block_gap(requests, list_start, cursor[0], tab_id)
             i = j + 1
             continue
@@ -267,7 +276,7 @@ def _emit_requests(tokens, requests, tab_id, start_index):
 
 
 def _render_nested_block(
-    tok, base_index: int, tab_id: Optional[str]
+    tok: Token, base_index: int, tab_id: Optional[str]
 ) -> tuple[str, list[dict]]:
     """Return newline-ended text and styles for a token inside a list or blockquote.
 
@@ -287,20 +296,20 @@ def _render_nested_block(
     return text, styles
 
 
-def _finish_nested_list_block(
+def _finish_list_block(
     requests: list[dict],
     start: int,
     text: str,
     styles: list[dict],
-    has_bullet: bool,
+    bullet_lines: int,
     tab_id: Optional[str],
 ) -> int:
-    """Finish a block inside a list item once the list has its bullets.
+    """Finish a block inside a list once the list has its bullets.
 
-    Bullets are created once for the whole list and then removed from these
-    lines: a separate createParagraphBullets after them would start a new list
-    and restart its numbers. If the item has no bullet yet (it starts with
-    code), the first line keeps one.
+    Bullets are created once for the whole list and then removed from all but
+    the first ``bullet_lines`` lines of the block: a separate
+    createParagraphBullets after them would start a new list and restart its
+    numbers.
 
     createParagraphBullets also deletes the tabs that lead a paragraph, so
     ``text`` was inserted without them and gets them back here. Returns how
@@ -315,7 +324,7 @@ def _finish_nested_list_block(
             tabs = line[: len(line) - len(body)]
             tab_inserts.append(_build_insert_text(index, tabs, tab_id))
         index += _utf16_len(body) + 1
-        if number == 0 and not has_bullet:
+        if number < bullet_lines:
             unbulleted_start = index
     if index > unbulleted_start:
         requests.append(
@@ -339,11 +348,20 @@ def _collect_table_cells(tokens, start):
     return rows, k
 
 
+def _table_rows_as_text(
+    row_cells: list[list[list[Token]]], tab_id: Optional[str]
+) -> list[str]:
+    """Return each table row as one plain-text line with cells joined by ' | '."""
+    return [
+        " | ".join(_render_inline_with_styles(cell, 0, tab_id)[0] for cell in row)
+        + "\n"
+        for row in row_cells
+    ]
+
+
 def _emit_table_rows_as_text(row_cells, requests, cursor, tab_id):
     """Emit each table row as one plain-text paragraph with cells joined by ' | '."""
-    for row in row_cells:
-        cells = (_render_inline_with_styles(cell, 0, tab_id)[0] for cell in row)
-        line = " | ".join(cells) + "\n"
+    for line in _table_rows_as_text(row_cells, tab_id):
         requests.append(_build_insert_text(cursor[0], line, tab_id))
         cursor[0] += _utf16_len(line)
 
