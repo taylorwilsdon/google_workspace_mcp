@@ -14,6 +14,8 @@ fails here.
 
 import os
 import sys
+from collections.abc import Awaitable, Callable
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -96,6 +98,9 @@ async def _single_basic(item):
         detailed=False,
     )
 
+
+# A detailed-output reader: the item it formats in, the rendered text out.
+DetailReader = Callable[[dict[str, Any]], Awaitable[str]]
 
 # Every test runs through both formatters. Their disagreement was the bug.
 both_branches = pytest.mark.parametrize(
@@ -257,23 +262,148 @@ PRIVATE_EVENT_WITH_REMINDER = {
 @pytest.mark.parametrize(
     "line",
     [
-        'Reminders: [{"method": "popup", "minutes": 6600}]',
+        "Reminders: popup 6600 min before",
         "Visibility: private",
         "Transparency: transparent",
     ],
 )
 async def test_detailed_output_emits_reminders_visibility_transparency(detail, line):
-    """manage_event sets these three, so get_events must be able to confirm them."""
-    assert line in await detail(PRIVATE_EVENT_WITH_REMINDER)
+    """manage_event sets these three, so get_events must be able to confirm them.
+
+    6600 minutes stays in minutes. Other durations in this module are reported
+    the same way, and converting them to hours or days would drop the exact lead time.
+    """
+    result = await detail(PRIVATE_EVENT_WITH_REMINDER)
+    assert line in result
+    assert '"method"' not in result
+    assert '"minutes"' not in result
 
 
 @pytest.mark.asyncio
 @both_branches
-async def test_disabled_reminders_render_as_empty_list(detail):
-    """useDefault=False without overrides means no reminders at all, not defaults."""
-    result = await detail({**ORDINARY_MEETING, "reminders": {"useDefault": False}})
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        None,
+        [],
+    ],
+)
+async def test_disabled_reminders_render_as_none(detail: DetailReader, overrides: list[dict[str, Any]] | None) -> None:
+    """useDefault=False with no overrides means no reminders, not defaults."""
+    reminders = {"useDefault": False}
+    if overrides is not None:
+        reminders["overrides"] = overrides
+    result = await detail({**ORDINARY_MEETING, "reminders": reminders})
 
-    assert "Reminders: []" in result
+    assert "Reminders: none" in result
+    assert "Reminders: []" not in result
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_multiple_reminder_overrides_render_as_prose(detail: DetailReader) -> None:
+    """Several overrides stay one prose line, in API order, with no JSON."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {
+                "useDefault": False,
+                "overrides": [
+                    {"method": "popup", "minutes": 10},
+                    {"method": "email", "minutes": 30},
+                ],
+            },
+        }
+    )
+
+    assert "Reminders: popup 10 min before, email 30 min before" in result
+    assert "{" not in result.split("Reminders:", 1)[1].split("\n", 1)[0]
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_zero_minute_reminder_renders_as_prose(detail: DetailReader) -> None:
+    """A reminder at event start is prose, including the minutes: 0 case."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {
+                "useDefault": False,
+                "overrides": [{"method": "popup", "minutes": 0}],
+            },
+        }
+    )
+
+    assert "Reminders: popup 0 min before" in result
+    assert "{" not in result.split("Reminders:", 1)[1].split("\n", 1)[0]
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_unusable_reminder_overrides_do_not_leak_json(detail: DetailReader) -> None:
+    """Only method-plus-integer-minutes overrides are shown; the rest are skipped."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {
+                "useDefault": False,
+                "overrides": [
+                    {"method": "popup", "minutes": True},
+                    {"method": "popup"},
+                    "popup",
+                    {"method": " email ", "minutes": 30, "extra": {"nested": True}},
+                ],
+            },
+        }
+    )
+
+    assert "Reminders: email 30 min before" in result
+    assert "{" not in result.split("Reminders:", 1)[1].split("\n", 1)[0]
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_only_unusable_overrides_render_as_none(detail: DetailReader) -> None:
+    """A custom-reminder event with nothing usable still says none, not JSON."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {
+                "useDefault": False,
+                "overrides": [{"minutes": "10"}, {"method": "popup", "minutes": 1.5}],
+            },
+        }
+    )
+
+    assert "Reminders: none" in result
+    assert "{" not in result.split("Reminders:", 1)[1].split("\n", 1)[0]
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_default_reminders_with_overrides_are_omitted(detail: DetailReader) -> None:
+    """useDefault=True ignores overrides, so the Reminders line stays omitted."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {
+                "useDefault": True,
+                "overrides": [{"method": "popup", "minutes": 10}],
+            },
+        }
+    )
+
+    assert "Reminders:" not in result
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_missing_reminders_key_omits_the_line(detail: DetailReader) -> None:
+    """No reminders object means the calendar default, which is not printed."""
+    assert "reminders" not in ORDINARY_MEETING
+    result = await detail(ORDINARY_MEETING)
+
+    assert "Reminders:" not in result
 
 
 @pytest.mark.asyncio

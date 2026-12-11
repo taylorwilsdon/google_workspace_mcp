@@ -290,6 +290,34 @@ def _format_attachment_details(
     return f"\n{indent}".join(attachment_details_list)
 
 
+def _format_reminder_overrides(overrides: Any) -> str:
+    """Format Calendar reminder overrides as prose.
+
+    Each usable override is "{method} {minutes} min before". Several are
+    joined with ", " in API order. An empty or unusable list is "none".
+    Minutes stay in minutes so the lead time stays exact.
+    """
+    if not isinstance(overrides, list):
+        return "none"
+
+    parts: List[str] = []
+    for override in overrides:
+        if not isinstance(override, dict):
+            continue
+        method = override.get("method")
+        minutes = override.get("minutes")
+        if not isinstance(method, str) or isinstance(minutes, bool):
+            continue
+        method = method.strip()
+        if not method or not isinstance(minutes, int):
+            continue
+        parts.append(f"{method} {minutes} min before")
+
+    if not parts:
+        return "none"
+    return ", ".join(parts)
+
+
 def _format_person(person: Optional[Dict[str, Any]]) -> Optional[str]:
     """Format a Google Calendar person dict (creator or organizer) for display."""
     if not person:
@@ -361,7 +389,9 @@ def _format_event_detail_lines(
 
     reminders = item.get("reminders") or {}
     if not reminders.get("useDefault", True):
-        lines.append(f"{prefix}Reminders: {json.dumps(reminders.get('overrides', []))}")
+        lines.append(
+            f"{prefix}Reminders: {_format_reminder_overrides(reminders.get('overrides'))}"
+        )
 
     visibility = item.get("visibility")
     if visibility and visibility != "default":
