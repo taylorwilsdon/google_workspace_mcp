@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "workspace": {
+    "wsmcp": {
       "command": "uvx",
       "args": ["workspace-mcp"],
       "env": {
