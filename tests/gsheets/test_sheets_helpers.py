@@ -16,6 +16,7 @@ from gsheets.sheets_helpers import (
     _grid_range_to_a1,
     _parse_a1_part,
     _quote_sheet_title_for_a1,
+    _split_sheet_and_range,
 )
 
 
@@ -132,3 +133,24 @@ def test_grid_range_to_a1_defaults_omitted_starts_to_zero_when_end_exists(
     grid_range: dict[str, int], expected: str
 ) -> None:
     assert _grid_range_to_a1(grid_range, {0: "Sheet1"}) == expected
+
+
+@pytest.mark.parametrize(
+    "range_name, expected",
+    [
+        ("Sheet1!A1:B2", ("Sheet1", "A1:B2")),
+        ("'My Sheet'!$A$1:$B$10", ("My Sheet", "$A$1:$B$10")),
+        ("'Don''t'!A1", ("Don't", "A1")),
+        ("'a''!b'!A1:B2", ("a'!b", "A1:B2")),
+        ("'It''s''!'!C3", ("It's'!", "C3")),
+        ("A1:B2", (None, "A1:B2")),
+    ],
+)
+def test_split_sheet_and_range_handles_escaped_quotes_in_titles(range_name, expected):
+    assert _split_sheet_and_range(range_name) == expected
+
+
+def test_clamp_a1_read_rows_keeps_title_with_escaped_quote_before_bang():
+    clamped, note = _clamp_a1_read_rows("'a''!b'!A:B", max_rows=10)
+    assert clamped == "'a''!b'!A1:B10"
+    assert note is not None

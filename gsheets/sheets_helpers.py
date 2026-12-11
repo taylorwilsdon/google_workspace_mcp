@@ -82,11 +82,20 @@ def _split_sheet_and_range(range_name: str) -> tuple[Optional[str], str]:
         return None, range_name
 
     if range_name.startswith("'"):
-        closing = range_name.find("'!")
-        if closing != -1:
-            sheet_name = range_name[1:closing].replace("''", "'")
-            a1_range = range_name[closing + 2 :]
-            return sheet_name, a1_range
+        # Walk the quoted title: "''" is an escaped quote, so a title such as
+        # "a'!b" (written 'a''!b'!A1) must not end at its inner "'!".
+        i = 1
+        while i < len(range_name):
+            if range_name[i] != "'":
+                i += 1
+                continue
+            if range_name.startswith("''", i):
+                i += 2
+                continue
+            if range_name.startswith("'!", i):
+                sheet_name = range_name[1:i].replace("''", "'")
+                return sheet_name, range_name[i + 2 :]
+            break
 
     sheet_name, a1_range = range_name.split("!", 1)
     return sheet_name.strip().strip("'"), a1_range
