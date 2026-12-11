@@ -1137,6 +1137,41 @@ async def list_contact_groups(
     return response
 
 
+async def _member_labels(
+    service: Resource, resource_names: List[str]
+) -> Dict[str, str]:
+    """
+    Map member resource names to "Name <email>", the name alone or the email
+    alone, reading 200 per getBatchGet. Members with neither are left out, and
+    a failed read keeps the labels read so far.
+    """
+    labels: Dict[str, str] = {}
+    for start in range(0, len(resource_names), 200):
+        try:
+            result = await asyncio.to_thread(
+                service.people()
+                .getBatchGet(
+                    resourceNames=resource_names[start : start + 200],
+                    personFields="names,emailAddresses",
+                )
+                .execute
+            )
+        except HttpError as e:
+            logger.warning(f"Could not read contact group member names: {e}")
+            break
+        for resp in result.get("responses", []):
+            person = resp.get("person") or {}
+            names = person.get("names") or [{}]
+            emails = person.get("emailAddresses") or [{}]
+            # Collapse newlines so a name can't add lines to the member list.
+            name = " ".join(names[0].get("displayName", "").split())
+            email = " ".join(emails[0].get("value", "").split())
+            label = f"{name} <{email}>" if name and email else name or email
+            if label:
+                labels[resp.get("requestedResourceName", "")] = label
+    return labels
+
+
 @server.tool(
     title="Get Contact Group",
     annotations=ToolAnnotations(
@@ -1163,7 +1198,7 @@ async def get_contact_group(
         max_members (int): Maximum number of members to return (default: 100, max: 1000).
 
     Returns:
-        str: Contact group details including members.
+        str: Contact group details including each member's ID, name and email.
     """
     resource_name = _contact_group_resource_name(group_id)
 
@@ -1197,10 +1232,14 @@ async def get_contact_group(
     response += f"Total Members: {member_count}\n"
 
     if member_resource_names:
+        labels = await _member_labels(service, member_resource_names)
         response += f"\nMembers ({len(member_resource_names)} shown):\n"
         for member in member_resource_names:
             contact_id = member.replace("people/", "")
-            response += f"  - {contact_id}\n"
+            label = labels.get(member)
+            response += (
+                f"  - {contact_id}: {label}\n" if label else f"  - {contact_id}\n"
+            )
 
     logger.info(f"Retrieved contact group {resource_name} for {user_google_email}")
     return response
