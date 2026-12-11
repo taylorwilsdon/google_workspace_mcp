@@ -3,7 +3,9 @@ FROM python:3.13-slim
 WORKDIR /app
 
 # Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update \
+    && apt-get install -y --only-upgrade libzstd1 \
+    && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
