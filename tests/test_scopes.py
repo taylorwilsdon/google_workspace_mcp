@@ -30,6 +30,7 @@ from auth.scopes import (
     GMAIL_SETTINGS_BASIC_SCOPE,
     SHEETS_READONLY_SCOPE,
     SHEETS_WRITE_SCOPE,
+    get_disallowed_scopes,
     get_scopes_for_tools,
     has_required_scopes,
     set_read_only,
@@ -276,3 +277,67 @@ class TestGranularPermissionsScopes:
         with_permissions = get_scopes_for_tools(["drive"])
         assert GMAIL_READONLY_SCOPE in with_permissions
         assert DRIVE_READONLY_SCOPE not in with_permissions
+
+
+class TestDisallowedScopes:
+    """Tests for rejecting credentials broader than --read-only/--permissions."""
+
+    def setup_method(self):
+        set_read_only(False)
+        permissions_module._PERMISSIONS = None
+
+    def teardown_method(self):
+        set_read_only(False)
+        permissions_module._PERMISSIONS = None
+
+    def test_full_mode_allows_every_scope(self):
+        assert get_disallowed_scopes([GMAIL_SEND_SCOPE, DRIVE_SCOPE]) == []
+
+    def test_read_only_mode_rejects_write_scopes(self, monkeypatch):
+        monkeypatch.setattr("auth.scopes._ENABLED_TOOLS", ["gmail"])
+        set_read_only(True)
+        granted = [
+            *BASE_SCOPES,
+            GMAIL_READONLY_SCOPE,
+            GMAIL_SEND_SCOPE,
+            GMAIL_MODIFY_SCOPE,
+        ]
+        assert get_disallowed_scopes(granted) == sorted(
+            [GMAIL_MODIFY_SCOPE, GMAIL_SEND_SCOPE]
+        )
+
+    def test_read_only_mode_allows_read_only_scopes_of_other_tools(self, monkeypatch):
+        """Read-only setups with different --tools can share a credentials directory."""
+        monkeypatch.setattr("auth.scopes._ENABLED_TOOLS", ["gmail"])
+        set_read_only(True)
+        assert get_disallowed_scopes([GMAIL_READONLY_SCOPE, DRIVE_READONLY_SCOPE]) == []
+
+    def test_permissions_mode_rejects_scopes_above_configured_levels(self):
+        set_permissions({"gmail": "readonly", "drive": "readonly"})
+        granted = [
+            GMAIL_READONLY_SCOPE,
+            GMAIL_SEND_SCOPE,
+            DRIVE_READONLY_SCOPE,
+            DRIVE_SCOPE,
+        ]
+        assert get_disallowed_scopes(granted) == sorted([DRIVE_SCOPE, GMAIL_SEND_SCOPE])
+
+    def test_permissions_mode_allows_requested_write_scopes(self):
+        set_permissions({"gmail": "send"})
+        assert get_disallowed_scopes([GMAIL_SEND_SCOPE, GMAIL_MODIFY_SCOPE]) == []
+
+    def test_permissions_union_rejects_scopes_of_skipped_levels(self):
+        """Unlike plain "send", "readonly+send" leaves out the organize level."""
+        set_permissions({"gmail": "readonly+send"})
+        granted = [GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE, GMAIL_MODIFY_SCOPE]
+        assert get_disallowed_scopes(granted) == [GMAIL_MODIFY_SCOPE]
+
+    def test_permissions_mode_allows_read_only_scopes_of_other_services(self):
+        set_permissions({"gmail": "readonly"})
+        assert (
+            get_disallowed_scopes([GMAIL_READONLY_SCOPE, CALENDAR_READONLY_SCOPE]) == []
+        )
+
+    def test_no_granted_scopes(self):
+        set_read_only(True)
+        assert get_disallowed_scopes(None) == []

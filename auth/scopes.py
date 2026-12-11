@@ -6,6 +6,7 @@ Separated from service_decorator.py to avoid circular imports.
 """
 
 import logging
+from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +364,30 @@ def get_scopes_for_tools(enabled_tools=None):
     )
     # Return unique scopes
     return list(set(scopes))
+
+
+def get_disallowed_scopes(granted_scopes: Optional[Iterable[str]]) -> list[str]:
+    """
+    Returns the granted scopes that --read-only or --permissions mode rejects.
+
+    Hiding write tools is not enough: a credential authorized earlier in a broader
+    mode keeps its write scopes, so the stored token could still write. A granted
+    scope is allowed when the server currently requests it or when it is read-only,
+    so read-only configurations with different tool selections can share a
+    credentials directory. Outside these restricted modes every scope is allowed.
+
+    Args:
+        granted_scopes: Scopes the credentials carry (list, set, or None).
+
+    Returns:
+        Sorted list of disallowed scopes; empty when the credentials are acceptable.
+    """
+    from auth.permissions import is_permissions_mode
+
+    if not (_READ_ONLY_MODE or is_permissions_mode()):
+        return []
+    allowed = set(get_current_scopes()) | set(get_all_read_only_scopes())
+    return sorted(set(granted_scopes or []) - allowed)
 
 
 # Combined scopes for all supported Google Workspace operations (backwards compatibility)
