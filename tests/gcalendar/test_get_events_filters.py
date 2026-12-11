@@ -1,0 +1,77 @@
+"""Unit tests for the event_types and order_by filters of get_events."""
+
+import os
+import sys
+from unittest.mock import Mock
+
+import pytest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+
+from core.utils import UserInputError
+from gcalendar.calendar_tools import get_events
+
+EMAIL = "user@example.com"
+
+
+def _unwrap(tool):
+    """Unwrap FunctionTool + decorators to the original async function."""
+    fn = tool.fn if hasattr(tool, "fn") else tool
+    while hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+    return fn
+
+
+def _service():
+    service = Mock()
+    service.events().list().execute = Mock(return_value={"items": []})
+    return service
+
+
+def _list_kwargs(service):
+    return service.events().list.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_event_types_forwarded_without_duplicates():
+    service = _service()
+    await _unwrap(get_events)(
+        service,
+        EMAIL,
+        time_min="2026-04-06T00:00:00Z",
+        event_types=["birthday", "outOfOffice", "birthday"],
+    )
+    assert _list_kwargs(service)["eventTypes"] == ["birthday", "outOfOffice"]
+
+
+@pytest.mark.asyncio
+async def test_event_types_omitted_by_default():
+    service = _service()
+    await _unwrap(get_events)(service, EMAIL, time_min="2026-04-06T00:00:00Z")
+    kwargs = _list_kwargs(service)
+    assert "eventTypes" not in kwargs
+    assert kwargs["orderBy"] == "startTime"
+
+
+@pytest.mark.asyncio
+async def test_order_by_updated_overrides_default():
+    service = _service()
+    await _unwrap(get_events)(
+        service, EMAIL, time_min="2026-04-06T00:00:00Z", order_by="updated"
+    )
+    assert _list_kwargs(service)["orderBy"] == "updated"
+
+
+@pytest.mark.asyncio
+async def test_order_by_updated_allowed_on_unexpanded_series():
+    service = _service()
+    await _unwrap(get_events)(service, EMAIL, single_events=False, order_by="updated")
+    assert _list_kwargs(service)["orderBy"] == "updated"
+
+
+@pytest.mark.asyncio
+async def test_order_by_start_time_requires_single_events():
+    with pytest.raises(UserInputError, match="single_events=True"):
+        await _unwrap(get_events)(
+            _service(), EMAIL, single_events=False, order_by="startTime"
+        )
