@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "wsmcp": {
+      "command": "uvx",
+      "args": ["workspace-mcp"],
+      "env": {
+        "GOOGLE_OAUTH_CLIENT_ID": "${GOOGLE_OAUTH_CLIENT_ID}",
+        "GOOGLE_OAUTH_CLIENT_SECRET": "${GOOGLE_OAUTH_CLIENT_SECRET}"
+      },
+      "variables": [
+        {
+          "name": "GOOGLE_OAUTH_CLIENT_ID",
+          "title": "Google OAuth Client ID",
+          "description": "OAuth 2.0 Client ID (Desktop app) from Google Cloud Console.",
+          "link": "https://console.cloud.google.com/auth/clients"
+        },
+        {
+          "name": "GOOGLE_OAUTH_CLIENT_SECRET",
+          "title": "Google OAuth Client Secret",
+          "description": "OAuth 2.0 Client Secret for the same client.",
+          "link": "https://console.cloud.google.com/auth/clients"
+        }
+      ]
+    }
+  }
+}
