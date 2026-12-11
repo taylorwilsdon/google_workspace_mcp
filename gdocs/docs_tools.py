@@ -6,7 +6,6 @@ This module provides MCP tools for interacting with Google Docs API and managing
 
 import logging
 import asyncio
-import io
 import re
 from typing import List, Any, Literal, Optional, Union
 from urllib.parse import parse_qs, urlsplit
@@ -14,7 +13,6 @@ from urllib.parse import parse_qs, urlsplit
 from typing_extensions import TypedDict
 
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaIoBaseUpload
 
 from mcp.types import ToolAnnotations
 
@@ -26,7 +24,6 @@ from core.file_limits import (
     ensure_within_file_size_limit,
 )
 from core.utils import (
-    GOOGLE_API_WRITE_RETRIES,
     OfficeXmlExtractionError,
     OfficeXmlTooLargeError,
     extract_office_xml_text,
@@ -81,6 +78,19 @@ from gdocs.docs_markdown_writer import (
     build_markdown_insert_requests,
     build_section_markdown_requests,
     markdown_to_docs_requests,
+)
+from gdocs.docs_pdf_export import (
+    DOC_MIME_TYPE,
+    SHEET_MIME_TYPE,
+    SheetPageSetup,
+    build_doc_tab_export_url,
+    build_sheet_export_url,
+    count_pdf_pages,
+    fetch_pdf,
+    find_existing_pdf,
+    resolve_doc_tab,
+    resolve_sheet,
+    save_pdf,
 )
 from gdocs.docs_plain_text import render_doc_to_plain_text
 from gdocs.operation_schemas import BatchDocOperations, ParagraphBorderEdge
@@ -2380,7 +2390,8 @@ async def debug_table_structure(
     title="Export Doc to PDF",
     annotations=ToolAnnotations(
         readOnlyHint=False,
-        destructiveHint=False,
+        # replace_existing overwrites the content of an existing PDF.
+        destructiveHint=True,
         idempotentHint=False,
         openWorldHint=True,
     ),
@@ -2393,24 +2404,39 @@ async def export_doc_to_pdf(
     document_id: str,
     pdf_filename: Optional[str] = None,
     folder_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    gid: Optional[int] = None,
+    page_setup: Optional[SheetPageSetup] = None,
+    replace_existing: bool = False,
 ) -> str:
     """
-    Exports a Google Doc to PDF format and saves it to Google Drive.
+    Exports a Google Doc or Google Sheet to PDF and saves it to Google Drive.
+
+    Exports the whole file by default. tab_id exports one Doc tab; sheet_name or
+    gid exports one sheet; page_setup sets Sheets paper size, orientation,
+    scaling, gridlines, range and margins. Tab, sheet and page-setup exports use
+    Google's export URLs rather than the Drive API.
 
     Args:
         user_google_email: User's Google email address
-        document_id: ID of the Google Doc to export
-        pdf_filename: Name for the PDF file (optional - if not provided, uses original name + "_PDF")
+        document_id: ID of the Google Doc or Google Sheet to export
+        pdf_filename: Name for the PDF file (optional - defaults to original name + "_PDF", or "<name> - <tab or sheet>" for a single tab or sheet)
         folder_id: Drive folder ID to save PDF in (optional - if not provided, saves in root)
+        tab_id: Docs only. Export just this tab (e.g. "t.abc123"); find IDs with inspect_doc_structure
+        sheet_name: Sheets only. Export just the sheet with this name
+        gid: Sheets only. Export just the sheet with this ID, instead of sheet_name
+        page_setup: Sheets only. Any of size ("letter", "a4", ...), portrait (bool), fit ("width", "height", "page", "none"), gridlines, sheet_names, print_title, page_numbers (bools), range (A1, needs a sheet), margins ({"top", "bottom", "left", "right"} in inches), repeat_frozen_rows (bool). Omitted keys keep Google's defaults
+        replace_existing: If a PDF named pdf_filename already exists in the folder, overwrite its content instead of creating a duplicate
 
     Returns:
         str: Confirmation message with PDF file details and links
     """
     logger.info(
-        f"[export_doc_to_pdf] Email={user_google_email}, Doc={document_id}, pdf_filename={pdf_filename}, folder_id={folder_id}"
+        f"[export_doc_to_pdf] Email={user_google_email}, Doc={document_id}, pdf_filename={pdf_filename}, folder_id={folder_id}, tab_id={tab_id}, sheet_name={sheet_name}, gid={gid}, replace_existing={replace_existing}"
     )
 
-    # Get file metadata first to validate it's a Google Doc
+    # Get file metadata first to validate the file type
     try:
         file_metadata = await asyncio.to_thread(
             service.files()
@@ -2428,63 +2454,75 @@ async def export_doc_to_pdf(
     original_name = file_metadata.get("name", "Unknown Document")
     web_view_link = file_metadata.get("webViewLink", "#")
 
-    # Verify it's a Google Doc
-    if mime_type != "application/vnd.google-apps.document":
-        return f"Error: File '{original_name}' is not a Google Doc (MIME type: {mime_type}). Only native Google Docs can be exported to PDF."
+    if mime_type not in (DOC_MIME_TYPE, SHEET_MIME_TYPE):
+        return f"Error: File '{original_name}' is not a Google Doc or Google Sheet (MIME type: {mime_type}). Only native Google Docs and Sheets can be exported to PDF."
 
-    logger.info(f"[export_doc_to_pdf] Exporting doc {document_id} to PDF")
-
-    # Export the document as PDF
-    try:
-        request_obj = service.files().export_media(
-            fileId=document_id, mimeType="application/pdf"
+    is_sheet = mime_type == SHEET_MIME_TYPE
+    if is_sheet and tab_id:
+        raise UserInputError(
+            "tab_id is for Google Docs; use sheet_name or gid for a sheet."
         )
+    if not is_sheet and (sheet_name is not None or gid is not None or page_setup):
+        raise UserInputError("sheet_name, gid and page_setup are for Google Sheets.")
+    if sheet_name is not None and gid is not None:
+        raise UserInputError("Pass sheet_name or gid, not both.")
 
+    part_title = None
+    export_url = None
+    if tab_id:
+        part_title = await resolve_doc_tab(service, document_id, tab_id)
+        export_url = build_doc_tab_export_url(document_id, tab_id)
+    elif is_sheet:
+        if sheet_name is not None or gid is not None:
+            gid, part_title = await resolve_sheet(service, document_id, sheet_name, gid)
+        if gid is not None or page_setup:
+            export_url = build_sheet_export_url(document_id, gid, page_setup)
+
+    logger.info(f"[export_doc_to_pdf] Exporting {document_id} to PDF")
+
+    if export_url:
         try:
-            pdf_content = await download_media_bytes(
-                request_obj,
-                file_name=original_name,
-                file_id=document_id,
-                web_view_link=web_view_link,
-            )
+            pdf_content = await fetch_pdf(service, export_url, original_name)
         except FileTooLargeError as e:
             return str(e)
+    else:
+        try:
+            request_obj = service.files().export_media(
+                fileId=document_id, mimeType="application/pdf"
+            )
+            try:
+                pdf_content = await download_media_bytes(
+                    request_obj,
+                    file_name=original_name,
+                    file_id=document_id,
+                    web_view_link=web_view_link,
+                )
+            except FileTooLargeError as e:
+                return str(e)
+        except Exception as e:
+            return f"Error: Failed to export document to PDF: {str(e)}"
 
-        pdf_size = len(pdf_content)
-        fh = io.BytesIO(pdf_content)
-
-    except Exception as e:
-        return f"Error: Failed to export document to PDF: {str(e)}"
+    pdf_size = len(pdf_content)
+    page_count = count_pdf_pages(pdf_content)
 
     # Determine PDF filename
     if not pdf_filename:
-        pdf_filename = f"{original_name}_PDF.pdf"
+        pdf_filename = (
+            f"{original_name} - {part_title}.pdf"
+            if part_title
+            else f"{original_name}_PDF.pdf"
+        )
     elif not pdf_filename.endswith(".pdf"):
         pdf_filename += ".pdf"
 
-    # Upload PDF to Drive
+    existing_id = None
+    if replace_existing:
+        existing_id = await find_existing_pdf(service, pdf_filename, folder_id)
+
+    # Upload (or replace) the PDF in Drive
     try:
-        # Create media upload object
-        media = MediaIoBaseUpload(fh, mimetype="application/pdf", resumable=True)
-
-        # Prepare file metadata for upload
-        file_metadata = {"name": pdf_filename, "mimeType": "application/pdf"}
-
-        # Add parent folder if specified
-        if folder_id:
-            file_metadata["parents"] = [folder_id]
-
-        # Upload the file
-        uploaded_file = await asyncio.to_thread(
-            service.files()
-            .create(
-                body=file_metadata,
-                media_body=media,
-                fields="id, name, webViewLink, parents",
-                supportsAllDrives=True,
-            )
-            .execute,
-            num_retries=GOOGLE_API_WRITE_RETRIES,
+        uploaded_file = await save_pdf(
+            service, pdf_content, pdf_filename, folder_id, existing_id
         )
 
         pdf_file_id = uploaded_file.get("id")
@@ -2492,7 +2530,7 @@ async def export_doc_to_pdf(
         pdf_parents = uploaded_file.get("parents", [])
 
         logger.info(
-            f"[export_doc_to_pdf] Successfully uploaded PDF to Drive: {pdf_file_id}"
+            f"[export_doc_to_pdf] Successfully {'replaced' if existing_id else 'uploaded'} PDF in Drive: {pdf_file_id}"
         )
 
         folder_info = ""
@@ -2501,7 +2539,12 @@ async def export_doc_to_pdf(
         elif pdf_parents:
             folder_info = f" in folder {pdf_parents[0]}"
 
-        return f"Successfully exported '{original_name}' to PDF and saved to Drive as '{pdf_filename}' (ID: {pdf_file_id}, {pdf_size:,} bytes){folder_info}. PDF: {pdf_web_link} | Original: {web_view_link}"
+        source = f"'{original_name}'" + (f" ({part_title})" if part_title else "")
+        action = "replaced the content of" if existing_id else "saved to Drive as"
+        pages = (
+            f", {page_count} page{'s' if page_count != 1 else ''}" if page_count else ""
+        )
+        return f"Successfully exported {source} to PDF and {action} '{pdf_filename}' (ID: {pdf_file_id}, {pdf_size:,} bytes{pages}){folder_info}. PDF: {pdf_web_link} | Original: {web_view_link}"
 
     except Exception as e:
         return f"Error: Failed to upload PDF to Drive: {str(e)}. PDF was generated successfully ({pdf_size:,} bytes) but could not be saved to Drive."
