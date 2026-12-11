@@ -25,9 +25,12 @@ def _extract_option_values(options: List[Dict[str, Any]]) -> List[Dict[str, Any]
 
     Returns the full option dicts (preserving fields like ``isOther``,
     ``image``, ``goToAction``, and ``goToSectionId``) while filtering
-    out entries that lack a truthy ``value``.
+    out entries that lack a truthy ``value``. The "Other" choice is the
+    exception: the API does not allow ``value`` on it, only ``isOther``.
     """
-    return [option for option in options if option.get("value")]
+    return [
+        option for option in options if option.get("value") or option.get("isOther")
+    ]
 
 
 def _get_question_type(question: Dict[str, Any]) -> str:

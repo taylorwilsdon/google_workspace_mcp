@@ -267,6 +267,26 @@ def test_serialize_form_item_choice_question_includes_ids_and_options():
     assert serialized["options"] == [{"value": "Red"}, {"value": "Blue"}]
 
 
+def test_serialize_form_item_keeps_other_option() -> None:
+    """The API returns the "Other" choice as ``isOther`` with no ``value``."""
+    item = {
+        "itemId": "item-other",
+        "title": "Favorite color?",
+        "questionItem": {
+            "question": {
+                "choiceQuestion": {
+                    "type": "RADIO",
+                    "options": [{"value": "Red"}, {"isOther": True}],
+                }
+            }
+        },
+    }
+
+    serialized = _serialize_form_item(item, 1)
+
+    assert serialized["options"] == [{"value": "Red"}, {"isOther": True}]
+
+
 def test_serialize_form_item_grid_includes_row_and_column_structure():
     """Grid question groups should expose row labels/IDs and column options."""
     item = {
