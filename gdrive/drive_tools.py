@@ -1669,6 +1669,23 @@ async def import_to_google_sheets(
     )
 
 
+async def _visible_permissions(
+    service: Any, file_id: str, file_metadata: Dict[str, Any]
+) -> Optional[List[Dict[str, Any]]]:
+    """Return the file's permissions, or None when the caller can't see them."""
+    if not file_metadata.get("driveId"):
+        # files.get() leaves out permissions for users who can't share the file.
+        return file_metadata.get("permissions")
+    # Shared Drive items never carry inline permissions; list them instead.
+    try:
+        return await asyncio.to_thread(list_all_permissions, service, file_id)
+    except HttpError as e:
+        if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
+            raise
+        logger.info(f"Could not list permissions for {file_id}: HTTP 403")
+        return None
+
+
 @server.tool(
     title="Get Drive File Permissions",
     annotations=ToolAnnotations(
@@ -1697,6 +1714,7 @@ async def get_drive_file_permissions(
 
     Returns:
         str: Detailed file metadata including parents, owners, timestamps, sharing status, and URLs.
+             Permissions and public link status read as unknown when the caller can't share the file.
     """
     logger.info(
         f"[get_drive_file_permissions] Checking file {file_id} for {user_google_email}"
@@ -1705,122 +1723,117 @@ async def get_drive_file_permissions(
     resolved_file_id, _ = await resolve_drive_item(service, file_id)
     file_id = resolved_file_id
 
-    try:
-        # Get comprehensive file metadata including permissions with details
-        file_metadata = await asyncio.to_thread(
-            service.files()
-            .get(
-                fileId=file_id,
-                fields="id, name, mimeType, size, parents, createdTime, modifiedTime, "
-                "trashed, driveId, owners(displayName,emailAddress), "
-                "permissions(id, type, role, emailAddress, domain, expirationTime, permissionDetails), "
-                "webViewLink, webContentLink, shared, sharingUser, viewersCanCopyContent",
-                supportsAllDrives=True,
-            )
-            .execute
+    # Get comprehensive file metadata including permissions with details
+    file_metadata = await asyncio.to_thread(
+        service.files()
+        .get(
+            fileId=file_id,
+            fields="id, name, mimeType, size, parents, createdTime, modifiedTime, "
+            "trashed, driveId, owners(displayName,emailAddress), "
+            "permissions(id, type, role, emailAddress, domain, expirationTime, permissionDetails), "
+            "webViewLink, webContentLink, shared, sharingUser, viewersCanCopyContent",
+            supportsAllDrives=True,
         )
+        .execute
+    )
 
-        # Format the response
-        # Resolve permissions up front: Shared Drive items omit inline permissions
-        # (and the `shared` boolean) on files.get(), so fetch via permissions.list().
-        _perms_for_shared = file_metadata.get("permissions", [])
-        if file_metadata.get("driveId"):
-            _perms_for_shared = await asyncio.to_thread(
-                list_all_permissions, service, file_id
+    permissions = await _visible_permissions(service, file_id, file_metadata)
+    parents = file_metadata.get("parents")
+    parent_str = ", ".join(parents) if parents else "None (root or orphaned)"
+    owners = file_metadata.get("owners") or []
+    if owners:
+        owner_str = ", ".join(
+            (
+                f"{owner.get('displayName') or owner.get('name') or 'Unknown'} "
+                f"({owner.get('emailAddress') or owner.get('email')})"
             )
-        parents = file_metadata.get("parents")
-        parent_str = ", ".join(parents) if parents else "None (root or orphaned)"
-        owners = file_metadata.get("owners") or []
-        if owners:
-            owner_str = ", ".join(
-                (
-                    f"{owner.get('displayName') or owner.get('name') or 'Unknown'} "
-                    f"({owner.get('emailAddress') or owner.get('email')})"
-                )
-                if (owner.get("emailAddress") or owner.get("email"))
-                else owner.get("displayName") or owner.get("name") or "Unknown"
-                for owner in owners
-            )
-        else:
-            owner_str = "None available"
+            if (owner.get("emailAddress") or owner.get("email"))
+            else owner.get("displayName") or owner.get("name") or "Unknown"
+            for owner in owners
+        )
+    else:
+        owner_str = "None available"
 
-        output_parts = [
-            f"File: {file_metadata.get('name', 'Unknown')}",
-            f"ID: {file_id}",
-            f"Type: {file_metadata.get('mimeType', 'Unknown')}",
-            f"Parents: {parent_str}",
-            f"Owners: {owner_str}",
-            f"Size: {file_metadata.get('size', 'N/A')} bytes",
-            f"Created: {file_metadata.get('createdTime', 'N/A')}",
-            f"Modified: {file_metadata.get('modifiedTime', 'N/A')}",
-            f"Trashed: {file_metadata.get('trashed', False)}",
+    output_parts = [
+        f"File: {file_metadata.get('name', 'Unknown')}",
+        f"ID: {file_id}",
+        f"Type: {file_metadata.get('mimeType', 'Unknown')}",
+        f"Parents: {parent_str}",
+        f"Owners: {owner_str}",
+        f"Size: {file_metadata.get('size', 'N/A')} bytes",
+        f"Created: {file_metadata.get('createdTime', 'N/A')}",
+        f"Modified: {file_metadata.get('modifiedTime', 'N/A')}",
+        f"Trashed: {file_metadata.get('trashed', False)}",
+    ]
+
+    if file_metadata.get("driveId"):
+        output_parts.append(f"Shared Drive ID: {file_metadata['driveId']}")
+
+    output_parts.extend(
+        [
+            "",
+            "Sharing Status:",
+            f"  Shared: {derive_shared_state(file_metadata, permissions or [])}",
         ]
+    )
 
-        if file_metadata.get("driveId"):
-            output_parts.append(f"Shared Drive ID: {file_metadata['driveId']}")
+    # Add sharing user if available
+    sharing_user = file_metadata.get("sharingUser")
+    if sharing_user:
+        output_parts.append(
+            f"  Shared by: {sharing_user.get('displayName', 'Unknown')} ({sharing_user.get('emailAddress', 'Unknown')})"
+        )
 
+    if permissions is None:
+        output_parts.append(
+            "  Permissions hidden (only users who can share this file can see them)"
+        )
+    elif permissions:
+        output_parts.append(f"  Number of permissions: {len(permissions)}")
+        output_parts.append("  Permissions:")
+        for perm in permissions:
+            output_parts.append(f"    - {format_permission_info(perm)}")
+    else:
+        output_parts.append("  No additional permissions (private file)")
+
+    # Add URLs
+    output_parts.extend(
+        [
+            "",
+            "URLs:",
+            f"  View Link: {file_metadata.get('webViewLink', 'N/A')}",
+        ]
+    )
+
+    # webContentLink is only available for files that can be downloaded
+    web_content_link = file_metadata.get("webContentLink")
+    if web_content_link:
+        output_parts.append(f"  Direct Download Link: {web_content_link}")
+
+    if permissions is None:
         output_parts.extend(
             [
                 "",
-                "Sharing Status:",
-                f"  Shared: {derive_shared_state(file_metadata, _perms_for_shared)}",
+                "❔ Unknown whether this file is shared with 'Anyone with the link' - someone who can share it can check in Drive → Share",
             ]
         )
-
-        # Add sharing user if available
-        sharing_user = file_metadata.get("sharingUser")
-        if sharing_user:
-            output_parts.append(
-                f"  Shared by: {sharing_user.get('displayName', 'Unknown')} ({sharing_user.get('emailAddress', 'Unknown')})"
-            )
-
-        # Process permissions (already resolved above as _perms_for_shared)
-        permissions = _perms_for_shared
-        if permissions:
-            output_parts.append(f"  Number of permissions: {len(permissions)}")
-            output_parts.append("  Permissions:")
-            for perm in permissions:
-                output_parts.append(f"    - {format_permission_info(perm)}")
-        else:
-            output_parts.append("  No additional permissions (private file)")
-
-        # Add URLs
+    elif check_public_link_permission(permissions):
         output_parts.extend(
             [
                 "",
-                "URLs:",
-                f"  View Link: {file_metadata.get('webViewLink', 'N/A')}",
+                "✅ This file is shared with 'Anyone with the link' - it can be inserted into Google Docs",
+            ]
+        )
+    else:
+        output_parts.extend(
+            [
+                "",
+                "❌ This file is NOT shared with 'Anyone with the link' - it cannot be inserted into Google Docs",
+                "   To fix: Right-click the file in Google Drive → Share → Anyone with the link → Viewer",
             ]
         )
 
-        # webContentLink is only available for files that can be downloaded
-        web_content_link = file_metadata.get("webContentLink")
-        if web_content_link:
-            output_parts.append(f"  Direct Download Link: {web_content_link}")
-
-        has_public_link = check_public_link_permission(permissions)
-
-        if has_public_link:
-            output_parts.extend(
-                [
-                    "",
-                    "✅ This file is shared with 'Anyone with the link' - it can be inserted into Google Docs",
-                ]
-            )
-        else:
-            output_parts.extend(
-                [
-                    "",
-                    "❌ This file is NOT shared with 'Anyone with the link' - it cannot be inserted into Google Docs",
-                    "   To fix: Right-click the file in Google Drive → Share → Anyone with the link → Viewer",
-                ]
-            )
-
-        return "\n".join(output_parts)
-
-    except Exception as e:
-        logger.error(f"Error getting file permissions: {e}")
-        return f"Error getting file permissions: {e}"
+    return "\n".join(output_parts)
 
 
 @server.tool(
@@ -1856,6 +1869,7 @@ async def check_drive_file_public_access(
 
     Returns:
         str: Information about the file's sharing status and whether it can be used in Google Docs.
+             Public access reads as unknown when the caller can't share the file.
     """
     logger.info(
         f"[check_drive_file_public_access] Invoked. "
@@ -1910,25 +1924,26 @@ async def check_drive_file_public_access(
         .execute
     )
 
-    permissions = file_metadata.get("permissions", [])
-    # Shared Drive items do not return inline permissions on files.get(); fall
-    # back to permissions.list() so 'anyone with link' surfaces correctly.
-    if file_metadata.get("driveId"):
-        permissions = await asyncio.to_thread(list_all_permissions, service, file_id)
-
-    has_public_link = check_public_link_permission(permissions)
+    permissions = await _visible_permissions(service, file_id, file_metadata)
 
     output_parts.extend(
         [
             f"File: {file_metadata['name']}",
             f"ID: {file_id}",
             f"Type: {file_metadata['mimeType']}",
-            f"Shared: {derive_shared_state(file_metadata, permissions)}",
+            f"Shared: {derive_shared_state(file_metadata, permissions or [])}",
             "",
         ]
     )
 
-    if has_public_link:
+    if permissions is None:
+        output_parts.extend(
+            [
+                "❔ PUBLIC ACCESS UNKNOWN - You can't see this file's permissions",
+                "Ask someone who can share it to check Drive → Share → 'Anyone with the link'",
+            ]
+        )
+    elif check_public_link_permission(permissions):
         output_parts.extend(
             [
                 "✅ PUBLIC ACCESS ENABLED - This file can be inserted into Google Docs",
