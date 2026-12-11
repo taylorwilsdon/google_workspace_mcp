@@ -1,0 +1,13 @@
+{
+  "name": "google-workspace-mcp",
+  "displayName": "Google Workspace MCP",
+  "description": "Gmail, Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts, Chat, Apps Script and Custom Search through MCP, with a workflow skill for every service.",
+  "author": {
+    "name": "Taylor Wilsdon"
+  },
+  "homepage": "https://workspacemcp.com",
+  "repository": "https://github.com/taylorwilsdon/google_workspace_mcp",
+  "license": "MIT",
+  "keywords": ["google-workspace", "gmail", "google-drive", "google-calendar", "google-docs", "google-sheets", "mcp"],
+  "logo": "assets/logo.png"
+}

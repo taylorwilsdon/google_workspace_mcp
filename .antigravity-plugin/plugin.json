@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "workspace-mcp",
+  "displayName": "Google Workspace MCP",
+  "version": "2.10.0",
+  "description": "Gmail, Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts, Chat, Apps Script and Custom Search through MCP, with a workflow skill for every service.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Summarize my unread email from the last 24 hours",
+    "What's on my calendar tomorrow?",
+    "Find the latest budget spreadsheet in Drive and summarize it"
+  ],
+  "author": {
+    "name": "Taylor Wilsdon",
+    "url": "https://github.com/taylorwilsdon"
+  },
+  "homepage": "https://workspacemcp.com",
+  "repository": "https://github.com/taylorwilsdon/google_workspace_mcp",
+  "license": "MIT",
+  "keywords": ["google-workspace", "gmail", "google-drive", "google-calendar", "google-docs", "google-sheets", "mcp"]
+}
