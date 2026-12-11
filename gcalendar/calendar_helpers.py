@@ -661,18 +661,26 @@ def _correct_time_format_for_api(
         )
         return formatted
 
-    # Handle offset-free date-time format (YYYY-MM-DDTHH:MM:SS)
+    # Handle offset-free date-times: YYYY-MM-DDTHH:MM:SS, plus the forms without
+    # seconds (YYYY-MM-DDTHH:MM) or with fractional seconds, which RFC3339 query
+    # parameters such as timeMin would otherwise reject.
     if (
-        len(time_str) == 19
+        len(time_str) >= 16
         and time_str[10] == "T"
-        and time_str.count(":") == 2
         and not (
-            time_str.endswith("Z") or ("+" in time_str[10:]) or ("-" in time_str[10:])
+            time_str.upper().endswith("Z")
+            or ("+" in time_str[10:])
+            or ("-" in time_str[10:])
         )
     ):
-        try:
-            naive = datetime.datetime.strptime(time_str, "%Y-%m-%dT%H:%M:%S")
-        except ValueError:
+        naive = None
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S.%f"):
+            try:
+                naive = datetime.datetime.strptime(time_str, fmt)
+                break
+            except ValueError:
+                continue
+        if naive is None:
             logger.warning(
                 f"{param_name} '{time_str}' looks like it needs 'Z' but is not valid YYYY-MM-DDTHH:MM:SS. Using as is."
             )
