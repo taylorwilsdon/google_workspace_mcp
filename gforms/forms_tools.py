@@ -378,15 +378,33 @@ async def get_form_response(
             )
         else:
             answer_text = "No answer provided"
-        answer_details.append(f"  Question ID {question_id}: {answer_text}")
+        # A quiz grades each answer; without the grade the score is unreadable (#1495).
+        grade = answer_data.get("grade") or {}
+        if grade:
+            verdict = "correct" if grade.get("correct") else "incorrect"
+            answer_details.append(
+                f"  Question ID {question_id}: {answer_text} (grade: {grade.get('score', 'not scored')}, {verdict})"
+            )
+        else:
+            answer_details.append(f"  Question ID {question_id}: {answer_text}")
 
     answers_text = "\n".join(answer_details) if answer_details else "  No answers found"
+
+    # A form that collects emails or is a quiz carries these; they are the whole
+    # point of the response for the caller (#1495).
+    respondent_email = response.get("respondentEmail")
+    total_score = response.get("totalScore")
+    identity_lines = ""
+    if respondent_email:
+        identity_lines += f"\n- Respondent Email: {respondent_email}"
+    if total_score is not None:
+        identity_lines += f"\n- Total Score: {total_score}"
 
     result = f"""Form Response Details for {user_google_email}:
 - Form ID: {form_id}
 - Response ID: {response_id}
 - Created: {create_time}
-- Last Submitted: {last_submitted_time}
+- Last Submitted: {last_submitted_time}{identity_lines}
 - Answers:
 {answers_text}"""
 

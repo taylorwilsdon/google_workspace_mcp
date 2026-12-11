@@ -527,3 +527,25 @@ async def test_create_form_description_failure_returns_created_form_id():
     assert "Form ID: form_999" in result
     assert "description was not applied" in result
     assert "batch_update_form on form ID form_999" in result
+
+
+@pytest.mark.asyncio
+async def test_get_form_response_includes_respondent_and_scores():
+    """A quiz response names who sent it, the total score and each answer's grade (#1495)."""
+    mock_service = Mock()
+    mock_service.forms().responses().get().execute.return_value = {
+        "responseId": "resp_quiz",
+        "respondentEmail": "ada@example.com",
+        "totalScore": 7.0,
+        "answers": {
+            "q_1": {"questionId": "q_1", "textAnswers": {"answers": [{"value": "42"}]}, "grade": {"score": 7.0, "correct": True}},
+        },
+    }
+
+    result = await get_form_response.__wrapped__.__wrapped__(
+        mock_service, "user@example.com", "form_1", "resp_quiz"
+    )
+
+    assert "ada@example.com" in result
+    assert "7.0" in result
+    assert "correct" in result.lower()
