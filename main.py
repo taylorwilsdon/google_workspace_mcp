@@ -1,5 +1,6 @@
 import io
 import argparse
+import errno
 import json
 import logging
 import os
@@ -334,27 +335,53 @@ def _local_ipv4_addresses() -> list[str]:
     return list(dict.fromkeys(["127.0.0.1", *(info[4][0] for info in infos)]))
 
 
+def _format_address(host: str, port: int) -> str:
+    """Format a host and port, with brackets around IPv6 literals."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _http_port_conflict(host: str, port: int) -> str | None:
     """Return why uvicorn could not serve host:port, or None if it can."""
+    host = host or "0.0.0.0"
     # macOS SO_REUSEADDR wildcard binds coexist with specific-address listeners.
-    connect_hosts = _local_ipv4_addresses() if host in ("", "0.0.0.0") else [host]
+    connect_hosts = [host]
+    if host == "0.0.0.0":
+        connect_hosts = _local_ipv4_addresses()
+    elif host == "::":
+        connect_hosts = ["::1"]
     for connect_host in connect_hosts:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.5)
-                if s.connect_ex((connect_host, port)) == 0:
-                    return f"a server is already listening on {connect_host}:{port}"
-        except OSError:
-            pass
+            socket.create_connection((connect_host, port), timeout=0.5).close()
+        except (OSError, UnicodeError):
+            continue
+        return f"a server is already listening on {_format_address(connect_host, port)}"
 
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if os.name != "nt":  # matches asyncio's reuse_address default
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((host, port))
-    except OSError as e:
+        addresses = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except (OSError, UnicodeError) as e:
         return str(e)
-    return None
+
+    bound = False
+    unavailable = None
+    for family, kind, protocol, _, address in addresses:
+        try:
+            with socket.socket(family, kind, protocol) as s:
+                if os.name != "nt":  # matches asyncio's reuse_address default
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:  # asyncio binds IPv6-only sockets
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind(address)
+        except OSError as e:
+            # An unavailable candidate is fine if the host also has a usable address.
+            if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                return str(e)
+            unavailable = str(e)
+        else:
+            bound = True
+
+    return None if bound else unavailable
 
 
 def configure_safe_logging():
@@ -1068,7 +1095,11 @@ def main():
             # Check port availability before starting HTTP server
             conflict = _http_port_conflict(host, port)
             if conflict is not None:
-                fatal(ui, f"Cannot start HTTP server on {host}:{port}", conflict)
+                fatal(
+                    ui,
+                    f"Cannot start HTTP server on {_format_address(host, port)}",
+                    conflict,
+                )
 
             server.run(
                 transport="streamable-http",

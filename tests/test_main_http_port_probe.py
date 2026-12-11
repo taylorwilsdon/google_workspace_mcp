@@ -5,6 +5,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -19,12 +21,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _listener(port: int = 0) -> socket.socket:
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+def _listener(port: int = 0, host: str = "127.0.0.1") -> socket.socket:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    srv = socket.socket(family, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", port))
+    srv.bind((host, port))
     srv.listen()
     return srv
+
+
+@pytest.fixture
+def ipv6_listener() -> Iterator[socket.socket]:
+    try:
+        listener = _listener(host="::1")
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable")
+    with listener:
+        yield listener
 
 
 def test_port_with_live_listener_is_not_free():
@@ -88,6 +101,35 @@ def test_unused_port_is_free():
     assert main._http_port_conflict("127.0.0.1", port) is None
 
 
+@pytest.mark.parametrize("host", ["::", "::1"])
+def test_unused_ipv6_port_is_free(host: str, ipv6_listener: socket.socket) -> None:
+    port = ipv6_listener.getsockname()[1]
+    ipv6_listener.close()
+
+    assert main._http_port_conflict(host, port) is None
+
+
+@pytest.mark.parametrize("host", ["::", "::1"])
+def test_ipv6_listener_conflict_has_bracketed_address(
+    host: str, ipv6_listener: socket.socket
+) -> None:
+    port = ipv6_listener.getsockname()[1]
+
+    assert main._http_port_conflict(host, port) == (
+        f"a server is already listening on [::1]:{port}"
+    )
+
+
+def test_ipv6_wildcard_probe_ignores_ipv4_listener(
+    ipv6_listener: socket.socket,
+) -> None:
+    ipv6_listener.close()
+    with _listener(host="0.0.0.0") as ipv4_listener:
+        port = ipv4_listener.getsockname()[1]
+
+        assert main._http_port_conflict("::", port) is None
+
+
 @pytest.mark.parametrize("hostname", ["a" * 64, "bad..name"], ids=["long", "empty"])
 def test_unencodable_hostname_falls_back_to_loopback(monkeypatch, hostname):
     monkeypatch.setattr(main.socket, "gethostname", lambda: hostname)
@@ -112,24 +154,26 @@ def _start_server(tmp_path, *args: str, **env: str) -> subprocess.CompletedProce
     )
 
 
-def test_streamable_http_port_conflict_is_logged_at_error(tmp_path):
-    srv = _listener()
-    try:
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_streamable_http_port_conflict_is_logged_at_error(
+    tmp_path: Path, host: str, request: pytest.FixtureRequest
+) -> None:
+    srv = request.getfixturevalue("ipv6_listener") if host == "::1" else _listener()
+    with srv:
         port = srv.getsockname()[1]
         result = _start_server(
             tmp_path,
             "--transport",
             "streamable-http",
-            WORKSPACE_MCP_HOST="127.0.0.1",
+            WORKSPACE_MCP_HOST=host,
             WORKSPACE_MCP_PORT=str(port),
         )
-    finally:
-        srv.close()
 
+    address = f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
     assert result.returncode == 1
     assert "ERROR" in result.stderr
-    assert f"Cannot start HTTP server on 127.0.0.1:{port}" in result.stderr
-    assert f"a server is already listening on 127.0.0.1:{port}" in result.stderr
+    assert f"Cannot start HTTP server on {address}" in result.stderr
+    assert f"a server is already listening on {address}" in result.stderr
 
 
 def test_streamable_http_bind_failure_is_not_reported_as_port_in_use(tmp_path):
