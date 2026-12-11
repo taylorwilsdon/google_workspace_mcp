@@ -143,10 +143,14 @@ def test_grid_range_to_a1_defaults_omitted_starts_to_zero_when_end_exists(
         ("'Don''t'!A1", ("Don't", "A1")),
         ("'a''!b'!A1:B2", ("a'!b", "A1:B2")),
         ("'It''s''!'!C3", ("It's'!", "C3")),
+        ("'!'!A1", ("!", "A1")),
+        ("'Jon's_Data'!A1:D5", ("Jon's_Data", "A1:D5")),
+        ("'Jon's!Data'!A1:B2", ("Jon's!Data", "A1:B2")),
+        ("'Jons''!A1", ("Jons'", "A1")),
         ("A1:B2", (None, "A1:B2")),
     ],
 )
-def test_split_sheet_and_range_handles_escaped_quotes_in_titles(
+def test_split_sheet_and_range_handles_quotes_in_titles(
     range_name: str, expected: tuple[str | None, str]
 ) -> None:
     assert _split_sheet_and_range(range_name) == expected
