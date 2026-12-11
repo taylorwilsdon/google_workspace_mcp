@@ -1670,7 +1670,7 @@ async def import_to_google_sheets(
 
 
 async def _visible_permissions(
-    service, file_id: str, file_metadata: Dict[str, Any]
+    service: Any, file_id: str, file_metadata: Dict[str, Any]
 ) -> Optional[List[Dict[str, Any]]]:
     """Return the file's permissions, or None when the caller can't see them."""
     if not file_metadata.get("driveId"):
@@ -1682,7 +1682,7 @@ async def _visible_permissions(
     except HttpError as e:
         if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
             raise
-        logger.info("Could not list permissions for %s: HTTP 403", file_id)
+        logger.info(f"Could not list permissions for {file_id}: HTTP 403")
         return None
 
 
