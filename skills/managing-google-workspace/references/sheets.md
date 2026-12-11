@@ -92,6 +92,8 @@ When providing `file_path`, `chips` or `source_range`, omit `values` and leave `
 | source_range | string | conditional | | A1 range in the same spreadsheet to copy into `range_name` instead of `values`. Both must be A1 notation, not named ranges |
 | paste_type | string | no | PASTE_NORMAL | What `source_range` pastes: `PASTE_NORMAL`, `PASTE_VALUES`, `PASTE_FORMAT`, `PASTE_NO_BORDERS`, `PASTE_FORMULA`, `PASTE_DATA_VALIDATION`, `PASTE_CONDITIONAL_FORMATTING` |
 | file_path | string | conditional | | Local `.csv` or `.tsv` file (UTF-8) whose rows are written instead of `values`. Delimiter follows the extension. Local file access only |
+| append | boolean | no | false | With `values` or `file_path`: append rows after the last row of data in `range_name` (values.append, inserts rows), e.g. `Sheet1!A:D`. No named table needed |
+| clear_ranges | array | no | | With `clear_values=true`: more A1 ranges cleared in the same call as `range_name` |
 
 ---
 
