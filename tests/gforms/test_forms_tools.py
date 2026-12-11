@@ -393,7 +393,7 @@ async def test_get_form_response_lists_uploaded_files():
 
 
 @pytest.mark.asyncio
-async def test_get_form_response_includes_respondent_and_grades():
+async def test_get_form_response_includes_respondent_and_grades() -> None:
     """Quiz responses show the respondent, total score and each answer's grade."""
     mock_service = Mock()
     mock_service.forms().responses().get().execute.return_value = {
@@ -422,11 +422,11 @@ async def test_get_form_response_includes_respondent_and_grades():
     assert "- Respondent: student@example.com" in result
     assert "- Total Score: 3" in result
     assert "Question ID q_right: Paris (score 3, correct)" in result
-    assert "Question ID q_wrong: Lyon (score 0, incorrect)" in result
+    assert "Question ID q_wrong: Lyon (score 0)" in result
 
 
 @pytest.mark.asyncio
-async def test_get_form_response_shows_zero_total_and_feedback():
+async def test_get_form_response_shows_zero_total_and_feedback() -> None:
     """A quiz scored zero still shows its total, and answer feedback is kept."""
     mock_service = Mock()
     mock_service.forms().responses().get().execute.return_value = {
@@ -445,14 +445,11 @@ async def test_get_form_response_shows_zero_total_and_feedback():
     )
 
     assert "- Total Score: 0" in result
-    assert (
-        "Question ID q_wrong: Lyon (score 0, incorrect, feedback: See chapter 3)"
-        in result
-    )
+    assert "Question ID q_wrong: Lyon (score 0, feedback: See chapter 3)" in result
 
 
 @pytest.mark.asyncio
-async def test_get_form_response_without_quiz_or_email_is_unchanged():
+async def test_get_form_response_without_quiz_or_email_is_unchanged() -> None:
     """A plain form response prints no respondent, score or grade lines."""
     mock_service = Mock()
     mock_service.forms().responses().get().execute.return_value = {
@@ -469,13 +466,19 @@ async def test_get_form_response_without_quiz_or_email_is_unchanged():
         mock_service, "user@example.com", "form_1", "resp_1"
     )
 
-    assert "Question ID q1: Blue\n" in result + "\n"
-    assert "Respondent" not in result
-    assert "Score" not in result
+    assert result == (
+        "Form Response Details for user@example.com:\n"
+        "- Form ID: form_1\n"
+        "- Response ID: resp_1\n"
+        "- Created: Unknown\n"
+        "- Last Submitted: Unknown\n"
+        "- Answers:\n"
+        "  Question ID q1: Blue"
+    )
 
 
 @pytest.mark.asyncio
-async def test_list_form_responses_includes_respondent_and_score():
+async def test_list_form_responses_includes_respondent_and_score() -> None:
     """Each listed response shows its respondent and total score when present."""
     mock_service = Mock()
     mock_service.forms().responses().list().execute.return_value = {

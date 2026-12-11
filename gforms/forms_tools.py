@@ -360,8 +360,7 @@ async def get_form_response(
         response_id (str): The ID of the response to retrieve.
 
     Returns:
-        str: Response details including answers and metadata, plus the respondent's
-             email when collected and the total score and per-answer grades for quizzes.
+        str: Response details with answers, respondent email and quiz grades.
     """
     logger.info(
         f"[get_form_response] Invoked. Email: '{user_google_email}', Form ID: {form_id}, Response ID: {response_id}"
@@ -391,9 +390,10 @@ async def get_form_response(
             answer_text = "No answer provided"
         grade = answer_data.get("grade")
         if grade is not None:
-            # The API leaves out a zero score and a false `correct`.
-            verdict = "correct" if grade.get("correct") else "incorrect"
-            details = f"score {grade.get('score', 0)}, {verdict}"
+            # The API leaves out a zero score; a missing `correct` is not a verdict.
+            details = f"score {grade.get('score', 0)}"
+            if grade.get("correct"):
+                details += ", correct"
             feedback = grade.get("feedback", {}).get("text")
             if feedback:
                 details += f", feedback: {feedback}"
@@ -451,8 +451,7 @@ async def list_form_responses(
         page_token (Optional[str]): Token for retrieving next page of results.
 
     Returns:
-        str: List of responses with basic details and pagination info, plus each
-             respondent's email when collected and the total score for quizzes.
+        str: Responses with respondent email, quiz score and pagination info.
     """
     logger.info(
         f"[list_form_responses] Invoked. Email: '{user_google_email}', Form ID: {form_id}"
