@@ -57,6 +57,11 @@ Direct the user to edit `~/.claude/settings.local.json` themselves (this file is
 
 If `settings.local.json` already exists, they should merge into the existing `env` object, not replace it. These env vars are inherited by all MCP servers and CLI processes that Claude Code spawns.
 
+Outside Claude Code, the same two values go in that client's own settings, entered by the user:
+- **Antigravity**: `/plugin` or Customizations, then the workspace-mcp plugin's credentials
+- **Cursor**: the plugin's variables in Cursor settings
+- **Gemini CLI**: `gemini extensions config google-workspace-mcp`
+
 ### 3. Authenticate
 - **MCP mode**: call `start_google_auth` to open the browser OAuth flow
 - **CLI mode**: run any tool -- the first invocation opens the OAuth flow

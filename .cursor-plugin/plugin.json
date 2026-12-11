@@ -9,5 +9,23 @@
   "repository": "https://github.com/taylorwilsdon/google_workspace_mcp",
   "license": "MIT",
   "keywords": ["google-workspace", "gmail", "google-drive", "google-calendar", "google-docs", "google-sheets", "mcp"],
-  "logo": "assets/logo.png"
+  "logo": "assets/logo.png",
+  "variables": {
+    "type": "object",
+    "properties": {
+      "GOOGLE_OAUTH_CLIENT_ID": {
+        "type": "string",
+        "title": "Google OAuth Client ID",
+        "description": "OAuth 2.0 Client ID (Desktop app) from Google Cloud Console.",
+        "minLength": 1
+      },
+      "GOOGLE_OAUTH_CLIENT_SECRET": {
+        "type": "string",
+        "title": "Google OAuth Client Secret",
+        "description": "OAuth 2.0 Client Secret for the same client.",
+        "minLength": 1
+      }
+    },
+    "required": ["GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET"]
+  }
 }

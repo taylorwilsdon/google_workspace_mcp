@@ -269,7 +269,7 @@ ln -s "$(pwd)/skills/managing-google-workspace" ~/.claude/skills/managing-google
 
 **ChatGPT** - connect via Developer Mode with the [ChatGPT guide](https://workspacemcp.com/guides/chatgpt-developer-mode?utm_source=github.com&utm_medium=referral&utm_campaign=readme&utm_content=clients-chatgpt).
 
-**Antigravity & Gemini CLI** - install straight from this repo. Both prompt for your Google OAuth client ID and secret, then run the server over stdio with `uvx workspace-mcp`.
+**Antigravity & Gemini CLI** - install straight from this repo. Both ask for your Google OAuth client ID and secret, then run the server over stdio with `uvx workspace-mcp`. Antigravity installs the plugin switched off: turn it on from `/plugin` or Customizations to enter the credentials.
 
 ```bash
 agy plugin install https://github.com/taylorwilsdon/google_workspace_mcp
