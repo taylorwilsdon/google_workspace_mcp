@@ -62,6 +62,8 @@ Outside Claude Code, the same two values go in that client's own settings, enter
 - **Cursor**: the plugin's variables in Cursor settings
 - **Gemini CLI**: `gemini extensions config google-workspace-mcp`
 
+The running server keeps the values it started with, so have the user restart the client session before authenticating.
+
 ### 3. Authenticate
 - **MCP mode**: call `start_google_auth` to open the browser OAuth flow
 - **CLI mode**: run any tool -- the first invocation opens the OAuth flow

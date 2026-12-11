@@ -5,7 +5,7 @@ Instructions for an AI agent setting up this server for a user.
 ## 1. Prerequisites
 
 - `uv` must be installed (`uv --version`). If it is missing, install it from https://docs.astral.sh/uv/getting-started/installation/.
-- Ask which Google services the user wants: `gmail`, `drive`, `calendar`, `docs`, `sheets`, `slides`, `forms`, `tasks`, `contacts`, `chat`, `appscript`, `search`. The server only requests OAuth scopes for the services it is started with.
+- Ask which Google services the user wants: `gmail`, `drive`, `calendar`, `docs`, `sheets`, `slides`, `forms`, `tasks`, `contacts`, `chat`, `appscript`. The server only requests OAuth scopes for the services it is started with.
 - The user needs a Google OAuth 2.0 client. Ask whether they already have one. If not, walk them through:
   1. Open https://console.cloud.google.com/ and create or select a project.
   2. Enable the APIs for the services they chose. One-click links for each are at https://workspacemcp.com/docs#authentication.
