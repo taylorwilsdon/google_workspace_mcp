@@ -8,6 +8,7 @@ export_doc_to_pdf, and list_spreadsheets — without requiring --tools drive.
 
 import sys
 import os
+from typing import Any
 
 import pytest
 
@@ -17,6 +18,8 @@ from auth.scopes import (
     BASE_SCOPES,
     CALENDAR_READONLY_SCOPE,
     CALENDAR_SCOPE,
+    CHAT_READONLY_SCOPE,
+    CHAT_SPACES_READONLY_SCOPE,
     CONTACTS_READONLY_SCOPE,
     CONTACTS_SCOPE,
     DRIVE_FILE_SCOPE,
@@ -156,6 +159,16 @@ class TestChatScopes:
         assert has_required_scopes(
             get_scopes_for_tools(["chat"]), tool._required_google_scopes
         )
+
+    @pytest.mark.parametrize(
+        "tool",
+        [get_messages, search_messages],
+        ids=lambda tool: tool.__name__,
+    )
+    def test_chat_read_tools_request_spaces_readonly(self, tool: Any) -> None:
+        """spaces().get() and spaces().list() need chat.spaces.readonly."""
+        assert CHAT_READONLY_SCOPE in tool._required_google_scopes
+        assert CHAT_SPACES_READONLY_SCOPE in tool._required_google_scopes
 
 
 class TestHasRequiredScopes:
