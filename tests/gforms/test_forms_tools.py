@@ -20,6 +20,7 @@ from gforms.forms_tools import (
     create_form,
     get_form,
     get_form_response,
+    list_form_responses,
     set_publish_settings,
 )
 
@@ -527,3 +528,72 @@ async def test_create_form_description_failure_returns_created_form_id():
     assert "Form ID: form_999" in result
     assert "description was not applied" in result
     assert "batch_update_form on form ID form_999" in result
+
+
+@pytest.mark.asyncio
+async def test_get_form_response_includes_respondent_email_and_quiz_score():
+    """A quiz response names who submitted it and what each answer scored."""
+    mock_service = Mock()
+    mock_service.forms().responses().get().execute.return_value = {
+        "responseId": "resp_quiz",
+        "respondentEmail": "ada@example.com",
+        "totalScore": 7.5,
+        "answers": {
+            "q_1": {
+                "questionId": "q_1",
+                "textAnswers": {"answers": [{"value": "Paris"}]},
+                "grade": {"score": 7.5, "correct": True},
+            }
+        },
+    }
+
+    result = await get_form_response.__wrapped__.__wrapped__(
+        mock_service, "user@example.com", "form_1", "resp_quiz"
+    )
+
+    assert "Respondent Email: ada@example.com" in result
+    assert "Total Score: 7.5" in result
+    assert "Question ID q_1: Paris (score 7.5, correct: True)" in result
+
+
+@pytest.mark.asyncio
+async def test_get_form_response_omits_quiz_fields_for_anonymous_form():
+    """A form that collects no emails and is not a quiz keeps the old lines."""
+    mock_service = Mock()
+    mock_service.forms().responses().get().execute.return_value = {
+        "responseId": "resp_plain",
+        "answers": {"q_1": {"questionId": "q_1", "textAnswers": {"answers": [{"value": "yes"}]}}},
+    }
+
+    result = await get_form_response.__wrapped__.__wrapped__(
+        mock_service, "user@example.com", "form_1", "resp_plain"
+    )
+
+    assert "Respondent Email" not in result
+    assert "Total Score" not in result
+    assert "Question ID q_1: yes" in result
+
+
+@pytest.mark.asyncio
+async def test_list_form_responses_includes_respondent_and_score():
+    """The list shows who answered and the quiz score when the API returns them."""
+    mock_service = Mock()
+    mock_service.forms().responses().list().execute.return_value = {
+        "responses": [
+            {
+                "responseId": "resp_1",
+                "respondentEmail": "ada@example.com",
+                "totalScore": 10,
+                "answers": {"q_1": {"questionId": "q_1"}},
+            },
+            {"responseId": "resp_2", "answers": {"q_1": {"questionId": "q_1"}}},
+        ]
+    }
+
+    result = await list_form_responses.__wrapped__.__wrapped__(
+        mock_service, "user@example.com", "form_1"
+    )
+
+    assert "ada@example.com" in result
+    assert "Score: 10" in result
+    assert "Response ID: resp_2" in result

@@ -363,6 +363,9 @@ async def get_form_response(
     response_id = response.get("responseId", "Unknown")
     create_time = response.get("createTime", "Unknown")
     last_submitted_time = response.get("lastSubmittedTime", "Unknown")
+    # Present only for forms that collect emails, and for quizzes.
+    respondent_email = response.get("respondentEmail")
+    total_score = response.get("totalScore")
 
     answers = response.get("answers", {})
     answer_details = []
@@ -378,15 +381,29 @@ async def get_form_response(
             )
         else:
             answer_text = "No answer provided"
-        answer_details.append(f"  Question ID {question_id}: {answer_text}")
+        # A quiz grades each answer; a form without grading has no `grade`.
+        grade = answer_data.get("grade") or {}
+        grade_parts = []
+        if grade.get("score") is not None:
+            grade_parts.append(f"score {grade['score']}")
+        if grade.get("correct") is not None:
+            grade_parts.append(f"correct: {grade['correct']}")
+        grade_text = f" ({', '.join(grade_parts)})" if grade_parts else ""
+        answer_details.append(f"  Question ID {question_id}: {answer_text}{grade_text}")
 
     answers_text = "\n".join(answer_details) if answer_details else "  No answers found"
+
+    respondent_lines = ""
+    if respondent_email:
+        respondent_lines += f"\n- Respondent Email: {respondent_email}"
+    if total_score is not None:
+        respondent_lines += f"\n- Total Score: {total_score}"
 
     result = f"""Form Response Details for {user_google_email}:
 - Form ID: {form_id}
 - Response ID: {response_id}
 - Created: {create_time}
-- Last Submitted: {last_submitted_time}
+- Last Submitted: {last_submitted_time}{respondent_lines}
 - Answers:
 {answers_text}"""
 
@@ -451,8 +468,14 @@ async def list_form_responses(
         last_submitted_time = response.get("lastSubmittedTime", "Unknown")
 
         answers_count = len(response.get("answers", {}))
+        # Who answered and the quiz score, when the API returns them.
+        respondent = response.get("respondentEmail")
+        total_score = response.get("totalScore")
+        extra = f" | Respondent: {respondent}" if respondent else ""
+        if total_score is not None:
+            extra += f" | Score: {total_score}"
         response_details.append(
-            f"  {i}. Response ID: {response_id} | Created: {create_time} | Last Submitted: {last_submitted_time} | Answers: {answers_count}"
+            f"  {i}. Response ID: {response_id} | Created: {create_time} | Last Submitted: {last_submitted_time} | Answers: {answers_count}{extra}"
         )
 
     pagination_info = (
