@@ -300,6 +300,28 @@ def test_serialize_form_item_grid_includes_row_and_column_structure():
     ]
 
 
+@pytest.mark.parametrize(
+    ("text_question", "expected_type"),
+    [
+        ({}, "TEXT"),
+        ({"paragraph": True}, "PARAGRAPH"),
+    ],
+)
+def test_serialize_form_item_text_question_type(text_question, expected_type):
+    """The API omits paragraph=false, so a short answer arrives as {}."""
+    item = {
+        "itemId": "text_item_1",
+        "title": "Your name",
+        "questionItem": {
+            "question": {"questionId": "q_text", "textQuestion": text_question}
+        },
+    }
+
+    serialized = _serialize_form_item(item, 1)
+
+    assert serialized["type"] == expected_type
+
+
 @pytest.mark.asyncio
 async def test_get_form_returns_structured_item_metadata():
     """get_form should include question IDs, options, and grid structure."""
