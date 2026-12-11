@@ -307,7 +307,9 @@ def test_serialize_form_item_grid_includes_row_and_column_structure():
         ({"paragraph": True}, "PARAGRAPH"),
     ],
 )
-def test_serialize_form_item_text_question_type(text_question, expected_type):
+def test_serialize_form_item_text_question_type(
+    text_question: dict[str, bool], expected_type: str
+) -> None:
     """The API omits paragraph=false, so a short answer arrives as {}."""
     item = {
         "itemId": "text_item_1",
