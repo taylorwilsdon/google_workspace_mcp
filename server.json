@@ -19,7 +19,7 @@
     }
   ],
   "status": "active",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "packages": [
     {
       "registryType": "pypi",
@@ -27,7 +27,7 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "2.10.0"
+      "version": "2.10.1"
     }
   ]
 }
