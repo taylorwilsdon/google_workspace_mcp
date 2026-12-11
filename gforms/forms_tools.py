@@ -37,7 +37,7 @@ def _get_question_type(question: Dict[str, Any]) -> str:
         return choice_question.get("type", "CHOICE")
 
     text_question = question.get("textQuestion")
-    if text_question:
+    if text_question is not None:
         return "PARAGRAPH" if text_question.get("paragraph") else "TEXT"
 
     if "rowQuestion" in question:
