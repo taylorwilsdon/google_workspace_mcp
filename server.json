@@ -1,7 +1,23 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.taylorwilsdon/workspace-mcp",
+  "title": "Google Workspace MCP",
   "description": "Google Workspace MCP server for Gmail, Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Chat.",
+  "websiteUrl": "https://workspacemcp.com",
+  "repository": {
+    "url": "https://github.com/taylorwilsdon/google_workspace_mcp",
+    "source": "github",
+    "id": "973788136"
+  },
+  "icons": [
+    {
+      "src": "https://workspacemcp.com/apple-touch-icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "180x180"
+      ]
+    }
+  ],
   "status": "active",
   "version": "2.10.0",
   "packages": [
