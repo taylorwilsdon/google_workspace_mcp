@@ -8,6 +8,7 @@ export_doc_to_pdf, and list_spreadsheets — without requiring --tools drive.
 
 import sys
 import os
+from typing import Any
 
 import pytest
 
@@ -164,13 +165,8 @@ class TestChatScopes:
         [get_messages, search_messages],
         ids=lambda tool: tool.__name__,
     )
-    def test_chat_read_tools_request_spaces_readonly(self, tool):
-        """get_messages and search_messages call spaces().get() / spaces().list().
-
-        They must request chat.spaces.readonly in addition to chat.messages.readonly,
-        or service-account (DWD) tokens are minted without the scope the API calls
-        require, and every call fails with ACCESS_TOKEN_SCOPE_INSUFFICIENT.
-        """
+    def test_chat_read_tools_request_spaces_readonly(self, tool: Any) -> None:
+        """spaces().get() and spaces().list() need chat.spaces.readonly."""
         assert CHAT_READONLY_SCOPE in tool._required_google_scopes
         assert CHAT_SPACES_READONLY_SCOPE in tool._required_google_scopes
 
