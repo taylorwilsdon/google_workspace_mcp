@@ -54,7 +54,7 @@ def test_optional_collapses_to_concrete_type():
     }
 
 
-def test_non_null_default_is_kept():
+def test_non_null_default_is_kept() -> None:
     schema = {"anyOf": [{"type": "boolean"}, {"type": "null"}], "default": False}
     assert portable_schema(schema) == {"type": "boolean", "default": False}
 
