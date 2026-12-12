@@ -103,6 +103,7 @@ def test_unquoted_rfc3339_passes_through() -> None:
         ("2026-05-15T10:30", None, "2026-05-15T10:30:00Z"),
         ("2026-07-01T09:00", "America/New_York", "2026-07-01T13:00:00Z"),
         ("2026-05-15T10:30:00.250", None, "2026-05-15T10:30:00.250000Z"),
+        ("2026-05-15T10:30:00.250", "America/New_York", "2026-05-15T14:30:00.250000Z"),
         ('"2026-11-10T00:00"', "Asia/Kolkata", "2026-11-09T18:30:00Z"),
     ],
 )
@@ -114,7 +115,27 @@ def test_offset_free_values_without_seconds_or_with_fractions(
 
 @pytest.mark.parametrize(
     "time_str",
-    ["2026-05-15T10:30Z", "2026-05-15T10:30:00.250Z", "2026-05-15T10:30+05:30"],
+    [
+        "2026-05-15T10:30Z",
+        "2026-05-15T10:30z",
+        "2026-05-15T10:30:00z",
+        "2026-05-15T10:30:00.250Z",
+        "2026-05-15T10:30+05:30",
+        "2026-05-15T10:30-05:00",
+    ],
 )
-def test_values_with_an_offset_pass_through(time_str: str) -> None:
-    assert _correct_time_format_for_api(time_str, "time_min") == time_str
+def test_values_with_an_offset_pass_through(
+    time_str: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="gcalendar.calendar_helpers"):
+        assert _correct_time_format_for_api(time_str, "time_min") == time_str
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("time_str", ["2026-02-30T10:30", "2026-05-15T25:00"])
+def test_unparseable_offset_free_datetime_warns_and_passes_through(
+    time_str: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="gcalendar.calendar_helpers"):
+        assert _correct_time_format_for_api(time_str, "time_min") == time_str
+    assert f"time_min '{time_str}' looks like it needs 'Z'" in caplog.text

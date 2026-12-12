@@ -661,9 +661,7 @@ def _correct_time_format_for_api(
         )
         return formatted
 
-    # Handle offset-free date-times: YYYY-MM-DDTHH:MM:SS, plus the forms without
-    # seconds (YYYY-MM-DDTHH:MM) or with fractional seconds, which RFC3339 query
-    # parameters such as timeMin would otherwise reject.
+    # Handle offset-free date-time formats
     if (
         len(time_str) >= 16
         and time_str[10] == "T"
