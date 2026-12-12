@@ -565,6 +565,47 @@ class TestMergePhones:
         result = _merge_phones(existing, [], "replace")
         assert result == []
 
+    def test_merge_deduplicates_displayed_value_when_canonical_form_differs(
+        self,
+    ) -> None:
+        existing = [
+            {
+                "value": "(555) 123-4567",
+                "canonicalForm": "+15551234567",
+                "type": "mobile",
+            }
+        ]
+        new = [{"value": "(555) 123-4567", "type": "mobile"}]
+        result = _merge_phones(existing, new, "merge")
+        assert result == existing
+
+    def test_remove_matches_canonical_form(self) -> None:
+        existing = [
+            {
+                "value": "(555) 123-4567",
+                "canonicalForm": "+15551234567",
+                "type": "mobile",
+            },
+            {"value": "+78482123456", "type": "work"},
+        ]
+        remove = [{"value": "+15551234567"}]
+        result = _merge_phones(existing, remove, "remove")
+        assert result == [{"value": "+78482123456", "type": "work"}]
+
+    def test_remove_matches_displayed_value_when_canonical_form_differs(
+        self,
+    ) -> None:
+        existing = [
+            {
+                "value": "(555) 123-4567",
+                "canonicalForm": "+15551234567",
+                "type": "mobile",
+            }
+        ]
+        remove = [{"value": "555-123-4567"}]
+        result = _merge_phones(existing, remove, "remove")
+        assert result == []
+
 
 # =============================================================================
 # _merge_emails
