@@ -492,8 +492,15 @@ def _merge_phones(
         Merged phone list.
     """
 
-    def phone_key(phone: Dict[str, Any]) -> str:
-        return _normalize_phone(phone.get("canonicalForm") or phone.get("value", ""))
+    def phone_keys(phone: Dict[str, Any]) -> set[str]:
+        # A stored number keeps the value as typed ("(555) 123-4567") next to
+        # its canonicalForm ("+15551234567"); either one identifies it.
+        keys = {
+            _normalize_phone(phone.get("canonicalForm") or ""),
+            _normalize_phone(phone.get("value") or ""),
+        }
+        keys.discard("")
+        return keys
 
     if mode == "replace":
         return new_phones
@@ -501,21 +508,17 @@ def _merge_phones(
         remove_normalized = {
             _normalize_phone(p["value"]) for p in new_phones if p.get("value")
         }
-        return [
-            p
-            for p in existing
-            if _normalize_phone(p.get("value", "")) not in remove_normalized
-        ]
+        return [p for p in existing if not phone_keys(p) & remove_normalized]
     # merge: add new entries that don't already exist (dedup by canonicalForm or normalized value)
     result = list(existing)
-    existing_keys = set()
+    existing_keys: set[str] = set()
     for p in existing:
-        existing_keys.add(phone_key(p))
+        existing_keys |= phone_keys(p)
     for p in new_phones:
-        canonical = phone_key(p)
-        if canonical not in existing_keys:
+        keys = phone_keys(p)
+        if not keys & existing_keys:
             result.append(p)
-            existing_keys.add(canonical)
+            existing_keys |= keys
     return result
 
 
