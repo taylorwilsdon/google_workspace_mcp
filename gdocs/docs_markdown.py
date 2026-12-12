@@ -141,6 +141,9 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
 
     lines: list[str] = []
     ordered_counters: dict[tuple[str, int], int] = {}
+    # Content column (indent + marker width) of the last item written at each
+    # nesting level, in any list
+    list_columns: dict[int, int] = {}
     prev_was_list = False
     footnote_defs: list[tuple[str, str]] = []
 
@@ -173,7 +176,7 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
                 if _is_checklist(lists_meta, list_id, nesting):
                     checked = _is_checked(para)
                     checkbox = "[x]" if checked else "[ ]"
-                    indent = "  " * nesting
+                    default_indent = "  " * nesting
                     cb_text = (
                         _convert_paragraph_text(
                             para,
@@ -186,18 +189,37 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
                         if checked
                         else text
                     )
-                    lines.append(f"{indent}- {checkbox} {cb_text}")
+                    marker, item_text = "- ", f"{checkbox} {cb_text}"
                 elif _is_ordered_list(lists_meta, list_id, nesting):
                     key = (list_id, nesting)
                     ordered_counters[key] = ordered_counters.get(key, 0) + 1
                     counter = ordered_counters[key]
-                    indent = "   " * nesting
-                    lines.append(f"{indent}{counter}. {text}")
+                    default_indent = "   " * nesting
+                    marker, item_text = f"{counter}. ", text
                 else:
-                    indent = "  " * nesting
-                    lines.append(f"{indent}- {text}")
+                    default_indent = "  " * nesting
+                    marker, item_text = "- ", text
+                for level in [level for level in list_columns if level > nesting]:
+                    del list_columns[level]
+                # An item is nested only when indented to its parent's content
+                # column: "- " needs 2 spaces, "1. " 3 and "10. " 4. The parent
+                # is the closest item above it at a lower level.
+                parent_column = next(
+                    (
+                        list_columns[level]
+                        for level in range(nesting - 1, -1, -1)
+                        if level in list_columns
+                    ),
+                    None,
+                )
+                indent = (
+                    " " * parent_column if parent_column is not None else default_indent
+                )
+                list_columns[nesting] = len(indent) + len(marker)
+                lines.append(f"{indent}{marker}{item_text}")
                 prev_was_list = True
             else:
+                list_columns.clear()
                 if prev_was_list:
                     ordered_counters.clear()
                     lines.append("")
@@ -215,6 +237,7 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
                     lines.append("")
 
         elif "table" in element:
+            list_columns.clear()
             if prev_was_list:
                 ordered_counters.clear()
                 lines.append("")
