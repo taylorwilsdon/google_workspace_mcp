@@ -2134,10 +2134,11 @@ async def query_freebusy(
 
     # Parse the response
     calendars = freebusy_result.get("calendars", {})
+    groups = freebusy_result.get("groups", {})
     time_min_result = freebusy_result.get("timeMin", formatted_time_min)
     time_max_result = freebusy_result.get("timeMax", formatted_time_max)
 
-    if not calendars:
+    if not calendars and not groups:
         return f"No free/busy information found for the requested calendars for {user_google_email}."
 
     # Format the output
@@ -2146,6 +2147,20 @@ async def query_freebusy(
         f"Time range: {time_min_result} to {time_max_result}",
         "",
     ]
+
+    for group_id, group_data in groups.items():
+        output_lines.append(f"Group: {group_id}")
+        errors = group_data.get("errors", [])
+        if errors:
+            output_lines.append("  Errors:")
+            for error in errors:
+                domain = error.get("domain", "unknown")
+                reason = error.get("reason", "unknown")
+                output_lines.append(f"    - {domain}: {reason}")
+        else:
+            members = group_data.get("calendars", [])
+            output_lines.append(f"  Members: {', '.join(members) or 'none'}")
+        output_lines.append("")
 
     for cal_id, cal_data in calendars.items():
         output_lines.append(f"Calendar: {cal_id}")
