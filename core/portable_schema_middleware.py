@@ -15,7 +15,7 @@ _SUBSCHEMA_MAP_KEYS = ("properties", "patternProperties", "$defs", "definitions"
 
 
 def portable_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a copy of ``schema`` without null unions or ``const``.
+    """Return a copy of ``schema`` without null unions, null defaults or ``const``.
 
     Pydantic renders ``Optional[T] = None`` as ``anyOf: [T, {type: null}]`` and
     ``Literal["x"]`` as ``const: "x"``. Gemini's function-declaration schema
@@ -23,6 +23,8 @@ def portable_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     catalog. Optional parameters are already absent from ``required``, and
     arguments are validated against the Python signature rather than this
     schema, so dropping the null branch changes nothing at runtime.
+    ``default: null`` goes with it: some clients fill omitted arguments from
+    schema defaults and then reject ``null`` against the remaining type.
     """
     node = dict(schema)
     for key in _SUBSCHEMA_KEYS:
@@ -48,6 +50,8 @@ def portable_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
             node = {**variants[0], **node}
         else:
             node[key] = variants
+    if "default" in node and node["default"] is None:
+        del node["default"]
     return node
 
 

@@ -1,5 +1,6 @@
 """Tests for PortableSchemaMiddleware (issue #1099)."""
 
+import inspect
 import json
 from typing import Literal, Optional
 
@@ -49,9 +50,13 @@ def test_optional_collapses_to_concrete_type():
     }
     assert portable_schema(schema) == {
         "type": "string",
-        "default": None,
         "description": "Page token.",
     }
+
+
+def test_non_null_default_is_kept() -> None:
+    schema = {"anyOf": [{"type": "boolean"}, {"type": "null"}], "default": False}
+    assert portable_schema(schema) == {"type": "boolean", "default": False}
 
 
 def test_optional_literal_becomes_enum():
@@ -59,11 +64,7 @@ def test_optional_literal_becomes_enum():
         "anyOf": [{"const": "image", "type": "string"}, {"type": "null"}],
         "default": None,
     }
-    assert portable_schema(schema) == {
-        "type": "string",
-        "enum": ["image"],
-        "default": None,
-    }
+    assert portable_schema(schema) == {"type": "string", "enum": ["image"]}
 
 
 def test_multi_variant_union_keeps_non_null_branches():
@@ -134,12 +135,8 @@ async def test_listed_schema_is_portable_and_optional_args_still_work():
         )
 
     properties = tool.input_schema["properties"]
-    assert properties["page_token"] == {"type": "string", "default": None}
-    assert properties["search_type"] == {
-        "type": "string",
-        "enum": ["image"],
-        "default": None,
-    }
+    assert properties["page_token"] == {"type": "string"}
+    assert properties["search_type"] == {"type": "string", "enum": ["image"]}
     assert tool.input_schema["required"] == ["query"]
     assert json.loads(omitted.content[0].text) == ["q", None, None]
     assert json.loads(explicit_null.content[0].text) == ["q", None, None]
@@ -162,8 +159,9 @@ async def test_registered_null_default_args_accept_explicit_null():
         # Its default is USER_GOOGLE_EMAIL, which is None only when that is unset.
         if tool.name == "start_google_auth":
             continue
-        for name, prop in tool.parameters.get("properties", {}).items():
-            if "default" not in prop or prop["default"] is not None:
+        signature = inspect.signature(tool.fn)
+        for name in tool.parameters.get("properties", {}):
+            if signature.parameters[name].default is not None:
                 continue
             try:
                 TypeAdapter(tool.fn.__annotations__[name]).validate_python(None)
