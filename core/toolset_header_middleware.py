@@ -45,6 +45,16 @@ def requested_tools() -> Optional[set[str]]:
     return tools.union(*(toolset_tools.get(name, ()) for name in toolsets))
 
 
+def is_backing_tool_requested(component, allowed: Optional[set[str]]) -> bool:
+    """Whether a resource template or prompt fits the request's tool selection.
+
+    A component backed by a tool (see ``backed_by_tool``) follows that tool;
+    one backed by no tool is not narrowed.
+    """
+    backing = getattr(getattr(component, "fn", None), "_backing_tool", None)
+    return allowed is None or backing is None or backing in allowed
+
+
 class ToolsetHeaderMiddleware(Middleware):
     """Hide and refuse tools outside the request's X-MCP-Toolsets / X-MCP-Tools.
 
@@ -64,4 +74,34 @@ class ToolsetHeaderMiddleware(Middleware):
         name = context.message.name
         if allowed is not None and name not in allowed:
             raise NotFoundError(f"Unknown tool: {name!r}")
+        return await call_next(context)
+
+    async def on_list_resource_templates(
+        self, context: MiddlewareContext, call_next: CallNext
+    ):
+        templates = await call_next(context)
+        allowed = requested_tools()
+        return [t for t in templates if is_backing_tool_requested(t, allowed)]
+
+    async def on_read_resource(self, context: MiddlewareContext, call_next: CallNext):
+        allowed = requested_tools()
+        if allowed is not None:
+            uri = str(context.message.uri)
+            template = await context.fastmcp_context.fastmcp.get_resource_template(uri)
+            if not is_backing_tool_requested(template, allowed):
+                raise NotFoundError(f"Unknown resource: {uri!r}")
+        return await call_next(context)
+
+    async def on_list_prompts(self, context: MiddlewareContext, call_next: CallNext):
+        prompts = await call_next(context)
+        allowed = requested_tools()
+        return [p for p in prompts if is_backing_tool_requested(p, allowed)]
+
+    async def on_get_prompt(self, context: MiddlewareContext, call_next: CallNext):
+        allowed = requested_tools()
+        if allowed is not None:
+            name = context.message.name
+            prompt = await context.fastmcp_context.fastmcp.get_prompt(name)
+            if not is_backing_tool_requested(prompt, allowed):
+                raise NotFoundError(f"Unknown prompt: {name!r}")
         return await call_next(context)

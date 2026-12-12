@@ -517,7 +517,7 @@ async def test_api_error_respects_mask_error_details(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook", ["on_call_tool", "on_get_prompt"])
+@pytest.mark.parametrize("hook", ["on_call_tool", "on_get_prompt", "on_read_resource"])
 async def test_handler_errors_reraise_without_middleware_error_log(
     monkeypatch, caplog, hook
 ):
@@ -531,3 +531,38 @@ async def test_handler_errors_reraise_without_middleware_error_log(
             await getattr(AuthInfoMiddleware(), hook)(SimpleNamespace(), call_next)
 
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["on_get_prompt", "on_read_resource"])
+async def test_prompts_and_resource_reads_resolve_identity(monkeypatch, hook):
+    fastmcp_context = _FakeFastMCPContext()
+    access_token = SimpleNamespace(email="u@example.com", claims={})
+    monkeypatch.setattr(
+        "auth.auth_info_middleware.get_access_token", lambda: access_token
+    )
+    seen = {}
+
+    async def call_next(context):
+        seen.update(fastmcp_context.state)
+        return "ok"
+
+    context = SimpleNamespace(fastmcp_context=fastmcp_context)
+    assert await getattr(AuthInfoMiddleware(), hook)(context, call_next) == "ok"
+    assert seen["authenticated_user_email"] == "u@example.com"
+
+
+@pytest.mark.asyncio
+async def test_authenticate_resolves_identity_outside_middleware(monkeypatch):
+    """completion/complete bypasses middleware, so its handler calls authenticate()."""
+    fastmcp_context = _FakeFastMCPContext()
+    access_token = SimpleNamespace(email="u@example.com", claims={})
+    monkeypatch.setattr(
+        "auth.auth_info_middleware.get_access_token", lambda: access_token
+    )
+
+    await AuthInfoMiddleware().authenticate(fastmcp_context)
+
+    assert_request_scoped_identity(
+        fastmcp_context, email="u@example.com", via="fastmcp_oauth"
+    )

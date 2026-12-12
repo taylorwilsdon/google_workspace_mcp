@@ -43,6 +43,7 @@ from core.file_limits import (
 )
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.config import get_transport_mode
+from core.context import report_progress
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
@@ -1574,6 +1575,7 @@ async def _fetch_search_result_headers(
         )
 
     for chunk_start in range(0, len(message_ids), GMAIL_SEARCH_HEADER_BATCH_SIZE):
+        await report_progress(chunk_start, len(message_ids))
         if chunk_start:
             await asyncio.sleep(GMAIL_REQUEST_DELAY)
         chunk_ids = message_ids[
@@ -2164,6 +2166,7 @@ async def get_gmail_messages_content_batch(
 
     # Process in smaller chunks to prevent SSL connection exhaustion
     for chunk_start in range(0, len(message_ids), GMAIL_BATCH_SIZE):
+        await report_progress(chunk_start, len(message_ids))
         chunk_ids = message_ids[chunk_start : chunk_start + GMAIL_BATCH_SIZE]
         results: Dict[str, Dict] = {}
 
@@ -4426,6 +4429,7 @@ async def get_gmail_threads_content_batch(
 
     # Process in smaller chunks to prevent SSL connection exhaustion
     for chunk_start in range(0, len(thread_ids), GMAIL_BATCH_SIZE):
+        await report_progress(chunk_start, len(thread_ids))
         chunk_ids = thread_ids[chunk_start : chunk_start + GMAIL_BATCH_SIZE]
         results: Dict[str, Dict] = {}
 

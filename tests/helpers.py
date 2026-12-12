@@ -3,6 +3,8 @@
 import io
 import warnings
 
+import auth.service_decorator as service_decorator
+
 
 def _make_minimal_pdf(text: str = "Hello World") -> bytes:
     """Build a tiny valid PDF with one page containing *text* using pypdf."""
@@ -46,3 +48,24 @@ def _make_minimal_pdf(text: str = "Hello World") -> bytes:
     buf = io.BytesIO()
     writer.write(buf)
     return buf.getvalue()
+
+
+def authenticate_with(monkeypatch, service, email: str = "user@example.com") -> None:
+    """Make every @require_google_service call get ``service`` for ``email``.
+
+    The real decorators stay in place; only the credential lookup is replaced.
+    """
+
+    async def _no_auth_context(_tool_name):
+        return None, None, None
+
+    async def _authenticate(*_args):
+        return service, email
+
+    monkeypatch.setattr(service_decorator, "_user_email_is_managed", lambda: False)
+    monkeypatch.setattr(service_decorator, "_get_auth_context", _no_auth_context)
+    monkeypatch.setattr(service_decorator, "_detect_oauth_version", lambda *_: False)
+    monkeypatch.setattr(service_decorator, "_authenticate_service", _authenticate)
+    monkeypatch.setattr(
+        service_decorator, "_get_configured_user_google_email", lambda: email
+    )

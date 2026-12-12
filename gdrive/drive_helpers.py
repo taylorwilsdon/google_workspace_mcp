@@ -23,12 +23,19 @@ from urllib.request import url2pathname
 from weakref import WeakValueDictionary
 
 import httpx
+from fastmcp.resources import ResourceContent, ResourceResult
 from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest, MediaIoBaseDownload, MediaIoBaseUpload
 
 from auth.service_decorator import require_google_service
 from core.attachment_storage import resolve_local_attachment
-from core.file_limits import download_media_bytes
+from core.file_limits import (
+    FileTooLargeError,
+    download_media_bytes,
+    ensure_within_file_size_limit,
+    get_stateless_inline_max_bytes,
+    report_download_progress,
+)
 from core.http_utils import (
     PrivateHostError,
     redact_url as _redact_url,
@@ -1121,8 +1128,14 @@ async def _download_file_to_temp(
                 chunksize=STREAMED_DOWNLOAD_CHUNK_SIZE_BYTES,
             )
             done = False
+            received = 0
             while not done:
-                _status, done = await loop.run_in_executor(None, downloader.next_chunk)
+                status, done = await loop.run_in_executor(None, downloader.next_chunk)
+                if status is not None:
+                    await report_download_progress(
+                        received, status.resumable_progress, status.total_size
+                    )
+                    received = status.resumable_progress
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -1749,3 +1762,100 @@ def base64_block_for_file(path: Path, max_bytes: int) -> List[str]:
         ]
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     return [f"\n📦 Base64 content ({len(encoded)} chars, standard base64):", encoded]
+
+
+# Native Google files a resource read exports, mapped to the export MIME type.
+RESOURCE_EXPORT_MIME_TYPES = {
+    GOOGLE_DOCS_MIME_TYPE: "text/plain",
+    GOOGLE_SHEETS_MIME_TYPE: "text/csv",
+    GOOGLE_SLIDES_MIME_TYPE: "text/plain",
+    GOOGLE_DRAWINGS_MIME_TYPE: "image/png",
+}
+
+
+async def read_drive_file_resource(service, file_id: str) -> ResourceResult:
+    """Read a Drive file as MCP resource content.
+
+    Native Docs/Sheets/Slides are exported as text/CSV and Drawings as PNG. Other
+    files keep their own MIME type: text-like ones as text, the rest as a blob.
+    Reads stop at the inline limit (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, or
+    WORKSPACE_MCP_MAX_FILE_BYTES if lower) because the content is held in memory.
+    """
+    file_id, metadata = await resolve_drive_item(
+        service, file_id, extra_fields="name, size, webViewLink"
+    )
+    mime_type = metadata.get("mimeType", "")
+    export_mime_type = RESOURCE_EXPORT_MIME_TYPES.get(mime_type)
+    if mime_type.startswith(GOOGLE_APPS_MIME_PREFIX) and export_mime_type is None:
+        raise UserInputError(
+            f"Drive item {file_id} is a {mime_type}, which has no file content to read."
+        )
+
+    limits = {
+        "file_name": metadata.get("name"),
+        "file_id": file_id,
+        "web_view_link": metadata.get("webViewLink"),
+        "max_bytes": get_stateless_inline_max_bytes(),
+    }
+    try:
+        # Declared Drive size is only meaningful for binary downloads (not exports).
+        if export_mime_type is None:
+            ensure_within_file_size_limit(metadata.get("size"), **limits)
+        content = await download_media_bytes(
+            _media_request(service, file_id, export_mime_type), **limits
+        )
+    except FileTooLargeError as e:
+        raise UserInputError(
+            f"Drive file {file_id} is over the {limits['max_bytes']:,}-byte limit for "
+            "reading a file as a resource (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, "
+            "or WORKSPACE_MCP_MAX_FILE_BYTES if lower). Use get_drive_file_content "
+            "or get_drive_file_download_url instead."
+        ) from e
+
+    served_mime_type = export_mime_type or mime_type or "application/octet-stream"
+    if _is_text_like_mime_type(served_mime_type):
+        try:
+            text = content.decode("utf-8")
+            return ResourceResult([ResourceContent(text, mime_type=served_mime_type)])
+        except UnicodeDecodeError:
+            pass
+    return ResourceResult([ResourceContent(content, mime_type=served_mime_type)])
+
+
+async def complete_drive_file_ids(service, value: str, limit: int) -> List[str]:
+    """IDs of files whose name contains ``value``, most recently modified first."""
+    query = f"trashed = false and mimeType != '{FOLDER_MIME_TYPE}'"
+    if value:
+        query += f" and name contains '{escape_drive_query_value(value)}'"
+    response = await asyncio.to_thread(
+        service.files()
+        .list(
+            q=query,
+            pageSize=limit,
+            orderBy="modifiedTime desc",
+            fields="files(id)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute
+    )
+    return [item["id"] for item in response.get("files", [])]
+
+
+def tool_result_text(result: Any) -> str:
+    """Text of a tool result: the string itself, or a ToolResult's text blocks."""
+    if isinstance(result, str):
+        return result
+    return "\n".join(block.text for block in result.content if block.type == "text")
+
+
+def review_document_prompt(content: str, focus: str) -> str:
+    """Instructions for reviewing a Drive document, followed by its content."""
+    focus_clause = f", focusing on {focus}" if focus else ""
+    return (
+        f"Review the document below{focus_clause}. For each problem (errors, unclear "
+        "passages, gaps, inconsistencies), quote the passage and suggest a concrete "
+        "fix. End with the three changes that matter most. If the content says it "
+        "was truncated, read the rest with get_drive_file_content before reviewing.\n\n"
+        f"{content}"
+    )

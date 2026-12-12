@@ -15,6 +15,7 @@ from auth.permissions import is_action_denied
 from mcp.types import ToolAnnotations
 
 from auth.service_decorator import require_google_service
+from core.context import report_progress
 from core.server import server
 from core.utils import UserInputError, handle_http_errors
 
@@ -449,6 +450,7 @@ async def list_tasks(
             break
         tasks.extend(more_tasks)
         results_remaining -= len(more_tasks)
+        await report_progress(len(tasks), len(tasks) + results_remaining)
 
     if not tasks:
         return f"No tasks found in task list {task_list_id} for {user_google_email}."
