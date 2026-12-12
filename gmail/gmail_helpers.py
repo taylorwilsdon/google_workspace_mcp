@@ -2437,3 +2437,15 @@ async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
         if _http_error_status(exc) == 404:
             raise _draft_not_found(draft_id) from exc
         raise
+
+
+def summarize_inbox_prompt(search_results: str) -> str:
+    """Instructions for summarizing Gmail search results, followed by them."""
+    return (
+        "Summarize the email below for me. Group it into: needs my reply or action, "
+        "worth knowing, and can be ignored. For each item give sender, subject and one "
+        "line on what it is about, and say what action I should take. Use "
+        "get_gmail_message_content or get_gmail_thread_content when a snippet is not "
+        "enough to judge.\n\n"
+        f"{search_results}"
+    )

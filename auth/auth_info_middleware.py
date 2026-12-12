@@ -376,16 +376,28 @@ class AuthInfoMiddleware(Middleware):
                     f"session_id={session_id}"
                 )
 
-    async def on_call_tool(self, context: MiddlewareContext, call_next):
-        """Extract auth info from token and set in context state"""
-        logger.debug("Processing tool call authentication")
+    async def authenticate(self, fastmcp_context) -> None:
+        """Resolve the caller's identity for a request that bypasses middleware.
+
+        FastMCP routes ``completion/complete`` straight to its handler, so the
+        completion handler calls this before it touches Google APIs.
+        """
+        await self._process_request_for_auth(
+            MiddlewareContext(message=None, fastmcp_context=fastmcp_context)
+        )
+
+    async def _call_authenticated(
+        self, context: MiddlewareContext, call_next, kind: str
+    ):
+        """Resolve the caller's identity, then run the request handler."""
+        logger.debug("Processing %s authentication", kind)
 
         try:
             await self._process_request_for_auth(context)
 
-            logger.debug("Passing to next handler")
+            logger.debug("Passing %s to next handler", kind)
             result = await call_next(context)
-            logger.debug("Handler completed")
+            logger.debug("%s handler completed", kind)
             return result
 
         except Exception as e:
@@ -394,26 +406,18 @@ class AuthInfoMiddleware(Middleware):
                 or "GoogleAuthenticationError" in str(type(e))
                 or "Access denied: Cannot retrieve credentials" in str(e)
             ):
-                logger.info(f"Authentication check failed: {e}")
+                logger.info(f"Authentication check failed in {kind}: {e}")
             raise
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        """Extract auth info from token and set in context state"""
+        return await self._call_authenticated(context, call_next, "tool call")
 
     async def on_get_prompt(self, context: MiddlewareContext, call_next):
         """Extract auth info for prompt requests too"""
-        logger.debug("Processing prompt authentication")
+        return await self._call_authenticated(context, call_next, "prompt")
 
-        try:
-            await self._process_request_for_auth(context)
-
-            logger.debug("Passing prompt to next handler")
-            result = await call_next(context)
-            logger.debug("Prompt handler completed")
-            return result
-
-        except Exception as e:
-            if (
-                isinstance(e, GatewayIdentityError)
-                or "GoogleAuthenticationError" in str(type(e))
-                or "Access denied: Cannot retrieve credentials" in str(e)
-            ):
-                logger.info(f"Authentication check failed in prompt: {e}")
-            raise
+    async def on_read_resource(self, context: MiddlewareContext, call_next):
+        """Extract auth info for resource reads, which call Google APIs too"""
+        await self.check_resource_access(context)
+        return await self._call_authenticated(context, call_next, "resource read")

@@ -229,3 +229,71 @@ def test_always_load_entry_for_a_filtered_tool_warns_without_marking(
         if "Always-load entry 'send_gmail_message'" in record.getMessage()
     ] == [logging.WARNING]
     assert set(get_tool_components(server)) == {"search_gmail_messages"}
+
+
+def test_filtering_a_tool_removes_resources_and_prompts_backed_by_it() -> None:
+    server = FastMCP(name="test")
+
+    @server.tool
+    def kept_tool() -> str:
+        return ""
+
+    @server.tool
+    def dropped_tool() -> str:
+        return ""
+
+    @server.resource("test://kept/{item_id}")
+    @tool_registry.backed_by_tool("kept_tool")
+    def kept_resource(item_id: str) -> str:
+        return item_id
+
+    @server.resource("test://dropped/{item_id}")
+    @tool_registry.backed_by_tool("dropped_tool")
+    def dropped_resource(item_id: str) -> str:
+        return item_id
+
+    @server.prompt
+    @tool_registry.backed_by_tool("dropped_tool")
+    def dropped_prompt() -> str:
+        return ""
+
+    @server.prompt
+    def unbacked_prompt() -> str:
+        return ""
+
+    set_disabled_tools({"dropped_tool"})
+    filter_server_tools(server)
+
+    keys = {key.split("@")[0] for key in server.local_provider._components}
+    assert keys == {
+        "tool:kept_tool",
+        "template:test://kept/{item_id}",
+        "prompt:unbacked_prompt",
+    }
+
+
+def test_component_is_available_only_with_its_backing_tool() -> None:
+    server = FastMCP(name="test")
+
+    @server.tool
+    def backing_tool() -> str:
+        return ""
+
+    @server.resource("test://items/{item_id}")
+    @tool_registry.backed_by_tool("backing_tool")
+    def item(item_id: str) -> str:
+        return item_id
+
+    @server.prompt
+    def unbacked_prompt() -> str:
+        return ""
+
+    available = tool_registry.is_component_available
+    assert available(server, "template", "test://items/{item_id}")
+    assert available(server, "prompt", "unbacked_prompt")
+    assert not available(server, "prompt", "missing_prompt")
+
+    # A backing tool removed after the template was kept (e.g. a race with a
+    # later filter) must still hide the template from completions.
+    server.local_provider.remove_tool("backing_tool")
+    assert not available(server, "template", "test://items/{item_id}")

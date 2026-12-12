@@ -276,6 +276,15 @@ SERVICE_MODULES = {
 }
 VALID_SERVICES = frozenset(SERVICE_MODULES)
 
+# Modules registering a loaded service's MCP resources, prompts and argument
+# completions. These are not tools, so they add nothing to the tool list.
+SERVICE_RESOURCE_MODULES = {
+    "gmail": "gmail.gmail_resources",
+    "drive": "gdrive.drive_resources",
+    "calendar": "gcalendar.calendar_resources",
+    "tasks": "gtasks.tasks_resources",
+}
+
 # Every icon is a double-width emoji with no variation selector, so the startup
 # service grid stays aligned across terminals.
 SERVICE_ICONS = {
@@ -866,6 +875,8 @@ def main():
     for tool in tools_to_import:
         try:
             tool_imports[tool]()
+            if tool in SERVICE_RESOURCE_MODULES:
+                import_module(SERVICE_RESOURCE_MODULES[tool])
             loaded.append(tool)
         except ModuleNotFoundError as exc:
             logger.error("Failed to import tool '%s': %s", tool, exc, exc_info=True)

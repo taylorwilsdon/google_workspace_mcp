@@ -1321,3 +1321,54 @@ async def _manage_calendar_acl(
     if action == "update_sharing":
         return f"Updated sharing on calendar '{calendar_id}':\n{_format_acl_rule(rule)}"
     return f"Removed sharing rule '{rule_id}' from calendar '{calendar_id}'."
+
+
+def _matches(value: str, *fields: Optional[str]) -> bool:
+    """Whether ``value`` occurs, ignoring case, in any of ``fields``."""
+    needle = value.lower()
+    return any(needle in (field or "").lower() for field in fields)
+
+
+async def complete_calendar_ids(service, value: str, limit: int) -> List[str]:
+    """IDs of the user's calendars whose ID or name contains ``value``."""
+    response = await asyncio.to_thread(
+        service.calendarList()
+        .list(maxResults=250, fields="items(id,summary,summaryOverride)")
+        .execute
+    )
+    ids = [
+        item["id"]
+        for item in response.get("items", [])
+        if _matches(value, item["id"], item.get("summary"), item.get("summaryOverride"))
+    ]
+    return ids[:limit]
+
+
+async def complete_upcoming_event_ids(
+    service, calendar_id: str, value: str, limit: int
+) -> List[str]:
+    """IDs of the next upcoming events in ``calendar_id`` matching ``value``."""
+    params: Dict[str, Any] = {
+        "calendarId": calendar_id,
+        "timeMin": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "singleEvents": True,
+        "orderBy": "startTime",
+        "maxResults": limit,
+        "fields": "items(id)",
+    }
+    if value:
+        params["q"] = value
+    response = await asyncio.to_thread(service.events().list(**params).execute)
+    return [item["id"] for item in response.get("items", [])]
+
+
+def prepare_meeting_prompt(event_details: str) -> str:
+    """Instructions for preparing a meeting brief, followed by the event."""
+    return (
+        "Prepare me for the meeting below. Cover its purpose and agenda, who attends "
+        "and why they matter, what I should read or decide beforehand, and open "
+        "questions to raise. Where those tools are available, use search_gmail_messages "
+        "and search_drive_files with the meeting title and attendees to find related "
+        "threads and documents, and cite what you used.\n\n"
+        f"{event_details}"
+    )

@@ -95,6 +95,57 @@ def is_tool_enabled(tool_name: str) -> bool:
     return tool_name in _enabled_tools
 
 
+def backed_by_tool(tool_name: str):
+    """Mark a resource template or prompt as another way to reach ``tool_name``.
+
+    It reads the same data with the same scopes, so it is removed whenever tier,
+    permission, read-only or block-list filtering removes that tool.
+    """
+
+    def decorator(func: Callable) -> Callable:
+        func._backing_tool = tool_name
+        return func
+
+    return decorator
+
+
+def remove_orphaned_components(server) -> int:
+    """Remove resources and prompts whose backing tool is no longer registered."""
+    lp = getattr(server, "local_provider", None)
+    if lp is None:
+        return 0
+    tools = set(get_tool_components(server))
+    orphaned = [
+        key
+        for key, component in getattr(lp, "_components", {}).items()
+        if getattr(getattr(component, "fn", None), "_backing_tool", None)
+        not in (None, *tools)
+    ]
+    for key in orphaned:
+        logger.debug("Removing '%s': its backing tool was filtered out", key)
+        lp._remove_component(key)
+    return len(orphaned)
+
+
+def is_component_available(
+    server, kind: str, name: str, allowed: Optional[Set[str]] = None
+) -> bool:
+    """Whether a resource template or prompt is still served with its backing tool.
+
+    ``kind`` is ``"template"`` (``name`` is the URI template) or ``"prompt"``.
+    ``allowed`` narrows the backing tools further, as per-request headers do.
+    """
+    lp = getattr(server, "local_provider", None)
+    tools = set(get_tool_components(server))
+    for key, component in getattr(lp, "_components", {}).items():
+        if key.rsplit("@", 1)[0] == f"{kind}:{name}":
+            backing = getattr(getattr(component, "fn", None), "_backing_tool", None)
+            return backing is None or (
+                backing in tools and (allowed is None or backing in allowed)
+            )
+    return False
+
+
 def conditional_tool(server, tool_name: str):
     """
     Decorator that conditionally registers a tool based on the enabled tools set.
@@ -275,6 +326,8 @@ def filter_server_tools(server) -> int:
             )
             continue
         tools_removed += 1
+
+    remove_orphaned_components(server)
 
     if tools_removed > 0:
         enabled_count = len(enabled_tools) if enabled_tools is not None else "all"

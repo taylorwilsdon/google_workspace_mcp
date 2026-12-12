@@ -165,6 +165,12 @@ import gslides.slides_tools
 import gtasks.tasks_tools
 import gsearch.search_tools
 
+# Resources, prompts and argument completions (not tools)
+import gmail.gmail_resources
+import gdrive.drive_resources
+import gcalendar.calendar_resources
+import gtasks.tasks_resources
+
 # Configure tool registration
 wrap_server_tool_method(server)
 

@@ -157,6 +157,21 @@ This project is [MIT licensed](LICENSE) —
 
 Each page lists every tool with its tier, parameters, required scopes, and example prompts. The [complete reference](https://workspacemcp.com/docs?utm_source=github.com&utm_medium=referral&utm_campaign=readme&utm_content=services-docs-all) covers all twelve in one place.
 
+### Resources, prompts and completions
+
+Clients that support them also get the following. They are not tools and add nothing to the tool list. Each is backed by a tool and disappears when `--tools`, `--tool-tier`, `--permissions`, `--read-only` or `--disabled-tools` filters that tool out.
+
+| Service | Resource templates | Prompts | Argument completion |
+|---|---|---|---|
+| Drive | `gdrive://files/{file_id}`: Docs and Slides as text, Sheets as CSV, Drawings as PNG, other files as their own type, up to `WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES` | `review_document` | `file_id`, by file name |
+| Gmail | `gmail://messages/{message_id}`, `gmail://threads/{thread_id}` | `summarize_inbox` | - |
+| Calendar | `gcalendar://calendars/{calendar_id}/events/{event_id}` | `prepare_meeting` | `calendar_id`, upcoming `event_id` |
+| Tasks | `gtasks://lists/{task_list_id}/tasks`, `gtasks://lists/{task_list_id}/tasks/{task_id}` | - | `task_list_id` |
+
+IDs in resource URIs must be percent-encoded, as RFC 6570 requires: calendar IDs often contain `#` and `@`, so the Brazilian holidays calendar is `gcalendar://calendars/pt.brazilian%23holiday%40group.v.calendar.google.com/events/{event_id}`. Per-request `X-MCP-Tools` / `X-MCP-Toolsets` headers narrow resources, prompts and completions along with their backing tools.
+
+Long Drive downloads and multi-page Gmail and Tasks reads also send MCP progress notifications when the client requests them.
+
 > 💬 **Google Chat** needs a one-time Chat app configuration and a Workspace account - see the [Chat setup FAQ](https://workspacemcp.com/welcome/faq?utm_source=github.com&utm_medium=referral&utm_campaign=readme&utm_content=services-chat-faq).
 
 ## Quick Start

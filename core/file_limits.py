@@ -36,6 +36,8 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 
+from core.context import report_progress
+
 _ENV_NAME = "WORKSPACE_MCP_MAX_FILE_BYTES"
 _OFFICE_XML_ENV_NAME = "WORKSPACE_MCP_MAX_OFFICE_XML_BYTES"
 _STATELESS_INLINE_ENV_NAME = "WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES"
@@ -70,6 +72,8 @@ _MEDIA_DOWNLOAD_CHUNK_SIZE_BYTES = 256 * 1024  # 256 KiB
 # Stream read size when a byte cap is active. Keep small so we can abort
 # near the ceiling even when Content-Length is absent.
 _STREAM_READ_SIZE_BYTES = 64 * 1024  # 64 KiB
+# Downloads report MCP progress once per this many bytes, not once per chunk.
+_PROGRESS_STEP_BYTES = 1024 * 1024  # 1 MiB
 
 # Error bodies are diagnostic data, not file payloads. They must still be
 # bounded or an upstream/proxy error can bypass the configured memory guard.
@@ -374,6 +378,14 @@ def _authorize_headers(
     return headers
 
 
+async def report_download_progress(
+    before: int, after: int, total: Optional[int] = None
+) -> None:
+    """Report download progress each time another ``_PROGRESS_STEP_BYTES`` arrive."""
+    if before // _PROGRESS_STEP_BYTES != after // _PROGRESS_STEP_BYTES:
+        await report_progress(after, total or None)
+
+
 async def _download_media_bytes_uncapped(request_obj: Any) -> bytes:
     """Download via MediaIoBaseDownload (full response may be buffered per chunk)."""
     fh = io.BytesIO()
@@ -381,8 +393,14 @@ async def _download_media_bytes_uncapped(request_obj: Any) -> bytes:
         fh, request_obj, chunksize=_MEDIA_DOWNLOAD_CHUNK_SIZE_BYTES
     )
     done = False
+    received = 0
     while not done:
-        _status, done = await asyncio.to_thread(downloader.next_chunk)
+        status, done = await asyncio.to_thread(downloader.next_chunk)
+        if status is not None:
+            await report_download_progress(
+                received, status.resumable_progress, status.total_size
+            )
+            received = status.resumable_progress
     return fh.getvalue()
 
 
@@ -402,11 +420,13 @@ async def _accumulate_capped_stream(
     # aiter_bytes() yields decoded bytes. It is only comparable to the file-byte
     # limit for identity responses. Capped requests ask for identity below, but
     # keep this guard for non-compliant intermediaries.
+    declared_total: Optional[int] = None
     if content_length is not None and content_encoding in {"", "identity"}:
         try:
             declared = int(content_length)
         except ValueError:
             declared = None
+        declared_total = declared
         if declared is not None and declared > limit:
             # Close without reading the body into process memory.
             _raise_too_large(
@@ -438,6 +458,7 @@ async def _accumulate_capped_stream(
                 kind=kind,
             )
         buf.write(chunk)
+        await report_download_progress(buffered_size, next_size, declared_total)
         buffered_size = next_size
     return buf.getvalue()
 
