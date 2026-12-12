@@ -7,7 +7,7 @@ import pytest
 from gsheets.sheets_tools import append_table_rows
 
 
-def _create_mock_service():
+def _create_mock_service() -> Mock:
     mock_service = Mock()
     mock_service.spreadsheets().get().execute = Mock(
         return_value={
@@ -18,7 +18,9 @@ def _create_mock_service():
     return mock_service
 
 
-async def _call_append_table_rows(service, values):
+async def _call_append_table_rows(
+    service: Mock, values: str | list[list[str | int | None]]
+) -> str:
     """Call the undecorated implementation to keep auth out of unit tests."""
     impl = append_table_rows.__wrapped__.__wrapped__
     return await impl(
@@ -32,7 +34,9 @@ async def _call_append_table_rows(service, values):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("values", [[["Ada", None, 42]], '[["Ada", null, 42]]'])
-async def test_append_table_rows_leaves_null_cells_empty(values):
+async def test_append_table_rows_leaves_null_cells_empty(
+    values: str | list[list[str | int | None]],
+) -> None:
     service = _create_mock_service()
 
     await _call_append_table_rows(service, values)
