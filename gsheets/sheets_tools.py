@@ -1870,7 +1870,8 @@ async def append_table_rows(
         spreadsheet_id (str): The ID of the spreadsheet. Required.
         table_id (str): The ID of the table to append to (get from list_sheet_tables). Required.
         values (Union[str, List[List]]): 2D array of values to append. Each inner
-            list is one row. Can be a JSON string or Python list. Required.
+            list is one row; null leaves a cell empty. Can be a JSON string or
+            Python list. Required.
 
     Returns:
         str: Confirmation message with the number of rows appended.
@@ -1925,6 +1926,9 @@ async def append_table_rows(
             )
         cells = []
         for val in row_values:
+            if val is None:
+                cells.append({})
+                continue
             cells.append({"userEnteredValue": _to_extended_value(val)})
         rows.append({"values": cells})
 
