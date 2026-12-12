@@ -496,6 +496,46 @@ async def test_run_script_function():
     )
 
 
+_SCRIPT_EXCEPTION_ERROR: Dict[str, Any] = {
+    "code": 3,
+    "message": "ScriptError",
+    "details": [
+        {
+            "@type": "type.googleapis.com/google.apps.script.v1.ExecutionError",
+            "errorMessage": "Cannot read properties of null (reading 'getRange')",
+            "errorType": "TypeError",
+            "scriptStackTraceElements": [
+                {"function": "readSheet", "lineNumber": 12},
+                {"function": "myFunction", "lineNumber": 3},
+            ],
+        }
+    ],
+}
+
+
+@pytest.mark.asyncio
+async def test_run_script_function_reports_script_exception() -> None:
+    """A script exception shows the ExecutionError message and stack trace."""
+    mock_service = Mock()
+    mock_service.scripts().run.return_value.execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+
+    result = await _run_script_function_impl(
+        service=mock_service,
+        user_google_email="test@example.com",
+        script_id="test123",
+        function_name="myFunction",
+        deployment_id="deploy123",
+    )
+
+    assert "Execution failed" in result
+    assert "TypeError: Cannot read properties of null (reading 'getRange')" in result
+    assert "at readSheet (line 12)" in result
+    assert "at myFunction (line 3)" in result
+
+
 @pytest.mark.asyncio
 async def test_run_script_function_uses_only_api_executable_deployment():
     """HEAD and non-executable deployments are skipped."""
@@ -1723,6 +1763,25 @@ async def test_list_script_triggers_execution_error():
     }
 
     with pytest.raises(RuntimeError, match="Script function not found"):
+        await _list_script_triggers_impl(
+            service=mock_service,
+            user_google_email="test@example.com",
+            script_id="script123",
+            deployment_id="deployment123",
+        )
+
+
+@pytest.mark.asyncio
+async def test_list_script_triggers_reports_script_exception() -> None:
+    """A trigger helper exception carries the ExecutionError message."""
+    mock_service = Mock()
+    mock_service.projects().getContent().execute.return_value = {"files": []}
+    mock_service.scripts().run().execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+
+    with pytest.raises(RuntimeError, match=r"TypeError: Cannot read properties"):
         await _list_script_triggers_impl(
             service=mock_service,
             user_google_email="test@example.com",
