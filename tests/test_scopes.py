@@ -8,6 +8,7 @@ export_doc_to_pdf, and list_spreadsheets — without requiring --tools drive.
 
 import sys
 import os
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -174,14 +175,14 @@ class TestChatScopes:
         assert CHAT_SPACES_READONLY_SCOPE in tool._required_google_scopes
 
 
-def _forms_readonly_permission():
+def _forms_readonly_permission() -> None:
     set_permissions({"forms": "readonly"})
 
 
 class TestFormsScopes:
     """Every Forms read tool can authenticate with the scopes forms requests."""
 
-    def teardown_method(self):
+    def teardown_method(self) -> None:
         set_read_only(False)
         permissions_module._PERMISSIONS = None
 
@@ -195,7 +196,9 @@ class TestFormsScopes:
         [get_form, get_form_response, list_form_responses],
         ids=lambda tool: tool.__name__,
     )
-    def test_requested_scopes_cover_forms_read_tools(self, configure, tool):
+    def test_requested_scopes_cover_forms_read_tools(
+        self, configure: Callable[[], None], tool: Any
+    ) -> None:
         configure()
         assert has_required_scopes(
             get_scopes_for_tools(["forms"]), tool._required_google_scopes
