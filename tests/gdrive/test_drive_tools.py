@@ -2656,6 +2656,43 @@ async def test_import_to_google_doc_accepts_markdown_content(mock_resolve_folder
     assert "Successfully imported" in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_name, title",
+    [
+        ("Notes v1.2", "Notes v1.2"),
+        ("Minutes 11.12.2026", "Minutes 11.12.2026"),
+        ("Plan. Final draft", "Plan. Final draft"),
+        ("Budget 2025/2026.md", "Budget 2025/2026"),
+        ("My Doc.md", "My Doc"),
+        ("Report.bin", "Report"),
+        ("Report", "Report"),
+    ],
+)
+@patch("gdrive.drive_helpers.resolve_folder_id", new_callable=AsyncMock)
+async def test_import_to_google_doc_title_drops_only_the_extension(
+    mock_resolve_folder, file_name, title
+):
+    mock_resolve_folder.return_value = "root"
+    mock_service = Mock()
+    mock_service.files().create().execute.return_value = {
+        "id": "doc123",
+        "mimeType": "application/vnd.google-apps.document",
+    }
+
+    result = await _unwrap(import_to_google_doc)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name=file_name,
+        content="# Title",
+        source_format="md",
+    )
+
+    body = mock_service.files.return_value.create.call_args.kwargs["body"]
+    assert body["name"] == title
+    assert f"Successfully imported '{title}'" in result
+
+
 # ---------------------------------------------------------------------------
 # Drive shortcut resolution
 # ---------------------------------------------------------------------------

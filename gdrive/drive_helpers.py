@@ -1580,6 +1580,14 @@ async def _list_shared_drives_impl(
     return "\n".join(parts)
 
 
+def _import_title(file_name: str) -> str:
+    """Drop a trailing file extension; keep other dots and any slashes."""
+    base, _, ext = file_name.rpartition(".")
+    if base and ext.isalnum() and not ext.isdigit():
+        return base
+    return file_name
+
+
 async def _import_with_conversion(
     service,
     *,
@@ -1648,7 +1656,7 @@ async def _import_with_conversion(
             raise ValueError(
                 f"Unsupported source_format: '{source_format}'. Supported: {supported}."
             )
-        doc_name = Path(file_name).stem if Path(file_name).suffix else file_name
+        doc_name = _import_title(file_name)
         # body.mimeType is the Google Apps target; the PUT carries the source type,
         # so Drive converts exactly as it does for an inline import.
         upload_url = await initiate_resumable_upload_session(
@@ -1683,7 +1691,7 @@ async def _import_with_conversion(
     )
 
     # Clean up file name (remove extension since it becomes a Google Apps file)
-    doc_name = Path(file_name).stem if Path(file_name).suffix else file_name
+    doc_name = _import_title(file_name)
 
     # Resolve folder
     resolved_folder_id = await resolve_folder_id(service, folder_id)
