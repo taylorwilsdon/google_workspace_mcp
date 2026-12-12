@@ -374,7 +374,6 @@ def _http_port_conflict(host: str, port: int) -> str | None:
                     s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 s.bind(address)
         except OSError as e:
-            # An unavailable candidate is fine if the host also has a usable address.
             if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
                 return str(e)
             unavailable = str(e)

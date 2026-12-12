@@ -30,13 +30,16 @@ def _listener(port: int = 0, host: str = "127.0.0.1") -> socket.socket:
     return srv
 
 
-@pytest.fixture
-def ipv6_listener() -> Iterator[socket.socket]:
+def _ipv6_listener() -> socket.socket:
     try:
-        listener = _listener(host="::1")
+        return _listener(host="::1")
     except OSError:
         pytest.skip("IPv6 loopback unavailable")
-    with listener:
+
+
+@pytest.fixture
+def ipv6_listener() -> Iterator[socket.socket]:
+    with _ipv6_listener() as listener:
         yield listener
 
 
@@ -156,9 +159,9 @@ def _start_server(tmp_path, *args: str, **env: str) -> subprocess.CompletedProce
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_streamable_http_port_conflict_is_logged_at_error(
-    tmp_path: Path, host: str, request: pytest.FixtureRequest
+    tmp_path: Path, host: str
 ) -> None:
-    srv = request.getfixturevalue("ipv6_listener") if host == "::1" else _listener()
+    srv = _ipv6_listener() if host == "::1" else _listener()
     with srv:
         port = srv.getsockname()[1]
         result = _start_server(
