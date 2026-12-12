@@ -2671,8 +2671,8 @@ async def test_import_to_google_doc_accepts_markdown_content(mock_resolve_folder
 )
 @patch("gdrive.drive_helpers.resolve_folder_id", new_callable=AsyncMock)
 async def test_import_to_google_doc_title_drops_only_the_extension(
-    mock_resolve_folder, file_name, title
-):
+    mock_resolve_folder: AsyncMock, file_name: str, title: str
+) -> None:
     mock_resolve_folder.return_value = "root"
     mock_service = Mock()
     mock_service.files().create().execute.return_value = {
