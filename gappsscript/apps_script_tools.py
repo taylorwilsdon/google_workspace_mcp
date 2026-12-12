@@ -493,6 +493,23 @@ async def _update_script_content_impl(
     return "\n".join(output)
 
 
+def _format_script_error(error: Dict[str, Any]) -> str:
+    """Describe a scripts.run error with the script's own message and stack trace.
+
+    The Status message is developer-facing; what the function threw is in the
+    ExecutionError inside ``details``.
+    """
+    lines = [error.get("message", "Unknown error")]
+    for detail in error.get("details") or []:
+        message, error_type = detail.get("errorMessage"), detail.get("errorType")
+        if message:
+            lines.append(f"{error_type}: {message}" if error_type else message)
+        for frame in detail.get("scriptStackTraceElements") or []:
+            function = frame.get("function", "unknown")
+            lines.append(f"  at {function} (line {frame.get('lineNumber', '?')})")
+    return "\n".join(lines)
+
+
 async def _run_script_function_impl(
     service: Any,
     user_google_email: str,
@@ -530,8 +547,7 @@ async def _run_script_function_impl(
     )
 
     if "error" in response:
-        error_details = response["error"]
-        error_message = error_details.get("message", "Unknown error")
+        error_message = _format_script_error(response["error"])
         return f"Execution failed\nFunction: {function_name}\nError: {error_message}"
 
     result = response.get("response", {}).get("result")
@@ -1789,7 +1805,7 @@ async def _run_trigger_admin(
     )
 
     if "error" in response:
-        message = response["error"].get("message", "Unknown error")
+        message = _format_script_error(response["error"])
         raise RuntimeError(f"{function_name} execution failed: {message}")
 
     result = response.get("response", {}).get("result")
