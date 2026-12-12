@@ -30,6 +30,7 @@ A1_PART_REGEX = re.compile(r"^([A-Za-z]*)(\d*)$")
 SHEET_TITLE_SAFE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 COLUMN_LETTER_REGEX = re.compile(r"^[A-Za-z]+$")
 QUOTED_SHEET_ONLY_REGEX = re.compile(r"^'(?:[^']|'')+'$")
+QUOTED_SHEET_PREFIX_REGEX = re.compile(r"'((?:[^']|'')*)'!")
 MERGE_TYPES = ("MERGE_ALL", "MERGE_COLUMNS", "MERGE_ROWS")
 PASTE_TYPES = (
     "PASTE_NORMAL",
@@ -82,7 +83,8 @@ def _split_sheet_and_range(range_name: str) -> tuple[Optional[str], str]:
         return None, range_name
 
     if range_name.startswith("'"):
-        closing = range_name.find("'!")
+        match = QUOTED_SHEET_PREFIX_REGEX.match(range_name)
+        closing = match.end(1) if match else range_name.find("'!")
         if closing != -1:
             sheet_name = range_name[1:closing].replace("''", "'")
             a1_range = range_name[closing + 2 :]
