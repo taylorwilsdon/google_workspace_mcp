@@ -136,6 +136,24 @@ def test_grid_range_to_a1_defaults_omitted_starts_to_zero_when_end_exists(
 
 
 @pytest.mark.parametrize(
+    "grid_range, title, expected",
+    [
+        (
+            {"sheetId": 0, "endRowIndex": 2, "endColumnIndex": 2},
+            "My Sheet",
+            "'My Sheet'!A1:B2",
+        ),
+        ({"sheetId": 0}, "My Sheet", "'My Sheet'"),
+        ({"sheetId": 0, "endRowIndex": 1, "endColumnIndex": 1}, "It's", "'It''s'!A1"),
+    ],
+)
+def test_grid_range_to_a1_quotes_sheet_titles_that_need_it(
+    grid_range: dict[str, int], title: str, expected: str
+) -> None:
+    assert _grid_range_to_a1(grid_range, {0: title}) == expected
+
+
+@pytest.mark.parametrize(
     "range_name, expected",
     [
         ("Sheet1!A1:B2", ("Sheet1", "A1:B2")),
