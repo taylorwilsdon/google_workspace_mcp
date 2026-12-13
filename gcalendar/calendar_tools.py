@@ -24,6 +24,7 @@ from gcalendar.calendar_helpers import (
     _create_calendar,
     _format_event_detail_lines,
     _format_event_time,
+    _format_freebusy_errors,
     _get_meeting_link,
     _manage_calendar_acl,
     _move_event,
@@ -2152,11 +2153,7 @@ async def query_freebusy(
         output_lines.append(f"Group: {group_id}")
         errors = group_data.get("errors", [])
         if errors:
-            output_lines.append("  Errors:")
-            for error in errors:
-                domain = error.get("domain", "unknown")
-                reason = error.get("reason", "unknown")
-                output_lines.append(f"    - {domain}: {reason}")
+            output_lines.extend(_format_freebusy_errors(errors))
         else:
             members = group_data.get("calendars", [])
             output_lines.append(f"  Members: {', '.join(members) or 'none'}")
@@ -2168,11 +2165,7 @@ async def query_freebusy(
         # Check for errors
         errors = cal_data.get("errors", [])
         if errors:
-            output_lines.append("  Errors:")
-            for error in errors:
-                domain = error.get("domain", "unknown")
-                reason = error.get("reason", "unknown")
-                output_lines.append(f"    - {domain}: {reason}")
+            output_lines.extend(_format_freebusy_errors(errors))
             output_lines.append("")
             continue
 

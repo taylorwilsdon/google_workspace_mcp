@@ -85,6 +85,35 @@ async def test_query_freebusy_lists_group_members() -> None:
 
 
 @pytest.mark.asyncio
+async def test_query_freebusy_group_without_members() -> None:
+    result = await _query(
+        {"groups": {"team@example.com": {"calendars": []}}},
+        ["team@example.com"],
+    )
+
+    assert "Group: team@example.com\n  Members: none" in result
+
+
+@pytest.mark.asyncio
+async def test_query_freebusy_reports_calendar_error() -> None:
+    result = await _query(
+        {
+            "calendars": {
+                "missing@example.com": {
+                    "errors": [{"domain": "calendar", "reason": "notFound"}]
+                }
+            }
+        },
+        ["missing@example.com"],
+    )
+
+    assert (
+        "Calendar: missing@example.com\n  Errors:\n    - calendar: notFound" in result
+    )
+    assert "Status:" not in result
+
+
+@pytest.mark.asyncio
 async def test_query_freebusy_without_groups_is_unchanged() -> None:
     result = await _query(
         {"calendars": {"primary": {"busy": []}}},
