@@ -2,6 +2,7 @@
 
 import sys
 import os
+from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
@@ -236,6 +237,118 @@ class TestTextFormatting:
     def test_italic(self):
         md = convert_doc_to_markdown(SIMPLE_DOC)
         assert "*italic*" in md
+
+
+class TestTextColors:
+    """include_colors is opt-in and defaults to False (no behavior change)."""
+
+    COLORED_DOC = {
+        "title": "Colored Test",
+        "body": {
+            "content": [
+                {"sectionBreak": {"sectionStyle": {}}},
+                {
+                    "paragraph": {
+                        "elements": [
+                            {"textRun": {"content": "Plain, ", "textStyle": {}}},
+                            {
+                                "textRun": {
+                                    "content": "purple",
+                                    "textStyle": {
+                                        "bold": True,
+                                        "foregroundColor": {
+                                            "color": {
+                                                "rgbColor": {
+                                                    "red": 0.45098039,
+                                                    "green": 0.25098039,
+                                                    "blue": 0.54901961,
+                                                }
+                                            }
+                                        },
+                                    },
+                                }
+                            },
+                            {"textRun": {"content": " text.\n", "textStyle": {}}},
+                        ],
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                    }
+                },
+            ]
+        },
+    }
+
+    THEME_COLOR_DOC = {
+        "title": "Theme Colored Test",
+        "body": {
+            "content": [
+                {
+                    "paragraph": {
+                        "elements": [
+                            {
+                                "textRun": {
+                                    "content": "Themed\n",
+                                    "textStyle": {
+                                        "foregroundColor": {
+                                            "color": {"themeColor": "TEXT1"}
+                                        }
+                                    },
+                                }
+                            }
+                        ],
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                    }
+                }
+            ]
+        },
+    }
+
+    def test_color_omitted_by_default(self):
+        """Without include_colors, output is unchanged for existing callers."""
+        md = convert_doc_to_markdown(self.COLORED_DOC)
+        assert md == "Plain, **purple** text.\n"
+        assert "[color:" not in md
+
+    def test_color_annotated_when_opted_in(self):
+        md = convert_doc_to_markdown(self.COLORED_DOC, include_colors=True)
+        assert md == "Plain, **purple** [color: #73408c] text.\n"
+
+    def test_theme_color_not_annotated(self):
+        """A theme color has no fixed hex value, so it is left unannotated."""
+        md = convert_doc_to_markdown(self.THEME_COLOR_DOC, include_colors=True)
+        assert "[color:" not in md
+        assert "Themed" in md
+
+    RED = {"foregroundColor": {"color": {"rgbColor": {"red": 1.0}}}}
+    BLUE = {"foregroundColor": {"color": {"rgbColor": {"blue": 1.0}}}}
+    LINK = {"link": {"url": "https://example.com"}}
+
+    @pytest.mark.parametrize(
+        "runs, expected",
+        [
+            (
+                [("Hel", {**RED, "bold": True}), ("lo", RED), (" there\n", {})],
+                "**Hel**lo [color: #ff0000] there\n",
+            ),
+            ([("Hello", {}), (" ", RED), ("world\n", {})], "Hello world\n"),
+            ([("Owner ", RED), ("next\n", {})], "Owner [color: #ff0000] next\n"),
+            (
+                [("see ", {}), ("docs", {**RED, **LINK}), ("\n", {})],
+                "see [docs](https://example.com) [color: #ff0000]\n",
+            ),
+            (
+                [("re", {**RED, **LINK}), ("ad", {**BLUE, **LINK}), ("\n", {})],
+                "[re](https://example.com) [color: #ff0000]"
+                "[ad](https://example.com) [color: #0000ff]\n",
+            ),
+        ],
+    )
+    def test_color_annotated_once_per_visible_run_group(self, runs, expected):
+        elements = [
+            {"textRun": {"content": content, "textStyle": style}}
+            for content, style in runs
+        ]
+        doc = {"body": {"content": [{"paragraph": {"elements": elements}}]}}
+        assert convert_doc_to_markdown(doc, include_colors=True) == expected
 
 
 class TestTextLinks:
@@ -499,11 +612,151 @@ class TestTables:
         assert "| Alice | 30 |" in md
 
 
+def _numbered_list_doc(
+    items: list[tuple[str, int]],
+    nesting_levels: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a doc with one numbered list from (text, nesting level) pairs."""
+    content = [{"sectionBreak": {"sectionStyle": {}}}]
+    for text, level in items:
+        content.append(
+            {
+                "paragraph": {
+                    "elements": [
+                        {"textRun": {"content": f"{text}\n", "textStyle": {}}}
+                    ],
+                    "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                    "bullet": {"listId": "kix.num001", "nestingLevel": level},
+                }
+            }
+        )
+    return {
+        "title": "Numbered List Test",
+        "lists": {
+            "kix.num001": {
+                "listProperties": {
+                    "nestingLevels": nesting_levels
+                    or [
+                        {"glyphType": "DECIMAL"},
+                        {"glyphType": "ALPHA"},
+                        {"glyphType": "ROMAN"},
+                    ]
+                }
+            }
+        },
+        "body": {"content": content},
+    }
+
+
+def _list_items_by_depth(markdown: str) -> list[tuple[int, str]]:
+    """Return (depth, text) for each list item as a CommonMark parser nests it."""
+    depth, items = 0, []
+    for token in MarkdownIt().parse(markdown):
+        if token.type in ("bullet_list_open", "ordered_list_open"):
+            depth += 1
+        elif token.type in ("bullet_list_close", "ordered_list_close"):
+            depth -= 1
+        elif token.type == "inline":
+            items.append((depth, token.content))
+    return items
+
+
 class TestLists:
     def test_unordered(self):
         md = convert_doc_to_markdown(LIST_DOC)
         assert "- Item one" in md
         assert "- Item two" in md
+
+    def test_nested_numbering_restarts_under_each_parent(self) -> None:
+        doc = _numbered_list_doc(
+            [
+                ("First step", 0),
+                ("Detail A", 1),
+                ("Detail B", 1),
+                ("Second step", 0),
+                ("Detail C", 1),
+                ("Sub detail", 2),
+                ("Detail D", 1),
+                ("Sub detail", 2),
+            ]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. First step\n"
+            "   1. Detail A\n"
+            "   2. Detail B\n"
+            "2. Second step\n"
+            "   1. Detail C\n"
+            "      1. Sub detail\n"
+            "   2. Detail D\n"
+            "      1. Sub detail\n"
+        )
+
+    def test_other_list_item_does_not_restart_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("First step", 0), ("Detail A", 1), ("Other list", 0), ("Detail B", 1)]
+        )
+        doc["lists"]["kix.num002"] = doc["lists"]["kix.num001"]
+        doc["body"]["content"][3]["paragraph"]["bullet"]["listId"] = "kix.num002"
+        md = convert_doc_to_markdown(doc)
+        assert md == (
+            "1. First step\n   1. Detail A\n1. Other list\n\n   2. Detail B\n"
+        )
+        assert _list_items_by_depth(md)[-1] == (2, "Detail B")
+
+    def test_empty_parent_item_restarts_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("Parent", 0), ("Child A", 1), ("", 0), ("Child B", 1)]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. Parent\n   1. Child A\n   1. Child B\n"
+        )
+
+    def test_bullet_items_nest_under_numbered_items(self) -> None:
+        doc = _numbered_list_doc(
+            [("Install", 0), ("Needs Python", 1), ("Configure", 0), ("Set token", 1)],
+            nesting_levels=[{"glyphType": "DECIMAL"}, {"glyphSymbol": "●"}],
+        )
+        md = convert_doc_to_markdown(doc)
+        assert md == "1. Install\n   - Needs Python\n2. Configure\n   - Set token\n"
+        assert _list_items_by_depth(md) == [
+            (1, "Install"),
+            (2, "Needs Python"),
+            (1, "Configure"),
+            (2, "Set token"),
+        ]
+
+    def test_items_nest_under_two_digit_numbers(self) -> None:
+        items = [(f"Step {i}", 0) for i in range(1, 11)]
+        doc = _numbered_list_doc(items + [("Detail", 1), ("Sub detail", 2)])
+        md = convert_doc_to_markdown(doc)
+        assert md.endswith("10. Step 10\n    1. Detail\n       1. Sub detail\n")
+        assert _list_items_by_depth(md)[-3:] == [
+            (1, "Step 10"),
+            (2, "Detail"),
+            (3, "Sub detail"),
+        ]
+
+    @pytest.mark.parametrize(
+        "separator",
+        [
+            {"paragraph": {"elements": [{"textRun": {"content": "Note\n"}}]}},
+            TABLE_DOC["body"]["content"][1],
+        ],
+        ids=["paragraph", "table"],
+    )
+    def test_item_after_list_break_ignores_earlier_list(
+        self, separator: dict[str, Any]
+    ) -> None:
+        items = [(f"Step {i}", 0) for i in range(1, 11)]
+        doc = _numbered_list_doc(items + [("Detail", 1)])
+        doc["body"]["content"].insert(-1, separator)
+        assert convert_doc_to_markdown(doc).endswith("\n\n   1. Detail\n")
+
+    def test_skipped_level_nests_under_current_parent(self) -> None:
+        doc = _numbered_list_doc([("A", 0), ("B", 1), ("C", 2), ("D", 0), ("E", 3)])
+        assert convert_doc_to_markdown(doc) == (
+            "1. A\n   1. B\n      1. C\n2. D\n   - E\n"
+        )
 
 
 CHECKLIST_DOC = {
@@ -771,6 +1024,79 @@ class TestSmartChips:
         }
         md = convert_doc_to_markdown(doc)
         assert "2026-01-15" in md
+
+    def test_dropdown_chip_renders_selected_value_in_table(self):
+        def cell(*elements):
+            return {"content": [{"paragraph": {"elements": list(elements)}}]}
+
+        def dropdown(display_value):
+            return {
+                "dropdown": {
+                    "dropdownId": "kix.dd1",
+                    "dropdownProperties": {
+                        "dropdownDefinitionId": "kix.def1",
+                        "selectedOptionId": "dropdownItem.open",
+                        "displayValue": display_value,
+                    },
+                }
+            }
+
+        def text(content):
+            return {"textRun": {"content": content}}
+
+        doc = {
+            "title": "Test",
+            "body": {
+                "content": [
+                    {
+                        "table": {
+                            "tableRows": [
+                                {
+                                    "tableCells": [
+                                        cell(text("Task\n")),
+                                        cell(text("Status\n")),
+                                    ]
+                                },
+                                {
+                                    "tableCells": [
+                                        cell(text("Fix access\n")),
+                                        cell(dropdown("Completed"), text("\n")),
+                                    ]
+                                },
+                                {
+                                    "tableCells": [
+                                        cell(text("Try venue\n")),
+                                        cell(dropdown("Open | Blocked"), text("\n")),
+                                    ]
+                                },
+                            ]
+                        }
+                    }
+                ]
+            },
+        }
+        md = convert_doc_to_markdown(doc)
+        assert "| Fix access | Completed |" in md
+        assert "| Try venue | Open \\| Blocked |" in md
+
+    def test_dropdown_chip_without_value(self):
+        doc = {
+            "title": "Test",
+            "body": {
+                "content": [
+                    {
+                        "paragraph": {
+                            "elements": [
+                                {"textRun": {"content": "Status: "}},
+                                {"dropdown": {"dropdownProperties": {}}},
+                                {"textRun": {"content": "\n"}},
+                            ]
+                        }
+                    }
+                ]
+            },
+        }
+        assert convert_doc_to_markdown(doc) == "Status:\n"
 
     def test_inline_image(self):
         doc = {

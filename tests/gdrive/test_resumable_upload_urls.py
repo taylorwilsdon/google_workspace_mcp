@@ -478,6 +478,34 @@ async def test_import_session_converts_source_to_target(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_name, title",
+    [
+        ("Notes v1.2", "Notes v1.2"),
+        ("Minutes 11.12.2026", "Minutes 11.12.2026"),
+        ("Plan. Final draft", "Plan. Final draft"),
+        ("Budget 2025/2026.md", "Budget 2025/2026"),
+    ],
+)
+async def test_import_session_title_drops_only_the_extension(
+    folder: AsyncMock, file_name: str, title: str
+) -> None:
+    service = _service()
+
+    result = await _unwrap(import_to_google_doc)(
+        service=service,
+        user_google_email="user@example.com",
+        file_name=file_name,
+        source_format="md",
+        return_upload_url=True,
+    )
+
+    (_, _), kwargs = service._http.request.call_args
+    assert json.loads(kwargs["body"])["name"] == title
+    assert f"import '{title}'" in result
+
+
+@pytest.mark.asyncio
 async def test_import_requires_source_format():
     service = _service()
     with pytest.raises(ValueError, match="source_format is required"):
@@ -729,7 +757,7 @@ class TestOfferedOnlyWithoutLocalFiles:
 
         async with Client(mcp) as client:
             (tool,) = await client.list_tools()
-            assert set(tool.inputSchema["properties"]) == {"file_name", "file_path"}
+            assert set(tool.input_schema["properties"]) == {"file_name", "file_path"}
 
             ok = await client.call_tool("fn", {"file_name": "n", "file_path": "/x"})
             assert ok.content[0].text == "n:/x:False"
@@ -797,7 +825,7 @@ async def main():
     with patch.object(sd, '_authenticate_service', auth):
         async with Client(server) as client:
             tools = {t.name: t for t in await client.list_tools()}
-            props = {n: sorted(tools[n].inputSchema['properties']) for n in NAMES}
+            props = {n: sorted(tools[n].input_schema['properties']) for n in NAMES}
             print('PROPS:' + json.dumps(props))
             if CALL:
                 result = await client.call_tool(

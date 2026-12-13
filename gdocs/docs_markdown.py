@@ -7,9 +7,10 @@ Converts Google Docs API JSON responses to clean Markdown, preserving:
 - Ordered and unordered lists with nesting
 - Checklists with checked/unchecked state
 - Tables with header row separators
-- Smart chips: person (@mentions), rich links, dates, inline images,
-  footnotes, horizontal rules, auto-text (page numbers), equations
+- Smart chips: person (@mentions), rich links, dates, dropdowns, inline
+  images, footnotes, horizontal rules, auto-text (page numbers), equations
 - Document tabs (multi-tab and nested child tabs)
+- Explicit RGB text color as a trailing ``[color: #rrggbb]`` note (opt-in)
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
-from gdocs.docs_links import resolve_link_target, text_run_link
+from gdocs.docs_links import resolve_link_target
 
 logger = logging.getLogger(__name__)
 
@@ -38,15 +39,31 @@ HEADING_MAP = {
 }
 
 
-def convert_doc_to_markdown(doc: dict[str, Any]) -> str:
+SUGGESTION_INSERT_MARKERS = ("{++", "++}")
+SUGGESTION_DELETE_MARKERS = ("{--", "--}")
+SUGGESTION_LEGEND = (
+    "> Pending suggestions are shown inline: {++inserted text++}, "
+    "{--deleted text--}. Suggested text formatting is shown as if accepted.\n\n"
+)
+_SUGGESTION_KEYS = (
+    "suggestedInsertionIds",
+    "suggestedDeletionIds",
+    "suggestedTextStyleChanges",
+)
+
+
+def convert_doc_to_markdown(doc: dict[str, Any], include_colors: bool = False) -> str:
     """Convert a Google Docs API document response to markdown.
 
     Supports both legacy (top-level body) and tab-aware responses
     (includeTabsContent=True). For multi-tab docs, each tab gets a
     heading separator. Single-tab docs render without a tab heading.
+    Pending suggestions (SUGGESTIONS_INLINE view) are marked as
+    {++inserted++} and {--deleted--}, with a legend at the top.
 
     Args:
         doc: The document JSON from docs.documents.get()
+        include_colors: Mark text with an explicit RGB color as ``[color: #rrggbb]``
 
     Returns:
         Markdown string
@@ -54,24 +71,46 @@ def convert_doc_to_markdown(doc: dict[str, Any]) -> str:
     tabs = doc.get("tabs", [])
 
     if tabs:
-        return _convert_tabs_to_markdown(tabs)
+        markdown = _convert_tabs_to_markdown(tabs, include_colors=include_colors)
+    else:
+        # Legacy: no tabs, use top-level body/lists/footnotes/inlineObjects
+        markdown = _convert_body_to_markdown(doc, include_colors=include_colors)
 
-    # Legacy: no tabs, use top-level body/lists/footnotes/inlineObjects
-    return _convert_body_to_markdown(doc)
+    rendered: list[tuple[str, dict[str, Any]]] = []
+    _collect_tabs(tabs, rendered)
+    if any(
+        _has_pending_suggestions([tab_doc.get("body"), tab_doc.get("footnotes")])
+        for _, tab_doc in rendered or [("", doc)]
+    ):
+        return SUGGESTION_LEGEND + markdown
+    return markdown
 
 
-def _convert_tabs_to_markdown(tabs: list[dict[str, Any]]) -> str:
+def _has_pending_suggestions(node: Any) -> bool:
+    """Whether any element under ``node`` carries a pending suggestion."""
+    if isinstance(node, dict):
+        if any(node.get(key) for key in _SUGGESTION_KEYS):
+            return True
+        return any(_has_pending_suggestions(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_pending_suggestions(item) for item in node)
+    return False
+
+
+def _convert_tabs_to_markdown(
+    tabs: list[dict[str, Any]], include_colors: bool = False
+) -> str:
     """Convert a list of document tabs to markdown, recursing into child tabs."""
     all_tab_docs: list[tuple[str, dict[str, Any]]] = []
     _collect_tabs(tabs, all_tab_docs)
 
     if len(all_tab_docs) == 1:
         _, tab_doc = all_tab_docs[0]
-        return _convert_body_to_markdown(tab_doc)
+        return _convert_body_to_markdown(tab_doc, include_colors=include_colors)
 
     sections: list[str] = []
     for title, tab_doc in all_tab_docs:
-        tab_md = _convert_body_to_markdown(tab_doc)
+        tab_md = _convert_body_to_markdown(tab_doc, include_colors=include_colors)
         sections.append(f"# {title}\n\n{tab_md}")
 
     return "\n".join(sections).rstrip("\n") + "\n"
@@ -92,7 +131,7 @@ def _collect_tabs(
             _collect_tabs([child], result)
 
 
-def _convert_body_to_markdown(doc: dict[str, Any]) -> str:
+def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False) -> str:
     """Convert a single document body (or documentTab) to markdown."""
     body = doc.get("body", {})
     content = body.get("content", [])
@@ -102,6 +141,9 @@ def _convert_body_to_markdown(doc: dict[str, Any]) -> str:
 
     lines: list[str] = []
     ordered_counters: dict[tuple[str, int], int] = {}
+    # Content column (indent + marker width) of the last item written at each
+    # nesting level, in any list
+    list_columns: dict[int, int] = {}
     prev_was_list = False
     footnote_defs: list[tuple[str, str]] = []
 
@@ -113,22 +155,28 @@ def _convert_body_to_markdown(doc: dict[str, Any]) -> str:
                 footnotes_meta=footnotes_meta,
                 inline_objects=inline_objects,
                 footnote_defs=footnote_defs,
+                include_colors=include_colors,
             )
+
+            bullet = para.get("bullet")
+            if bullet:
+                list_id = bullet["listId"]
+                nesting = bullet.get("nestingLevel", 0)
+                for key in [
+                    k for k in ordered_counters if k[0] == list_id and k[1] > nesting
+                ]:
+                    del ordered_counters[key]
 
             if not text.strip():
                 if prev_was_list:
                     prev_was_list = False
                 continue
 
-            bullet = para.get("bullet")
             if bullet:
-                list_id = bullet["listId"]
-                nesting = bullet.get("nestingLevel", 0)
-
                 if _is_checklist(lists_meta, list_id, nesting):
                     checked = _is_checked(para)
                     checkbox = "[x]" if checked else "[ ]"
-                    indent = "  " * nesting
+                    default_indent = "  " * nesting
                     cb_text = (
                         _convert_paragraph_text(
                             para,
@@ -136,22 +184,44 @@ def _convert_body_to_markdown(doc: dict[str, Any]) -> str:
                             footnotes_meta=footnotes_meta,
                             inline_objects=inline_objects,
                             footnote_defs=footnote_defs,
+                            include_colors=include_colors,
                         )
                         if checked
                         else text
                     )
-                    lines.append(f"{indent}- {checkbox} {cb_text}")
+                    marker, item_text = "- ", f"{checkbox} {cb_text}"
                 elif _is_ordered_list(lists_meta, list_id, nesting):
                     key = (list_id, nesting)
                     ordered_counters[key] = ordered_counters.get(key, 0) + 1
                     counter = ordered_counters[key]
-                    indent = "   " * nesting
-                    lines.append(f"{indent}{counter}. {text}")
+                    if counter > 1 and list_columns and max(list_columns) < nesting:
+                        lines.append("")
+                    default_indent = "   " * nesting
+                    marker, item_text = f"{counter}. ", text
                 else:
-                    indent = "  " * nesting
-                    lines.append(f"{indent}- {text}")
+                    default_indent = "  " * nesting
+                    marker, item_text = "- ", text
+                for level in [level for level in list_columns if level > nesting]:
+                    del list_columns[level]
+                # An item is nested only when indented to its parent's content
+                # column: "- " needs 2 spaces, "1. " 3 and "10. " 4. The parent
+                # is the closest item above it at a lower level.
+                parent_column = next(
+                    (
+                        list_columns[level]
+                        for level in range(nesting - 1, -1, -1)
+                        if level in list_columns
+                    ),
+                    None,
+                )
+                indent = (
+                    " " * parent_column if parent_column is not None else default_indent
+                )
+                list_columns[nesting] = len(indent) + len(marker)
+                lines.append(f"{indent}{marker}{item_text}")
                 prev_was_list = True
             else:
+                list_columns.clear()
                 if prev_was_list:
                     ordered_counters.clear()
                     lines.append("")
@@ -169,6 +239,7 @@ def _convert_body_to_markdown(doc: dict[str, Any]) -> str:
                     lines.append("")
 
         elif "table" in element:
+            list_columns.clear()
             if prev_was_list:
                 ordered_counters.clear()
                 lines.append("")
@@ -178,6 +249,7 @@ def _convert_body_to_markdown(doc: dict[str, Any]) -> str:
                 footnotes_meta=footnotes_meta,
                 inline_objects=inline_objects,
                 footnote_defs=footnote_defs,
+                include_colors=include_colors,
             )
             lines.append(table_md)
             lines.append("")
@@ -203,59 +275,125 @@ def _convert_paragraph_text(
     inline_objects: dict[str, Any] | None = None,
     footnote_defs: list[tuple[str, str]] | None = None,
     active_footnotes: set[str] | None = None,
+    include_colors: bool = False,
 ) -> str:
     """Convert paragraph elements to inline markdown text."""
     parts: list[str] = []
     elements = para.get("elements", [])
     link_start = 0
+    color_visible = False
     for position, elem in enumerate(elements):
         if "textRun" in elem:
-            link = text_run_link(elements, position)
-            if text_run_link(elements, position - 1) != link:
+            group = _link_group(elements, position)
+            link = group[0]
+            if _link_group(elements, position - 1) != group:
                 link_start = len(parts)
             parts.append(_convert_text_run(elem["textRun"], skip_strikethrough))
-            # Link a label split across styled runs once, after its final run.
-            if link and text_run_link(elements, position + 1) != link:
-                parts[link_start:] = [_apply_link("".join(parts[link_start:]), link)]
-        elif "person" in elem:
-            parts.append(_convert_person_chip(elem["person"]))
-        elif "richLink" in elem:
-            parts.append(_convert_rich_link_chip(elem["richLink"]))
-        elif "dateElement" in elem:
-            parts.append(_convert_date_chip(elem["dateElement"]))
-        elif "inlineObjectElement" in elem:
-            parts.append(
-                _convert_inline_object(elem["inlineObjectElement"], inline_objects)
+            color = _text_run_color(elements, position) if include_colors else None
+            if color:
+                if _text_run_color(elements, position - 1) != color:
+                    color_visible = False
+                color_visible |= bool(elem["textRun"].get("content", "").strip())
+            color_ends = (
+                color is not None
+                and color_visible
+                and _text_run_color(elements, position + 1) != color
             )
+            # Link a label split across styled runs once, after its final run,
+            # at a suggestion boundary or before a color note.
+            if link and (color_ends or _link_group(elements, position + 1) != group):
+                parts[link_start:] = [
+                    _mark_suggested(
+                        _apply_link("".join(parts[link_start:]), link), elem["textRun"]
+                    )
+                ]
+                link_start = len(parts)
+            elif not link:
+                parts[-1] = _mark_suggested(parts[-1], elem["textRun"])
+            if color_ends:
+                label = parts[-1].rstrip()
+                parts[-1] = f"{label} [color: {color}]{parts[-1][len(label) :]}"
+            continue
+        if "person" in elem:
+            carrier = elem["person"]
+            part = _convert_person_chip(carrier)
+        elif "richLink" in elem:
+            carrier = elem["richLink"]
+            part = _convert_rich_link_chip(carrier)
+        elif "dateElement" in elem:
+            carrier = elem["dateElement"]
+            part = _convert_date_chip(carrier)
+        elif "dropdown" in elem:
+            carrier = elem["dropdown"]
+            part = carrier.get("dropdownProperties", {}).get("displayValue", "")
+        elif "inlineObjectElement" in elem:
+            carrier = elem["inlineObjectElement"]
+            part = _convert_inline_object(carrier, inline_objects)
         elif "footnoteReference" in elem:
-            parts.append(
-                _convert_footnote_reference(
-                    elem["footnoteReference"],
-                    footnotes_meta,
-                    inline_objects,
-                    footnote_defs,
-                    active_footnotes,
-                )
+            carrier = elem["footnoteReference"]
+            part = _convert_footnote_reference(
+                carrier,
+                footnotes_meta,
+                inline_objects,
+                footnote_defs,
+                active_footnotes,
+                include_colors=include_colors,
             )
         elif "horizontalRule" in elem:
-            parts.append("\n---\n")
+            carrier = elem["horizontalRule"]
+            part = "\n---\n"
         elif "autoText" in elem:
-            parts.append(_convert_auto_text(elem["autoText"]))
+            carrier = elem["autoText"]
+            part = _convert_auto_text(carrier)
         elif "pageBreak" in elem:
-            parts.append("[Page Break]")
+            carrier = elem["pageBreak"]
+            part = "[Page Break]"
         elif "columnBreak" in elem:
-            parts.append("[Column Break]")
+            carrier = elem["columnBreak"]
+            part = "[Column Break]"
         elif "equation" in elem:
-            parts.append(_convert_equation(elem["equation"]))
+            carrier = elem["equation"]
+            part = _convert_equation(carrier)
+        else:
+            continue
+        parts.append(_mark_suggested(part, carrier))
     return "".join(parts).strip()
+
+
+def _mark_suggested(text: str, carrier: dict[str, Any]) -> str:
+    """Wrap rendered text in markers when its carrier is a pending suggestion."""
+    if not text:
+        return text
+    if carrier.get("suggestedDeletionIds"):
+        text = f"{SUGGESTION_DELETE_MARKERS[0]}{text}{SUGGESTION_DELETE_MARKERS[1]}"
+    if carrier.get("suggestedInsertionIds"):
+        text = f"{SUGGESTION_INSERT_MARKERS[0]}{text}{SUGGESTION_INSERT_MARKERS[1]}"
+    return text
+
+
+def _link_group(
+    elements: list[dict[str, Any]], index: int
+) -> tuple[dict[str, Any] | None, tuple[str, ...], tuple[str, ...]] | None:
+    """Effective link and suggestion ids of the text run at ``index``.
+
+    Neighboring runs with an equal value render as one link.
+    """
+    if 0 <= index < len(elements) and "textRun" in elements[index]:
+        run = elements[index]["textRun"]
+        return (
+            _effective_text_style(run).get("link"),
+            tuple(run.get("suggestedInsertionIds", ())),
+            tuple(run.get("suggestedDeletionIds", ())),
+        )
+    return None
 
 
 def _convert_text_run(
     text_run: dict[str, Any], skip_strikethrough: bool = False
 ) -> str:
-    """Convert a single text run to markdown."""
+    """Convert a single text run to markdown, suggested style changes applied."""
     content = text_run.get("content", "")
-    style = text_run.get("textStyle", {})
+    style = _effective_text_style(text_run)
 
     text = content.rstrip("\n")
     # Replace Google Docs Private Use Area chip placeholders (e.g. \ue907)
@@ -265,6 +403,25 @@ def _convert_text_run(
         return ""
 
     return _apply_text_style(text, style, skip_strikethrough)
+
+
+def _effective_text_style(text_run: dict[str, Any]) -> dict[str, Any]:
+    """The run's text style with pending style suggestions applied.
+
+    Only the fields a suggestion flags as ``<field>Suggested`` are taken from it.
+    """
+    style = dict(text_run.get("textStyle", {}))
+    for change in text_run.get("suggestedTextStyleChanges", {}).values():
+        suggested = change.get("textStyle", {})
+        for key, flagged in change.get("textStyleSuggestionState", {}).items():
+            if not flagged or not key.endswith("Suggested"):
+                continue
+            field = key[: -len("Suggested")]
+            if field in suggested:
+                style[field] = suggested[field]
+            else:
+                style.pop(field, None)
+    return style
 
 
 def _convert_person_chip(person: dict[str, Any]) -> str:
@@ -337,10 +494,12 @@ def _convert_footnote_reference(
     inline_objects: dict[str, Any] | None,
     footnote_defs: list[tuple[str, str]] | None,
     active_footnotes: set[str] | None = None,
+    include_colors: bool = False,
 ) -> str:
     """Convert a footnote reference to a markdown footnote marker.
 
-    Also collects the footnote definition text for appending at the end.
+    Also collects the definition text with the reference's suggestion markers
+    for appending at the end.
     """
     fn_id = ref.get("footnoteId", "")
     if not fn_id:
@@ -359,8 +518,9 @@ def _convert_footnote_reference(
                     inline_objects=inline_objects,
                     footnote_defs=footnote_defs,
                     active_footnotes=next_active,
+                    include_colors=include_colors,
                 )
-                footnote_defs.append((fn_id, fn_text))
+                footnote_defs.append((fn_id, _mark_suggested(fn_text, ref)))
     return f"[^{fn_id}]"
 
 
@@ -371,6 +531,7 @@ def _convert_footnote_content(
     inline_objects: dict[str, Any] | None,
     footnote_defs: list[tuple[str, str]] | None,
     active_footnotes: set[str] | None = None,
+    include_colors: bool = False,
 ) -> str:
     """Convert footnote content with the same inline handling as body paragraphs."""
     parts: list[str] = []
@@ -382,6 +543,7 @@ def _convert_footnote_content(
                 inline_objects=inline_objects,
                 footnote_defs=footnote_defs,
                 active_footnotes=active_footnotes,
+                include_colors=include_colors,
             )
             if text.strip():
                 parts.append(text.strip())
@@ -392,6 +554,7 @@ def _convert_footnote_content(
                 inline_objects=inline_objects,
                 footnote_defs=footnote_defs,
                 active_footnotes=active_footnotes,
+                include_colors=include_colors,
             )
             if table_text.strip():
                 parts.append(table_text.replace("\n", " "))
@@ -449,6 +612,21 @@ def _apply_text_style(
         text = f"~~{text}~~"
 
     return text
+
+
+def _text_run_color(elements: list[dict[str, Any]], index: int) -> str | None:
+    """Return the explicit RGB foreground color of the run at ``index`` as ``#rrggbb``.
+
+    Theme colors have no fixed hex value and return None.
+    """
+    if not 0 <= index < len(elements):
+        return None
+    style = _effective_text_style(elements[index].get("textRun", {}))
+    rgb = style.get("foregroundColor", {}).get("color", {}).get("rgbColor")
+    if rgb is None:
+        return None
+    channels = (rgb.get(key, 0.0) for key in ("red", "green", "blue"))
+    return "#" + "".join(f"{min(255, max(0, round(c * 255))):02x}" for c in channels)
 
 
 def _apply_link(text: str, link: dict[str, Any]) -> str:
@@ -521,6 +699,7 @@ def _convert_table(
     inline_objects: dict[str, Any] | None = None,
     footnote_defs: list[tuple[str, str]] | None = None,
     active_footnotes: set[str] | None = None,
+    include_colors: bool = False,
 ) -> str:
     """Convert a table element to markdown."""
     rows = table.get("tableRows", [])
@@ -537,6 +716,7 @@ def _convert_table(
                 inline_objects=inline_objects,
                 footnote_defs=footnote_defs,
                 active_footnotes=active_footnotes,
+                include_colors=include_colors,
             )
             cells.append(cell_text)
         md_rows.append("| " + " | ".join(cells) + " |")
@@ -555,6 +735,7 @@ def _extract_cell_text(
     inline_objects: dict[str, Any] | None = None,
     footnote_defs: list[tuple[str, str]] | None = None,
     active_footnotes: set[str] | None = None,
+    include_colors: bool = False,
 ) -> str:
     """Extract text from a table cell."""
     parts: list[str] = []
@@ -566,6 +747,7 @@ def _extract_cell_text(
                 inline_objects=inline_objects,
                 footnote_defs=footnote_defs,
                 active_footnotes=active_footnotes,
+                include_colors=include_colors,
             )
             if text.strip():
                 parts.append(text.strip())
@@ -582,6 +764,8 @@ def format_comments_inline(markdown: str, comments: list[dict[str, Any]]) -> str
     if not comments:
         return markdown
 
+    legend = SUGGESTION_LEGEND if markdown.startswith(SUGGESTION_LEGEND) else ""
+    markdown = markdown[len(legend) :]
     footnotes: list[str] = []
     unmatched: list[dict[str, Any]] = []
 
@@ -603,7 +787,7 @@ def format_comments_inline(markdown: str, comments: list[dict[str, Any]]) -> str
         if appendix.strip():
             markdown = markdown.rstrip("\n") + "\n\n" + appendix
 
-    return markdown
+    return legend + markdown
 
 
 def _format_footnote(num: int, comment: dict[str, Any]) -> str:
@@ -614,12 +798,14 @@ def _format_footnote(num: int, comment: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def format_comments_appendix(comments: list[dict[str, Any]]) -> str:
+def format_comments_appendix(
+    comments: list[dict[str, Any]], title: str = "Comments"
+) -> str:
     """Format comments as an appendix section with blockquoted anchors."""
     if not comments:
         return ""
 
-    lines = ["## Comments", ""]
+    lines = [f"## {title}", ""]
     for comment in comments:
         resolved_tag = " *(Resolved)*" if comment.get("resolved") else ""
         anchor = comment.get("anchor_text", "")

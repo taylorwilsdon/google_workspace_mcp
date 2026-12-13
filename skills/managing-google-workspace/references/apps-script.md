@@ -85,7 +85,10 @@ Generates Apps Script code for creating triggers. The API cannot create triggers
 ### list_script_deployments
 List deployments and their bound version numbers.
 
-Required parameters: `user_google_email`, `script_id`.
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| script_id | string | yes | | |
 
 ### manage_deployment
 Create, update, or delete deployments.
@@ -141,6 +144,7 @@ Read execution activity: recent processes or aggregate metrics.
 | script_id | string | for metrics | | Optional filter for `processes`; required for `metrics` |
 | page_size | integer | no | 50 | processes only |
 | metrics_granularity | string | no | "DAILY" | `DAILY` or `WEEKLY` (metrics only) |
+| page_token | any | no | | Token from a previous response's `Next page token` (processes only). Keep script_id and page_size unchanged between pages |
 
 ---
 

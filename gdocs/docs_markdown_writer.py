@@ -6,8 +6,9 @@ markdown into a document or a specific tab within a document.
 
 Supported constructs - headings H1-H6, paragraphs with inline bold/italic/
 code/links, ordered and unordered lists, fenced code blocks, blockquotes,
-horizontal rules, and image alt text linked to the image URL. GFM-only
-features (tables, strikethrough, task lists, autolinks) are not enabled;
+horizontal rules, image alt text linked to the image URL, and GFM pipe
+tables (rendered as native Docs tables with bold header rows). Other
+GFM-only features (strikethrough, task lists, autolinks) are not enabled;
 extend the parser config below if they become needed.
 
 Primary entry point - markdown_to_docs_requests(markdown_text, tab_id=None).
@@ -15,9 +16,24 @@ Primary entry point - markdown_to_docs_requests(markdown_text, tab_id=None).
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
+
+from gdocs.docs_helpers import (
+    create_delete_bullet_list_request,
+    create_delete_range_request,
+    create_insert_text_request,
+)
+
+_NORMAL_TEXT = {"namedStyleType": "NORMAL_TEXT"}
+_BLOCK_GAP = {"spaceBelow": {"magnitude": 12, "unit": "PT"}}
+_DOCS_MAX_TABLE_ROWS = 1000
+_DOCS_MAX_TABLE_COLS = 20
+_LEADING_TABS = re.compile(r"^\t+", re.MULTILINE)
+_DOCS_STRIPPED_CHARS = re.compile(r"[\x00-\x08\x0c-\x1f\ue000-\uf8ff]")
 
 
 def markdown_to_docs_requests(
@@ -38,19 +54,28 @@ def markdown_to_docs_requests(
     if not markdown_text.strip():
         return []
 
-    md = MarkdownIt("commonmark")
+    md = MarkdownIt("commonmark").enable("table")
     tokens = md.parse(markdown_text)
+    # After parsing, so decoded entities such as &#xE000; are filtered too.
+    for tok in tokens:
+        for part in (tok, *(tok.children or [])):
+            part.content = _DOCS_STRIPPED_CHARS.sub("", part.content)
 
     requests: list[dict] = []
     _emit_requests(tokens, requests, tab_id, start_index)
     return requests
 
 
+def _utf16_len(text: str) -> int:
+    """Return the length of text in UTF-16 code units, the Docs API index unit."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
 def _emit_requests(tokens, requests, tab_id, start_index):
     """Walk markdown-it tokens and append Docs API requests.
 
     Maintains a running `cursor` that represents the current insertion point
-    in the document. Each insertText advances cursor by len(text).
+    in the document. Each insertText advances cursor by _utf16_len(text).
     """
     cursor = [start_index]  # mutable via list so helpers can advance it
 
@@ -67,12 +92,16 @@ def _emit_requests(tokens, requests, tab_id, start_index):
             text += "\n"
             range_start = cursor[0]
             requests.append(_build_insert_text(cursor[0], text, tab_id))
-            cursor[0] += len(text)
-            requests.append(_build_heading_style(range_start, cursor[0], level, tab_id))
+            cursor[0] += _utf16_len(text)
+            requests.append(
+                _build_paragraph_style(
+                    range_start,
+                    cursor[0],
+                    {"namedStyleType": f"HEADING_{level}"},
+                    tab_id,
+                )
+            )
             requests.extend(inline_styles)
-            # Blank spacer paragraph between top-level blocks for visual spacing
-            requests.append(_build_insert_text(cursor[0], "\n", tab_id))
-            cursor[0] += 1
             i += 3
             continue
 
@@ -96,38 +125,59 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                         break
                 j += 1
             # Iterate items between i and j
+            open_items: list[bool] = []  # for each open item, whether it has a bullet
+            # (start, text, styles, bullet_lines) of blocks to finish after bullets
+            unfinished: list[tuple[int, str, list[dict], int]] = []
             k = i + 1
             while k < j:
                 item = tokens[k]
+                blocks: list[tuple[str, list[dict], int]] = []
                 if item.type == "list_item_open":
-                    # Inner structure typically - list_item_open, paragraph_open, inline, paragraph_close, list_item_close
-                    # Find the inline token within this list_item
-                    if k + 2 < j and tokens[k + 2].type == "inline":
-                        inline_tok = tokens[k + 2]
-                        text, inline_styles = _render_inline_with_styles(
-                            inline_tok.children or [], cursor[0], tab_id
-                        )
-                        text += "\n"
-                        requests.append(_build_insert_text(cursor[0], text, tab_id))
-                        cursor[0] += len(text)
-                        requests.extend(inline_styles)
+                    open_items.append(False)
+                elif item.type == "list_item_close":
+                    open_items.pop()
+                elif item.type == "table_open":
+                    row_cells, k = _collect_table_cells(tokens, k)
+                    rows = _table_rows_as_text(row_cells, tab_id)
+                    blocks = [(row, [], row.count("\n")) for row in rows]
+                else:
+                    text, styles = _render_nested_block(item, cursor[0], tab_id)
+                    if text and open_items[-1]:
+                        blocks = [(text, styles, 0)]
+                    elif text:
+                        # An item that starts with code has one bullet, not one per line.
+                        bullet_lines = text.count("\n") if item.type == "inline" else 1
+                        blocks = [(text, styles, bullet_lines)]
+                for text, styles, bullet_lines in blocks:
+                    if bullet_lines < text.count("\n") or _LEADING_TABS.search(text):
+                        unfinished.append((cursor[0], text, styles, bullet_lines))
+                        text, styles = _LEADING_TABS.sub("", text), []
+                    requests.append(_build_insert_text(cursor[0], text, tab_id))
+                    cursor[0] += _utf16_len(text)
+                    requests.extend(styles)
+                    open_items = [True] * len(open_items)
                 k += 1
             list_end = cursor[0]
-            # One createParagraphBullets covering the full list range
-            rng = {"startIndex": list_start, "endIndex": list_end}
-            if tab_id:
-                rng["tabId"] = tab_id
-            requests.append(
-                {
-                    "createParagraphBullets": {
-                        "range": rng,
-                        "bulletPreset": preset,
+            if list_end > list_start:
+                requests.append(
+                    _build_paragraph_style(list_start, list_end, _NORMAL_TEXT, tab_id)
+                )
+                # One createParagraphBullets covering the full list range
+                rng = {"startIndex": list_start, "endIndex": list_end}
+                if tab_id:
+                    rng["tabId"] = tab_id
+                requests.append(
+                    {
+                        "createParagraphBullets": {
+                            "range": rng,
+                            "bulletPreset": preset,
+                        }
                     }
-                }
-            )
-            # Blank spacer paragraph between top-level blocks for visual spacing
-            requests.append(_build_insert_text(cursor[0], "\n", tab_id))
-            cursor[0] += 1
+                )
+                # Last to first, so the start of each earlier block still holds.
+                for block in reversed(unfinished):
+                    cursor[0] += _finish_list_block(requests, *block, tab_id)
+                _append_block_gap(requests, list_start, cursor[0], tab_id)
             i = j + 1
             continue
 
@@ -135,25 +185,15 @@ def _emit_requests(tokens, requests, tab_id, start_index):
             content = tok.content
             start_idx = cursor[0]
             # Ensure exactly one trailing newline to end the code paragraph.
-            # The universal spacer paragraph below supplies the visual gap;
-            # adding a second newline here would leave fenced blocks with one
-            # more blank line than other top-level blocks.
             text = content if content.endswith("\n") else content + "\n"
             requests.append(_build_insert_text(cursor[0], text, tab_id))
-            cursor[0] += len(text)
-            # Style the code characters but not the paragraph-ending newline.
-            code_end = cursor[0] - 1
-            _append_text_style(
-                requests,
-                start_idx,
-                code_end,
-                {"weightedFontFamily": {"fontFamily": "Courier New", "weight": 400}},
-                "weightedFontFamily",
-                tab_id,
+            cursor[0] += _utf16_len(text)
+            requests.append(
+                _build_paragraph_style(start_idx, cursor[0], _NORMAL_TEXT, tab_id)
             )
-            # Blank spacer paragraph between top-level blocks for visual spacing
-            requests.append(_build_insert_text(cursor[0], "\n", tab_id))
-            cursor[0] += 1
+            # Style the code characters but not the paragraph-ending newline.
+            _append_code_font(requests, start_idx, cursor[0] - 1, tab_id)
+            _append_block_gap(requests, start_idx, cursor[0], tab_id)
             i += 1
             continue
 
@@ -170,51 +210,45 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                         break
                 j += 1
             quote_start = cursor[0]
-            # Process paragraphs inside the blockquote
             k = i + 1
             while k < j:
-                if (
-                    tokens[k].type == "paragraph_open"
-                    and k + 1 < j
-                    and tokens[k + 1].type == "inline"
-                ):
-                    inline_tok = tokens[k + 1]
-                    text, inline_styles = _render_inline_with_styles(
-                        inline_tok.children or [], cursor[0], tab_id
-                    )
-                    text += "\n"
-                    requests.append(_build_insert_text(cursor[0], text, tab_id))
-                    cursor[0] += len(text)
-                    requests.extend(inline_styles)
-                    k += 3
+                if tokens[k].type == "table_open":
+                    row_cells, k = _collect_table_cells(tokens, k)
+                    _emit_table_rows_as_text(row_cells, requests, cursor, tab_id)
+                    k += 1
                     continue
+                text, styles = _render_nested_block(tokens[k], cursor[0], tab_id)
+                if text:
+                    requests.append(_build_insert_text(cursor[0], text, tab_id))
+                    cursor[0] += _utf16_len(text)
+                    requests.extend(styles)
                 k += 1
             quote_end = cursor[0]
-            # Apply indent across the whole blockquote range
-            rng = {"startIndex": quote_start, "endIndex": quote_end}
-            if tab_id:
-                rng["tabId"] = tab_id
-            requests.append(
-                {
-                    "updateParagraphStyle": {
-                        "range": rng,
-                        "paragraphStyle": {
+            if quote_end > quote_start:
+                # One request: Docs applies namedStyleType before indentStart.
+                requests.append(
+                    _build_paragraph_style(
+                        quote_start,
+                        quote_end,
+                        {
+                            **_NORMAL_TEXT,
                             "indentStart": {"magnitude": 36, "unit": "PT"},
                         },
-                        "fields": "indentStart",
-                    }
-                }
-            )
-            # Blank spacer paragraph between top-level blocks for visual spacing
-            requests.append(_build_insert_text(cursor[0], "\n", tab_id))
-            cursor[0] += 1
+                        tab_id,
+                    )
+                )
+                _append_block_gap(requests, quote_start, quote_end, tab_id)
             i = j + 1
             continue
 
         if tok.type == "hr":
-            # Emit a blank paragraph as a visual separator
-            requests.append(_build_insert_text(cursor[0], "\n", tab_id))
-            cursor[0] += 1
+            _append_spacer(requests, cursor, tab_id)
+            i += 1
+            continue
+
+        if tok.type == "table_open":
+            row_cells, i = _collect_table_cells(tokens, i)
+            _emit_table(row_cells, requests, cursor, tab_id)
             i += 1
             continue
 
@@ -225,18 +259,155 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                 inline_tok.children or [], cursor[0], tab_id
             )
             text += "\n"
+            range_start = cursor[0]
             requests.append(_build_insert_text(cursor[0], text, tab_id))
-            cursor[0] += len(text)
+            cursor[0] += _utf16_len(text)
+            requests.append(
+                _build_paragraph_style(range_start, cursor[0], _NORMAL_TEXT, tab_id)
+            )
             requests.extend(inline_styles)
-            # Blank spacer paragraph between top-level blocks for visual spacing.
-            # Only top-level paragraphs receive spacers - list-item paragraphs
-            # and blockquote paragraphs dispatch inside their own branches.
-            requests.append(_build_insert_text(cursor[0], "\n", tab_id))
-            cursor[0] += 1
+            _append_block_gap(requests, range_start, cursor[0], tab_id)
             i += 3  # skip paragraph_open, inline, paragraph_close
             continue
 
         i += 1
+
+
+def _render_nested_block(
+    tok: Token, base_index: int, tab_id: Optional[str]
+) -> tuple[str, list[dict]]:
+    """Return newline-ended text and styles for a token inside a list or blockquote.
+
+    Covers paragraph and heading text, fenced code and indented code. Every
+    other token, and code without any text, returns ("", []).
+    """
+    if tok.type == "inline":
+        text, styles = _render_inline_with_styles(
+            tok.children or [], base_index, tab_id
+        )
+        return text + "\n", styles
+    if tok.type not in ("fence", "code_block") or not tok.content.strip():
+        return "", []
+    text = tok.content if tok.content.endswith("\n") else tok.content + "\n"
+    styles = []
+    _append_code_font(styles, base_index, base_index + _utf16_len(text) - 1, tab_id)
+    return text, styles
+
+
+def _finish_list_block(
+    requests: list[dict],
+    start: int,
+    text: str,
+    styles: list[dict],
+    bullet_lines: int,
+    tab_id: Optional[str],
+) -> int:
+    """Unbullet lines past ``bullet_lines``, restore leading tabs, apply styles.
+
+    createParagraphBullets strips leading tabs, so ``text`` was inserted
+    without them. Returns how many tabs were restored.
+    """
+    tab_inserts: list[dict] = []
+    index = start
+    unbulleted_start = start
+    for number, line in enumerate(text.split("\n")[:-1]):
+        body = line.lstrip("\t")
+        if body != line:
+            tabs = line[: len(line) - len(body)]
+            tab_inserts.append(_build_insert_text(index, tabs, tab_id))
+        index += _utf16_len(body) + 1
+        if number < bullet_lines:
+            unbulleted_start = index
+    if index > unbulleted_start:
+        requests.append(
+            create_delete_bullet_list_request(unbulleted_start, index, tab_id)
+        )
+    requests.extend(reversed(tab_inserts))
+    requests.extend(styles)
+    return sum(len(r["insertText"]["text"]) for r in tab_inserts)
+
+
+def _collect_table_cells(tokens, start):
+    """Return (rows of cell inline children, index of the matching table_close)."""
+    rows: list[list] = []
+    k = start
+    while tokens[k].type != "table_close":
+        if tokens[k].type == "tr_open":
+            rows.append([])
+        elif tokens[k].type == "inline":
+            rows[-1].append(tokens[k].children or [])
+        k += 1
+    return rows, k
+
+
+def _table_rows_as_text(
+    row_cells: list[list[list[Token]]], tab_id: Optional[str]
+) -> list[str]:
+    """Return each table row as one plain-text line with cells joined by ' | '."""
+    return [
+        " | ".join(_render_inline_with_styles(cell, 0, tab_id)[0] for cell in row)
+        + "\n"
+        for row in row_cells
+    ]
+
+
+def _emit_table_rows_as_text(row_cells, requests, cursor, tab_id):
+    """Emit each table row as one plain-text paragraph with cells joined by ' | '."""
+    for line in _table_rows_as_text(row_cells, tab_id):
+        requests.append(_build_insert_text(cursor[0], line, tab_id))
+        cursor[0] += _utf16_len(line)
+
+
+def _emit_table(row_cells, requests, cursor, tab_id):
+    """Emit insertTable plus cell fills for one table and advance cursor past it.
+
+    An empty R x C table inserted at L keeps a newline paragraph at L, puts
+    cell (r, c)'s paragraph at L + 4 + r * (1 + 2C) + 2c and ends at
+    L + 3 + R * (1 + 2C); cells fill last to first so those indexes hold.
+    """
+    rows, cols = len(row_cells), len(row_cells[0])
+    start = cursor[0]
+    if rows > _DOCS_MAX_TABLE_ROWS or cols > _DOCS_MAX_TABLE_COLS:
+        _emit_table_rows_as_text(row_cells, requests, cursor, tab_id)
+        requests.append(_build_paragraph_style(start, cursor[0], _NORMAL_TEXT, tab_id))
+        return
+
+    if requests and requests[-1] == _build_paragraph_style(
+        start - 1, start, _BLOCK_GAP, tab_id
+    ):
+        requests.pop()
+    requests.append(_build_insert_table(start, rows, cols, tab_id))
+    requests.append(_build_paragraph_style(start, start + 1, _NORMAL_TEXT, tab_id))
+    stride = 1 + 2 * cols
+    cursor[0] = start + 3 + rows * stride
+    for r in reversed(range(rows)):
+        for c in reversed(range(cols)):
+            index = start + 4 + r * stride + 2 * c
+            text, styles = _render_inline_with_styles(row_cells[r][c], index, tab_id)
+            if not text:
+                continue
+            end = index + _utf16_len(text)
+            requests.append(_build_insert_text(index, text, tab_id))
+            requests.extend(styles)
+            if r == 0:
+                _append_text_style(requests, index, end, {"bold": True}, "bold", tab_id)
+            cursor[0] += end - index
+
+
+def _build_insert_table(
+    index: int, rows: int, cols: int, tab_id: Optional[str]
+) -> dict:
+    """Build an insertTable request dict, threading tab_id if provided."""
+    location = {"index": index}
+    if tab_id:
+        location["tabId"] = tab_id
+    return {
+        "insertTable": {
+            "location": location,
+            "rows": rows,
+            "columns": cols,
+        }
+    }
 
 
 def _render_inline_with_styles(
@@ -265,7 +436,7 @@ def _render_inline_with_styles(
     for tok in children:
         if tok.type == "text":
             text_parts.append(tok.content)
-            local_pos += len(tok.content)
+            local_pos += _utf16_len(tok.content)
         elif tok.type == "softbreak":
             text_parts.append(" ")
             local_pos += 1
@@ -276,14 +447,9 @@ def _render_inline_with_styles(
             # self-contained - emit style immediately
             start_local = local_pos
             text_parts.append(tok.content)
-            local_pos += len(tok.content)
-            _append_text_style(
-                style_requests,
-                base_index + start_local,
-                base_index + local_pos,
-                {"weightedFontFamily": {"fontFamily": "Courier New", "weight": 400}},
-                "weightedFontFamily",
-                tab_id,
+            local_pos += _utf16_len(tok.content)
+            _append_code_font(
+                style_requests, base_index + start_local, base_index + local_pos, tab_id
             )
         elif tok.type in ("strong_open", "em_open"):
             stack.append((tok.type, local_pos))
@@ -327,7 +493,7 @@ def _render_inline_with_styles(
             if label:
                 start_local = local_pos
                 text_parts.append(label)
-                local_pos += len(label)
+                local_pos += _utf16_len(label)
                 if src:
                     _append_text_style(
                         style_requests,
@@ -339,7 +505,7 @@ def _render_inline_with_styles(
                     )
         elif tok.type in ("html_inline", "html_block"):
             text_parts.append(tok.content)
-            local_pos += len(tok.content)
+            local_pos += _utf16_len(tok.content)
 
     return "".join(text_parts), style_requests
 
@@ -356,6 +522,20 @@ def _append_text_style(
     if end <= start:
         return
     requests.append(_build_text_style(start, end, style, fields, tab_id))
+
+
+def _append_code_font(
+    requests: list[dict], start: int, end: int, tab_id: Optional[str]
+) -> None:
+    """Append the monospace font used for inline code and code blocks."""
+    _append_text_style(
+        requests,
+        start,
+        end,
+        {"weightedFontFamily": {"fontFamily": "Courier New", "weight": 400}},
+        "weightedFontFamily",
+        tab_id,
+    )
 
 
 def _token_attr(token, name: str) -> Optional[str]:
@@ -394,17 +574,96 @@ def _build_insert_text(index: int, text: str, tab_id: Optional[str]) -> dict:
     return {"insertText": {"location": location, "text": text}}
 
 
-def _build_heading_style(
-    start: int, end: int, level: int, tab_id: Optional[str]
+def _build_paragraph_style(
+    start: int, end: int, style: dict, tab_id: Optional[str]
 ) -> dict:
-    """Build updateParagraphStyle request setting HEADING_N named style."""
+    """Build an updateParagraphStyle request covering every key in style."""
     rng = {"startIndex": start, "endIndex": end}
     if tab_id:
         rng["tabId"] = tab_id
     return {
         "updateParagraphStyle": {
             "range": rng,
-            "paragraphStyle": {"namedStyleType": f"HEADING_{level}"},
-            "fields": "namedStyleType",
+            "paragraphStyle": dict(style),
+            "fields": ",".join(style),
         }
     }
+
+
+def _append_spacer(
+    requests: list[dict], cursor: list[int], tab_id: Optional[str]
+) -> None:
+    """Append a blank NORMAL_TEXT spacer paragraph and advance cursor."""
+    requests.append(_build_insert_text(cursor[0], "\n", tab_id))
+    cursor[0] += 1
+    requests.append(
+        _build_paragraph_style(cursor[0] - 1, cursor[0], _NORMAL_TEXT, tab_id)
+    )
+
+
+def _append_block_gap(
+    requests: list[dict], start: int, end: int, tab_id: Optional[str]
+) -> None:
+    """Append spaceBelow on the last paragraph of a non-empty block."""
+    if end > start:
+        requests.append(_build_paragraph_style(end - 1, end, _BLOCK_GAP, tab_id))
+
+
+def build_markdown_insert_requests(
+    markdown_text: str,
+    insert_at: int,
+    tab_id: Optional[str] = None,
+    split_paragraph: bool = False,
+    drop_bullet: bool = False,
+) -> list[dict]:
+    """Build requests inserting markdown at ``insert_at``; [] if it renders empty.
+
+    ``split_paragraph`` opens a new paragraph when ``insert_at`` is mid-paragraph;
+    ``drop_bullet`` stops the first rendered paragraph inheriting a bullet.
+    """
+    content_start = insert_at + 1 if split_paragraph else insert_at
+    markdown_requests = markdown_to_docs_requests(
+        markdown_text, tab_id=tab_id, start_index=content_start
+    )
+    if not markdown_requests:
+        return []
+
+    requests: list[dict] = []
+    if split_paragraph:
+        requests.append(create_insert_text_request(insert_at, "\n", tab_id))
+    if drop_bullet:
+        requests.append(
+            create_delete_bullet_list_request(content_start, content_start + 1, tab_id)
+        )
+    requests.extend(markdown_requests)
+    return requests
+
+
+def build_section_markdown_requests(
+    section: dict,
+    markdown_text: str,
+    append: bool,
+    tab_id: Optional[str] = None,
+) -> list[dict]:
+    """Build requests replacing, or appending to, a heading section with markdown."""
+    body_start, section_end = section["body_start"], section["section_end"]
+    last_paragraph = section["last_paragraph"]
+    at_body_end = section_end == last_paragraph["endIndex"] - 1
+    drop_bullet = at_body_end and "bullet" in last_paragraph.get("paragraph", {})
+    if append or section_end <= body_start:
+        return build_markdown_insert_requests(
+            markdown_text,
+            section_end,
+            tab_id,
+            split_paragraph=at_body_end and last_paragraph["startIndex"] < section_end,
+            drop_bullet=drop_bullet,
+        )
+    insert_requests = build_markdown_insert_requests(
+        markdown_text, body_start, tab_id, drop_bullet=drop_bullet
+    )
+    if not insert_requests:
+        return []
+    return [
+        create_delete_range_request(body_start, section_end, tab_id),
+        *insert_requests,
+    ]
