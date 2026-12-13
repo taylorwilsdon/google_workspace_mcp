@@ -291,31 +291,18 @@ def _format_attachment_details(
 
 
 def _format_reminder_overrides(overrides: Any) -> str:
-    """Format Calendar reminder overrides as prose.
-
-    Each usable override is "{method} {minutes} min before". Several are
-    joined with ", " in API order. An empty or unusable list is "none".
-    Minutes stay in minutes so the lead time stays exact.
-    """
+    """Format reminder overrides as "popup 10 min before" prose, or "none"."""
     if not isinstance(overrides, list):
         return "none"
-
-    parts: List[str] = []
-    for override in overrides:
-        if not isinstance(override, dict):
-            continue
-        method = override.get("method")
-        minutes = override.get("minutes")
-        if not isinstance(method, str) or isinstance(minutes, bool):
-            continue
-        method = method.strip()
-        if not method or not isinstance(minutes, int):
-            continue
-        parts.append(f"{method} {minutes} min before")
-
-    if not parts:
-        return "none"
-    return ", ".join(parts)
+    parts = [
+        f"{o['method'].strip()} {o['minutes']} min before"
+        for o in overrides
+        if isinstance(o, dict)
+        and isinstance(o.get("method"), str)
+        and o["method"].strip()
+        and type(o.get("minutes")) is int
+    ]
+    return ", ".join(parts) or "none"
 
 
 def _format_person(person: Optional[Dict[str, Any]]) -> Optional[str]:
