@@ -16,7 +16,7 @@ import secrets
 import ssl
 import sys
 from collections import Counter, OrderedDict
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timezone
 from email import message_from_bytes
 from email.errors import (
     CloseBoundaryNotFoundDefect,
@@ -40,6 +40,7 @@ import httplib2
 from fastmcp.exceptions import ToolError as ToolExecutionError
 from googleapiclient.errors import HttpError
 
+from core.config import get_gmail_timezone
 from core.file_limits import (
     FileTooLargeError,
     ensure_within_file_size_limit,
@@ -1430,32 +1431,25 @@ def _derive_web_bodies(
 
 
 def _parse_message_date(value: str) -> Optional[datetime]:
-    """Parse a Date header in the sender's own offset, or return None.
+    """Parse a Date header for display, or return None.
 
-    The result pins the instant; callers render it with ``_in_display_timezone``.
+    Like Gmail web, the time is shown in the reader's zone, ``get_gmail_timezone()``;
+    unset, or when converting leaves datetime's range, the sender's offset is kept.
     """
     try:
-        return parsedate_to_datetime(value)
+        parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return None
-
-
-def _in_display_timezone(dt: datetime, display_tz: Optional[tzinfo]) -> datetime:
-    """Convert ``dt`` to the zone the account owner reads mail in.
-
-    Gmail web renders a quoted or forwarded message's time in the viewer's own
-    time zone, not the sender's Date offset. With no ``display_tz`` known, the
-    Date header's own offset is kept, as it is when the converted time falls
-    outside the years datetime supports. A naive value (RFC 5322 ``-0000``) is UTC.
-    """
+    display_tz = get_gmail_timezone()
     if display_tz is None:
-        return dt
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        return parsed
+    if parsed.tzinfo is None:
+        # RFC 5322 "-0000" parses naive and means UTC.
+        parsed = parsed.replace(tzinfo=timezone.utc)
     try:
-        return dt.astimezone(display_tz)
+        return parsed.astimezone(display_tz)
     except OverflowError:
-        return dt
+        return parsed
 
 
 def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
@@ -1494,23 +1488,18 @@ def _resolve_reply_quote(
 
 
 def _build_web_reply_bodies(
-    new_plain: str,
-    new_html: str,
-    target: Mapping[str, Any],
-    display_tz: Optional[tzinfo],
+    new_plain: str, new_html: str, target: Mapping[str, Any]
 ) -> tuple[str, str]:
     """Append a Gmail-web ``gmail_quote`` reply trail to both body parts.
 
     ``target`` is the parent message from the thread reply context. When it
     lacks a usable sender address or date (see ``_web_quote_attribution``), the
     bodies are returned unchanged so the reply still sends, just without a quote.
-    The attribution time is shown in ``display_tz`` (see ``_in_display_timezone``).
     """
     attribution = _web_quote_attribution(target)
     if attribution is None:
         return new_plain, new_html
     parent_name, parent_email, parent_dt = attribution
-    parent_dt = _in_display_timezone(parent_dt, display_tz)
     parent_text, parent_html = _fill_missing_body(
         target.get("text_body") or "", target.get("html_body") or ""
     )
@@ -1528,14 +1517,12 @@ def _build_forward_content(
     forward_message: Optional[str],
     forward_message_format: Literal["plain", "html"],
     subject_override: Optional[str],
-    direction: TextDirection,
-    display_tz: Optional[tzinfo],
+    direction: TextDirection = "auto",
 ) -> tuple[str, str, str]:
     """Build the (subject, text/plain, text/html) of a Gmail-web forward.
 
     An explicit ``subject_override`` wins over the derived 'Fwd: <subject>'.
-    The optional note leads the body and sets its base direction. The original's
-    date is shown in ``display_tz`` (see ``_in_display_timezone``).
+    The optional note leads the body and sets its base direction.
     """
     orig_subject = headers.get("Subject", "(no subject)")
     orig_from = headers.get("From", "(unknown sender)")
@@ -1556,11 +1543,7 @@ def _build_forward_content(
     header = {
         "from_name": from_name.strip(),
         "from_email": from_email,
-        "date": (
-            format_gmail_date(_in_display_timezone(orig_dt, display_tz))
-            if orig_dt
-            else orig_date
-        ),
+        "date": format_gmail_date(orig_dt) if orig_dt else orig_date,
         "subject": orig_subject,
         "to": headers.get("To", ""),
     }
@@ -1722,7 +1705,6 @@ def _build_web_compose_raw(
     references: Optional[str],
     direction: TextDirection,
     reply_target: Optional[Mapping[str, Any]],
-    display_tz: Optional[tzinfo],
     priority: MessagePriority,
     prefix_reply_subject: bool = True,
 ) -> str:
@@ -1730,12 +1712,12 @@ def _build_web_compose_raw(
 
     Both body parts are derived from ``body``; when ``reply_target`` (the
     parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them, its time shown in ``display_tz``.
+    appended to them.
     """
     plain_part, html_part = _derive_web_bodies(body, body_format, direction)
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
-            plain_part, html_part, reply_target, display_tz
+            plain_part, html_part, reply_target
         )
     return _prepare_gmail_message_web(
         subject=subject,

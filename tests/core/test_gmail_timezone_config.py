@@ -1,24 +1,44 @@
-"""GMAIL_TIMEZONE configuration."""
+"""WORKSPACE_MCP_GMAIL_TIMEZONE parsing."""
+
+from zoneinfo import ZoneInfo
 
 import pytest
 
 import core.config as config
 
-
-@pytest.fixture(autouse=True)
-def _clean(monkeypatch):
-    monkeypatch.delenv("GMAIL_TIMEZONE", raising=False)
+_ENV = "WORKSPACE_MCP_GMAIL_TIMEZONE"
 
 
-def test_unset_returns_none():
-    assert config.get_gmail_timezone() is None
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, None), ("  ", None), (" Asia/Jerusalem ", ZoneInfo("Asia/Jerusalem"))],
+)
+def test_get_gmail_timezone(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: ZoneInfo | None
+) -> None:
+    if raw is None:
+        monkeypatch.delenv(_ENV, raising=False)
+    else:
+        monkeypatch.setenv(_ENV, raw)
+    assert config.get_gmail_timezone() == expected
 
 
-def test_blank_returns_none(monkeypatch):
-    monkeypatch.setenv("GMAIL_TIMEZONE", "  ")
-    assert config.get_gmail_timezone() is None
+@pytest.mark.parametrize("raw", ["Not/AZone", "Asia", "../etc/passwd", "+0200"])
+def test_get_gmail_timezone_rejects_invalid(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv(_ENV, raw)
+    with pytest.raises(ValueError, match=_ENV):
+        config.get_gmail_timezone()
 
 
-def test_value_is_stripped(monkeypatch):
-    monkeypatch.setenv("GMAIL_TIMEZONE", " Asia/Jerusalem ")
-    assert config.get_gmail_timezone() == "Asia/Jerusalem"
+def test_get_gmail_timezone_rejects_a_zone_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def zone_directory(name: str) -> ZoneInfo:
+        raise IsADirectoryError(name)
+
+    monkeypatch.setenv(_ENV, "Asia")
+    monkeypatch.setattr(config, "ZoneInfo", zone_directory)
+    with pytest.raises(ValueError, match=_ENV):
+        config.get_gmail_timezone()
