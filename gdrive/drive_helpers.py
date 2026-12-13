@@ -38,6 +38,7 @@ from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     NotARegularFileError,
     UserInputError,
+    is_rate_limit_or_quota_error,
     local_file_access_enabled,
     open_validated_file,
 )
@@ -95,6 +96,21 @@ def list_all_permissions(service, file_id: str) -> List[Dict[str, Any]]:
         if not page_token:
             break
     return permissions
+
+
+async def visible_permissions(
+    service: Any, file_id: str, file_metadata: Dict[str, Any]
+) -> Optional[List[Dict[str, Any]]]:
+    """Return the file's permissions, or None when Drive hides them from the caller."""
+    if not file_metadata.get("driveId"):
+        return file_metadata.get("permissions")
+    try:
+        return await asyncio.to_thread(list_all_permissions, service, file_id)
+    except HttpError as e:
+        if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
+            raise
+        logger.info(f"Could not list permissions for {file_id}: HTTP 403")
+        return None
 
 
 def derive_shared_state(

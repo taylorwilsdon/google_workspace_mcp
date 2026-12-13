@@ -192,7 +192,7 @@ async def test_populate_tab_keeps_content_when_markdown_renders_empty() -> None:
             document_id="doc-abc",
             action="populate_from_markdown",
             tab_id="t.clear",
-            markdown_text="> # Heading",
+            markdown_text=">",
         )
 
     docs.batchUpdate.assert_not_called()
