@@ -17,7 +17,7 @@ from core.warning_filters import install_startup_warning_filters
 install_startup_warning_filters()
 
 from auth.auth_info_middleware import AuthInfoMiddleware
-from core.camel_case_middleware import CamelCaseArgumentsMiddleware
+from core.camel_case_middleware import CamelCaseArgumentsMiddleware, to_snake_case
 from core.portable_schema_middleware import PortableSchemaMiddleware
 from core.tool_descriptions import docstring_description
 from core.toolset_header_middleware import ToolsetHeaderMiddleware
@@ -532,6 +532,9 @@ class SecureFastMCP(FastMCP):
                 props = {k: dict(v) for k, v in schema.get("properties", {}).items()}
                 if "user_google_email" in props:
                     props["user_google_email"]["default"] = USER_GOOGLE_EMAIL
+                    props["user_google_email"]["description"] = (
+                        f"Optional. Defaults to {USER_GOOGLE_EMAIL}; omit it."
+                    )
                 schema = dict(schema, required=required, properties=props)
                 patched.append(tool.model_copy(update={"parameters": schema}))
             else:
@@ -560,9 +563,11 @@ class SecureFastMCP(FastMCP):
         elif (
             not is_oauth21_enabled()
             and USER_GOOGLE_EMAIL
-            and "user_google_email" not in arguments
+            and not any(to_snake_case(key) == "user_google_email" for key in arguments)
         ):
-            arguments = {**arguments, "user_google_email": USER_GOOGLE_EMAIL}
+            tool = await self.get_tool(name)
+            if tool and "user_google_email" in tool.parameters.get("properties", {}):
+                arguments = {**arguments, "user_google_email": USER_GOOGLE_EMAIL}
         return await super().call_tool(name, arguments, *args, **kwargs)
 
 

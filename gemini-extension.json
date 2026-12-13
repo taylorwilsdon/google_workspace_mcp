@@ -1,0 +1,26 @@
+{
+  "name": "google-workspace-mcp",
+  "version": "2.10.0",
+  "description": "Gmail, Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts, Chat, Apps Script and Custom Search for Gemini CLI.",
+  "mcpServers": {
+    "workspace-mcp": {
+      "command": "uvx",
+      "args": [
+        "workspace-mcp"
+      ]
+    }
+  },
+  "settings": [
+    {
+      "name": "Google OAuth Client ID",
+      "description": "OAuth 2.0 Client ID (Desktop app) from Google Cloud Console.",
+      "envVar": "GOOGLE_OAUTH_CLIENT_ID"
+    },
+    {
+      "name": "Google OAuth Client Secret",
+      "description": "OAuth 2.0 Client Secret for the same client.",
+      "envVar": "GOOGLE_OAUTH_CLIENT_SECRET",
+      "sensitive": true
+    }
+  ]
+}

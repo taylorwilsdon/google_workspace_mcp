@@ -8,6 +8,7 @@ import pytest
 
 from core.utils import UserInputError
 from gsheets.sheets_tools import modify_sheet_values
+from tests.conftest import FileRace
 
 
 def _unwrap(tool: Any) -> Callable[..., Any]:
@@ -152,6 +153,17 @@ async def test_rejects_directory(allowed_dir: Path) -> None:
 
     with pytest.raises(UserInputError, match="is not a file"):
         await _write(_service(), range_name="A1", file_path=str(folder))
+
+
+@pytest.mark.asyncio
+async def test_rejects_file_swapped_for_outside_link(file_race: FileRace) -> None:
+    src = file_race.link_out("rows.csv")
+    service = _service()
+
+    with pytest.raises(OSError):
+        await _write(service, range_name="A1", file_path=str(src))
+
+    service.spreadsheets.assert_not_called()
 
 
 @pytest.mark.asyncio
