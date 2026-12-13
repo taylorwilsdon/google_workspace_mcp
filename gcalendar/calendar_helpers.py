@@ -671,16 +671,11 @@ def _correct_time_format_for_api(
             or ("-" in time_str[10:])
         )
     ):
-        naive = None
-        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S.%f"):
-            try:
-                naive = datetime.datetime.strptime(time_str, fmt)
-                break
-            except ValueError:
-                continue
-        if naive is None:
+        try:
+            naive = datetime.datetime.fromisoformat(time_str)
+        except ValueError:
             logger.warning(
-                f"{param_name} '{time_str}' looks like it needs 'Z' but is not valid YYYY-MM-DDTHH:MM:SS. Using as is."
+                f"{param_name} '{time_str}' looks like it needs 'Z' but is not a valid ISO 8601 date-time. Using as is."
             )
             return time_str
         formatted = _naive_to_utc_rfc3339(naive, param_name, timezone)
