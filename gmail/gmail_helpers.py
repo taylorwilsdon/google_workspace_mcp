@@ -45,7 +45,11 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
-from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
+from core.utils import (
+    GOOGLE_API_WRITE_RETRIES,
+    UserInputError,
+    is_rate_limit_or_quota_error,
+)
 from gmail.gmail_web_mime import (
     TextDirection,
     assemble_alternative,
@@ -2440,7 +2444,7 @@ async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
 
 
 _THREAD_SEARCH_HEADERS = ["Subject", "From", "Date"]
-_UNDELIVERED_LABELS = frozenset({"DRAFT", "TRASH"})
+_UNDELIVERED_LABELS = frozenset({"DRAFT", "TRASH", "SPAM"})
 
 
 def _thread_summary_lines(messages: List[Dict[str, Any]]) -> List[str]:
@@ -2512,7 +2516,9 @@ async def search_gmail_threads_page(
                     "search_gmail_messages",
                 )
                 messages = (detail or {}).get("messages") or []
-                throttled = _is_retryable_error(error)
+                throttled = isinstance(
+                    error, HttpError
+                ) and is_rate_limit_or_quota_error(error)
             if messages:
                 lines.extend(_thread_summary_lines(messages))
             else:

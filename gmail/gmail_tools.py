@@ -1794,7 +1794,8 @@ async def search_gmail_messages(
         group_by_thread (bool): If True, return one result per conversation (Thread ID,
             snippet, link); page_size and page_token then count threads. With
             include_headers, also its message count, subject, last sender, date and
-            message ID (drafts and trash skipped) and labels. Defaults to False.
+            message ID (drafts, trash and spam skipped unless the thread has no other
+            message) and labels. Defaults to False.
 
     Returns:
         str: LLM-friendly structured results with Message IDs, Thread IDs, and clickable Gmail web interface URLs for each found message.

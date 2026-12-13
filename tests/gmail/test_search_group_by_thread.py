@@ -97,14 +97,15 @@ async def test_include_headers_summarises_each_thread() -> None:
 
 
 @pytest.mark.asyncio
-async def test_drafts_and_trash_do_not_count_as_last_message() -> None:
+async def test_drafts_trash_and_spam_do_not_count_as_last_message() -> None:
     service = _service([{"id": "t1"}])
     service.users().threads().get().execute = Mock(
         return_value={
             "messages": [
                 _message("m1", ["INBOX"], Subject="Quote", From="vendor@x", Date="Mon"),
-                _message("m2", ["TRASH"], From="spam@x", Date="Tue"),
-                _message("m3", ["DRAFT"], Subject="Re: Quote", From=EMAIL, Date="Wed"),
+                _message("m2", ["TRASH"], From="trashed@x", Date="Tue"),
+                _message("m3", ["SPAM"], From="spam@x", Date="Wed"),
+                _message("m4", ["DRAFT"], Subject="Re: Quote", From=EMAIL, Date="Thu"),
             ]
         }
     )
@@ -117,7 +118,7 @@ async def test_drafts_and_trash_do_not_count_as_last_message() -> None:
     assert "Last From: vendor@x" in out
     assert "Last Date: Mon" in out
     assert "Last Message ID: m1" in out
-    assert "Labels: DRAFT, INBOX, TRASH" in out
+    assert "Labels: DRAFT, INBOX, SPAM, TRASH" in out
 
 
 @pytest.mark.asyncio
@@ -183,3 +184,20 @@ async def test_empty_page_keeps_next_page_token() -> None:
         _service([], next_page_token="p2"), "nothing", EMAIL, group_by_thread=True
     )
     assert out == "No threads found for query: 'nothing'\nNext page token: p2"
+
+
+@pytest.mark.asyncio
+async def test_server_error_on_one_thread_does_not_stop_later_reads() -> None:
+    service = _service([{"id": "t1"}, {"id": "t2"}])
+    service.users().threads().get().execute = Mock(
+        side_effect=[HttpError(Mock(status=500), b"backend error")] * 4
+        + [{"messages": [_message("m2", [], From="b@x")]}]
+    )
+
+    with patch("gmail.gmail_helpers.asyncio.sleep", new=AsyncMock()):
+        out = await _unwrap(search_gmail_messages)(
+            service, "x", EMAIL, include_headers=True, group_by_thread=True
+        )
+
+    assert out.count("Headers: unavailable (metadata fetch failed)") == 1
+    assert "Last From: b@x" in out
