@@ -251,6 +251,8 @@ uvx workspace-mcp --transport streamable-http --tool-tier core
 
 **Tool tiers** keep context windows lean: `core` is the essential set, `extended` adds management operations, `complete` loads everything. Combine with `--tools <service> ...`, `--read-only`, or per-service `--permissions`, and subtract individual tools with `--disabled-tools <name> ...` - details in the [server modes docs](https://workspacemcp.com/docs?utm_source=github.com&utm_medium=referral&utm_campaign=readme&utm_content=tiers-server-modes#server-modes).
 
+**Exact tool selection**: `--only-tools send_gmail_message manage_drive_access` registers only the named tools, from any services, and requests only the OAuth scopes those tools declare plus the identity scopes. Unknown names fail at startup, and it cannot be combined with `--tools`, `--tool-tier`, `--permissions`, `--read-only` or `--disabled-tools`. The grant is each tool's declared minimum, so Drive tools that declare `drive.file` (`manage_drive_access`, `update_drive_file`, `copy_drive_file` and others) only reach files this OAuth client created or opened, `folder_id` on `create_doc` and `create_spreadsheet` leaves the file in My Drive root unless a `drive.file` tool is also selected, and `search_contacts` cannot use `source="other"`.
+
 **Per-request toolsets** let HTTP clients sharing one server see different tools, using the same headers as the GitHub MCP server. `X-MCP-Toolsets` takes comma-separated service names (the `--tools` names, e.g. `gmail,drive`) and `X-MCP-Tools` takes comma-separated tool names (e.g. `search_gmail_messages`); when both are sent the request gets the union. Names ignore case and whitespace, unknown names match nothing, and a blank or missing header leaves the tool list unchanged. Headers only narrow what the server already loaded: a tool removed by the tier, `--tools`, `--read-only`, `--permissions` or `--disabled-tools` stays unavailable, and calls to tools outside the request's selection fail as unknown tools.
 
 ## Connect Your Client
@@ -288,14 +290,6 @@ uv run workspace-cli call search_gmail_messages query="is:unread" max_results=5
 ```
 
 Install globally with `uv tool install .` from this repo. ⚠️ Don't use `uvx workspace-cli` - an abandoned PyPI package squats that name.
-
-**🎯 Exact Tool Selection**
-
-```bash
-uv run main.py --only-tools send_gmail_message manage_drive_access
-```
-
-**`--only-tools`** takes an exact (and possibly cross-service) tool allowlist and *also* derives the **minimal** OAuth scopes those tools need — the smallest possible consent screen for a purpose-built endpoint. Mutually exclusive with `--tools`, `--tool-tier`, `--permissions`, `--read-only`, and `--disabled-tools` (just omit a tool from the list rather than disabling it). See [docs/only-tools.md](docs/only-tools.md), including how it differs from the subtractive `--disabled-tools`.
 
 ## Deployment & Advanced Configuration
 

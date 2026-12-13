@@ -10,7 +10,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 import gappsscript.apps_script_tools  # noqa: F401  (registers tools as an import side effect)
 from auth.permissions import get_scopes_for_permission
-from auth.scopes import get_all_read_only_scopes
+from auth.scopes import (
+    SCRIPT_METRICS_SCOPE,
+    SCRIPT_PROCESSES_READONLY_SCOPE,
+    get_all_read_only_scopes,
+)
 from core.server import server
 from core.tool_registry import get_tool_components
 
@@ -80,3 +84,10 @@ def test_script_mutation_tools_survive_full_permission_filtering():
 
     for tool_name in mutation_tools:
         assert _required_scopes(tool_name) <= allowed, tool_name
+
+
+def test_get_script_activity_requires_processes_and_metrics_scopes():
+    required = _required_scopes("get_script_activity")
+
+    assert required == {SCRIPT_PROCESSES_READONLY_SCOPE, SCRIPT_METRICS_SCOPE}
+    assert required <= set(get_scopes_for_permission("appscript", "readonly"))

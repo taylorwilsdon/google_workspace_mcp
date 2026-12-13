@@ -42,13 +42,15 @@ def _load_startup_dependencies():
         configure_server_for_http,
         get_stateless_http,
     )
-    from core.tool_tier_loader import resolve_tools_from_tier
+    from auth.scopes import set_explicit_scopes
+    from core.tool_tier_loader import ToolTierLoader, resolve_tools_from_tier
     from core.tool_registry import (
         set_enabled_tools as set_enabled_tool_names,
         resolve_disabled_tools,
         set_disabled_tools,
         wrap_server_tool_method,
         filter_server_tools,
+        get_tool_components,
         mark_always_load_tools,
     )
 
@@ -67,12 +69,15 @@ def _load_startup_dependencies():
         set_transport_mode,
         configure_server_for_http,
         get_stateless_http,
+        set_explicit_scopes,
+        ToolTierLoader,
         resolve_tools_from_tier,
         set_enabled_tool_names,
         resolve_disabled_tools,
         set_disabled_tools,
         wrap_server_tool_method,
         filter_server_tools,
+        get_tool_components,
         mark_always_load_tools,
     )
 
@@ -95,12 +100,15 @@ load_dotenv(dotenv_path=dotenv_path)
     set_transport_mode,
     configure_server_for_http,
     get_stateless_http,
+    set_explicit_scopes,
+    ToolTierLoader,
     resolve_tools_from_tier,
     set_enabled_tool_names,
     resolve_disabled_tools,
     set_disabled_tools,
     wrap_server_tool_method,
     filter_server_tools,
+    get_tool_components,
     mark_always_load_tools,
 ) = _load_startup_dependencies()
 
@@ -694,9 +702,6 @@ def main():
                     "WORKSPACE_MCP_TOOL_TIER", _env_tier, "core, extended, or complete"
                 )
             args.tool_tier = _env_tier
-    # Subtractive, so it needs no conflict handling against the allowlist flags —
-    # except --only-tools, which derives scopes from its exact list and rejects
-    # the combination below.
     disabled_tools = resolve_disabled_tools(args.disabled_tools)
     set_disabled_tools(disabled_tools)
     if not args.read_only and not _cli_has_permissions:
@@ -784,11 +789,9 @@ def main():
     ):
         print(
             "Error: --only-tools cannot be combined with --tools, --tool-tier, "
-            "--permissions, --read-only, or --disabled-tools "
+            "--permissions, --read-only or --disabled-tools "
             "(via CLI flag or WORKSPACE_MCP_* env var). "
-            "--only-tools is an exact per-tool allowlist and selects scopes on its "
-            "own — disabling one of its tools would drop it from the surface while "
-            "still requesting its scope, so just omit it from --only-tools instead.",
+            "Omit a tool from --only-tools instead of disabling it.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -855,11 +858,9 @@ def main():
     # Determine which tools to import based on arguments
     perms = None
     if args.only_tools is not None:
-        from core.tool_tier_loader import ToolTierLoader
-
-        requested = list(dict.fromkeys(args.only_tools))  # de-dup, keep order
+        requested = list(dict.fromkeys(args.only_tools))
         loader = ToolTierLoader()
-        known_tools = loader.get_all_tool_names()
+        known_tools = set(loader.get_tools_up_to_tier("complete"))
         unknown = [t for t in requested if t not in known_tools]
         if unknown:
             print(
@@ -928,21 +929,11 @@ def main():
 
     wrap_server_tool_method(server)
 
-    from auth.permissions import set_permissions as set_permissions_mode
-    from auth.scopes import set_enabled_tools, set_read_only, set_explicit_scopes
+    from auth.scopes import set_enabled_tools, set_read_only
 
     set_enabled_tools(list(tools_to_import))
-    # Clear any state left from a prior in-process run (tests, or an embedded
-    # re-init); each mode below is only (re)enabled by its own flag on THIS run.
-    # Without these resets a later run inherits the earlier run's filters:
-    # filter_server_tools() would apply a stale read-only / permissions mode and
-    # could remove tools the current flags selected — under --only-tools that
-    # turns into a spurious startup failure, and the explicit-scope override
-    # would make a non---only-tools run request the earlier narrow grant.
-    set_explicit_scopes(None)
-    set_read_only(bool(args.read_only))
-    if not args.permissions:
-        set_permissions_mode(None)
+    if args.read_only:
+        set_read_only(True)
 
     loaded = []
     failed = []
@@ -973,58 +964,33 @@ def main():
         ui.detail(str(exc))
 
     if args.only_tools is not None:
-        from core.tool_registry import get_tool_components
-
         components = get_tool_components(server)
-        minimal_scopes = set()
-        missing = []
-        scopeless = []
-        for name in requested:
-            obj = components.get(name)
-            if obj is None:
-                missing.append(name)
-                continue
-            fn = getattr(obj, "fn", obj)
-            tool_scopes = getattr(fn, "_required_google_scopes", []) or []
-            if not tool_scopes:
-                scopeless.append(name)
-            minimal_scopes.update(tool_scopes)
+        missing = [name for name in requested if name not in components]
         if missing:
-            print(
-                f"Error: --only-tools selected tool(s) are not available: "
-                f"{', '.join(missing)}. They validated against core/tool_tiers.yaml "
-                f"but were removed by another startup filter — for example, "
-                f"start_google_auth is unavailable when OAuth 2.1 is enabled.",
-                file=sys.stderr,
+            hint = (
+                ["start_google_auth is removed when OAuth 2.1 is enabled"]
+                if "start_google_auth" in missing
+                else []
             )
-            sys.exit(1)
-        # Tool removal only warns on failure, so an unselected tool could
-        # survive filtering; the exact surface is the point of this flag.
+            fatal(
+                ui,
+                f"--only-tools selected unavailable tool(s): {', '.join(missing)}",
+                *hint,
+            )
         extra = sorted(set(components) - set(requested))
         if extra:
-            print(
-                f"Error: --only-tools left unselected tool(s) registered: "
-                f"{', '.join(extra)}. Refusing to start with a wider surface "
-                f"than requested.",
-                file=sys.stderr,
+            fatal(ui, f"--only-tools left unselected tool(s): {', '.join(extra)}")
+        only_tools_scopes = {
+            scope
+            for name in requested
+            for scope in getattr(
+                getattr(components[name], "fn", components[name]),
+                "_required_google_scopes",
+                [],
             )
-            sys.exit(1)
-        if scopeless:
-            # A selected tool declaring no scopes usually means the decorator
-            # metadata moved out from under us — the derived grant would then be
-            # smaller than the tools need and every call would fail at runtime.
-            logger.warning(
-                "--only-tools: %d selected tool(s) declare no Google scopes "
-                "(%s); the derived OAuth grant will not include anything for "
-                "them. If these tools normally need scopes, this is a bug.",
-                len(scopeless),
-                ", ".join(scopeless),
-            )
-        set_explicit_scopes(minimal_scopes)
-        safe_print(
-            f"🎯 only-tools: {len(requested)} tools, "
-            f"{len(minimal_scopes)} minimal scopes"
-        )
+        }
+        set_explicit_scopes(only_tools_scopes)
+        ui.step(f"only-tools: {len(requested)} tools, {len(only_tools_scopes)} scopes")
 
     if perms:
         ui.blank()

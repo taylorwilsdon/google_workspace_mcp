@@ -1312,7 +1312,7 @@ async def _get_script_metrics_impl(
     ),
 )
 @handle_http_errors("get_script_activity", is_read_only=True, service_type="script")
-@require_google_service("script", "script_readonly")
+@require_google_service("script", ["script_processes", "script_metrics"])
 async def get_script_activity(
     service: Any,
     user_google_email: str,
