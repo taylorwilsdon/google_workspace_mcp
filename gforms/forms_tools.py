@@ -21,13 +21,10 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_option_values(options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Extract valid option objects from Forms choice option objects.
-
-    Returns the full option dicts (preserving fields like ``isOther``,
-    ``image``, ``goToAction``, and ``goToSectionId``) while filtering
-    out entries that lack a truthy ``value``.
-    """
-    return [option for option in options if option.get("value")]
+    """Return the option dicts that have a ``value`` or are the ``isOther`` choice."""
+    return [
+        option for option in options if option.get("value") or option.get("isOther")
+    ]
 
 
 def _get_question_type(question: Dict[str, Any]) -> str:
@@ -210,7 +207,7 @@ async def create_form(
     ),
 )
 @handle_http_errors("get_form", is_read_only=True, service_type="forms")
-@require_google_service("forms", "forms")
+@require_google_service("forms", "forms_read")
 async def get_form(service, user_google_email: str, form_id: str) -> str:
     """
     Get a form.
@@ -347,7 +344,7 @@ def _total_score(response: Dict[str, Any]) -> Optional[float]:
     ),
 )
 @handle_http_errors("get_form_response", is_read_only=True, service_type="forms")
-@require_google_service("forms", "forms")
+@require_google_service("forms", "forms_responses_read")
 async def get_form_response(
     service, user_google_email: str, form_id: str, response_id: str
 ) -> str:
@@ -433,7 +430,7 @@ async def get_form_response(
     ),
 )
 @handle_http_errors("list_form_responses", is_read_only=True, service_type="forms")
-@require_google_service("forms", "forms")
+@require_google_service("forms", "forms_responses_read")
 async def list_form_responses(
     service,
     user_google_email: str,

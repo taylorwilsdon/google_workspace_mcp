@@ -18,15 +18,17 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
+from fastmcp.exceptions import ToolError
 from googleapiclient.discovery import build_from_document
 from googleapiclient.http import HttpMock
 from pydantic import TypeAdapter
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
-from core.utils import UserInputError
+from core.utils import UserInputError, handle_http_errors
 import auth.google_auth as google_auth
 import auth.service_decorator as service_decorator
+from gappsscript.apps_script_helpers import format_script_error
 
 # Import the internal implementation functions (not the decorated ones)
 from gappsscript.apps_script_tools import (
@@ -494,6 +496,70 @@ async def test_run_script_function():
         scriptId="deploy123",
         body={"function": "myFunction", "devMode": True},
     )
+
+
+_SCRIPT_EXCEPTION_ERROR: Dict[str, Any] = {
+    "code": 3,
+    "message": "ScriptError",
+    "details": [
+        {
+            "@type": "type.googleapis.com/google.apps.script.v1.ExecutionError",
+            "errorMessage": "Cannot read properties of null (reading 'getRange')",
+            "errorType": "TypeError",
+            "scriptStackTraceElements": [
+                {"function": "readSheet", "lineNumber": 12},
+                {"function": "myFunction", "lineNumber": 3},
+            ],
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        ({}, "Unknown error"),
+        ({"message": None}, "Unknown error"),
+        ({"message": "Not found", "details": None}, "Not found"),
+        (
+            {
+                "message": "ScriptError",
+                "details": [
+                    {"errorMessage": "boom", "scriptStackTraceElements": [{}]},
+                    {"@type": "type.googleapis.com/google.rpc.Help"},
+                ],
+            },
+            "ScriptError\nboom\n  at unknown (line ?)",
+        ),
+    ],
+)
+def test_format_script_error_optional_fields(
+    error: Dict[str, Any], expected: str
+) -> None:
+    assert format_script_error(error) == expected
+
+
+@pytest.mark.asyncio
+async def test_run_script_function_reports_script_exception() -> None:
+    """A script exception shows the ExecutionError message and stack trace."""
+    mock_service = Mock()
+    mock_service.scripts().run.return_value.execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+
+    result = await _run_script_function_impl(
+        service=mock_service,
+        user_google_email="test@example.com",
+        script_id="test123",
+        function_name="myFunction",
+        deployment_id="deploy123",
+    )
+
+    assert "Execution failed" in result
+    assert "TypeError: Cannot read properties of null (reading 'getRange')" in result
+    assert "at readSheet (line 12)" in result
+    assert "at myFunction (line 3)" in result
 
 
 @pytest.mark.asyncio
@@ -1722,13 +1788,59 @@ async def test_list_script_triggers_execution_error():
         "error": {"message": "Script function not found: __mcpListTriggers"}
     }
 
-    with pytest.raises(RuntimeError, match="Script function not found"):
+    with pytest.raises(ToolError, match="Script function not found"):
         await _list_script_triggers_impl(
             service=mock_service,
             user_google_email="test@example.com",
             script_id="script123",
             deployment_id="deployment123",
         )
+
+
+@pytest.mark.asyncio
+async def test_list_script_triggers_reports_script_exception() -> None:
+    """A trigger helper exception carries the ExecutionError message."""
+    mock_service = Mock()
+    mock_service.projects().getContent().execute.return_value = {"files": []}
+    mock_service.scripts().run().execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+
+    with pytest.raises(ToolError, match=r"TypeError: Cannot read properties"):
+        await _list_script_triggers_impl(
+            service=mock_service,
+            user_google_email="test@example.com",
+            script_id="script123",
+            deployment_id="deployment123",
+        )
+
+
+@pytest.mark.asyncio
+async def test_manage_script_trigger_keeps_script_exception_out_of_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The caller sees the ExecutionError message; the error log does not."""
+    mock_service = Mock()
+    mock_service.projects().getContent().execute.return_value = {"files": []}
+    mock_service.scripts().run().execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+    tool = handle_http_errors("manage_script_trigger", service_type="script")(
+        _undecorated(manage_script_trigger)
+    )
+
+    with pytest.raises(ToolError, match=r"TypeError: Cannot read properties"):
+        await tool(
+            mock_service,
+            "test@example.com",
+            "list",
+            "script123",
+            deployment_id="deployment123",
+        )
+
+    assert "Cannot read properties" not in caplog.text
 
 
 @pytest.mark.asyncio
