@@ -3318,6 +3318,8 @@ async def test_search_drive_files_excludes_trashed_for_structured_query():
         "'me' in owners",
         "'someone@example.com' in writers",
         "'someone@example.com' in readers",
+        "not 'o\\'brien@example.com' in readers",
+        "('a@example.com' in writers or 'b@example.com' in readers)",
     ],
 )
 async def test_search_drive_files_keeps_range_and_role_queries_structured(
@@ -3335,6 +3337,38 @@ async def test_search_drive_files_keeps_range_and_role_queries_structured(
 
     call_kwargs = mock_service.files.return_value.list.call_args.kwargs
     assert call_kwargs["q"] == f"({query}) and trashed=false"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("budget <= 5", "fullText contains 'budget <= 5'"),
+        (
+            "project 'final' in writers",
+            "fullText contains 'project \\'final\\' in writers'",
+        ),
+        (
+            "'final' in writers review",
+            "fullText contains '\\'final\\' in writers review'",
+        ),
+    ],
+)
+async def test_search_drive_files_wraps_query_like_free_text(
+    query: str, expected: str
+) -> None:
+    """Free text that only resembles a range or role clause stays a fullText search."""
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {"files": []}
+
+    await _unwrap(search_drive_files)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        query=query,
+    )
+
+    call_kwargs = mock_service.files.return_value.list.call_args.kwargs
+    assert call_kwargs["q"] == f"({expected}) and trashed=false"
 
 
 @pytest.mark.asyncio
