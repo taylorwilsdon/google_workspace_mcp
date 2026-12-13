@@ -59,7 +59,6 @@ from core.utils import (
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
-    is_rate_limit_or_quota_error,
     open_validated_file,
 )
 from core.server import server
@@ -117,6 +116,7 @@ from gdrive.drive_helpers import (
     validate_share_role,
     validate_share_type,
     validate_shortcut_request,
+    visible_permissions,
 )
 
 logger = logging.getLogger(__name__)
@@ -1669,23 +1669,6 @@ async def import_to_google_sheets(
     )
 
 
-async def _visible_permissions(
-    service: Any, file_id: str, file_metadata: Dict[str, Any]
-) -> Optional[List[Dict[str, Any]]]:
-    """Return the file's permissions, or None when the caller can't see them."""
-    if not file_metadata.get("driveId"):
-        # files.get() leaves out permissions for users who can't share the file.
-        return file_metadata.get("permissions")
-    # Shared Drive items never carry inline permissions; list them instead.
-    try:
-        return await asyncio.to_thread(list_all_permissions, service, file_id)
-    except HttpError as e:
-        if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
-            raise
-        logger.info(f"Could not list permissions for {file_id}: HTTP 403")
-        return None
-
-
 @server.tool(
     title="Get Drive File Permissions",
     annotations=ToolAnnotations(
@@ -1723,7 +1706,6 @@ async def get_drive_file_permissions(
     resolved_file_id, _ = await resolve_drive_item(service, file_id)
     file_id = resolved_file_id
 
-    # Get comprehensive file metadata including permissions with details
     file_metadata = await asyncio.to_thread(
         service.files()
         .get(
@@ -1737,7 +1719,7 @@ async def get_drive_file_permissions(
         .execute
     )
 
-    permissions = await _visible_permissions(service, file_id, file_metadata)
+    permissions = await visible_permissions(service, file_id, file_metadata)
     parents = file_metadata.get("parents")
     parent_str = ", ".join(parents) if parents else "None (root or orphaned)"
     owners = file_metadata.get("owners") or []
@@ -1777,7 +1759,6 @@ async def get_drive_file_permissions(
         ]
     )
 
-    # Add sharing user if available
     sharing_user = file_metadata.get("sharingUser")
     if sharing_user:
         output_parts.append(
@@ -1796,7 +1777,6 @@ async def get_drive_file_permissions(
     else:
         output_parts.append("  No additional permissions (private file)")
 
-    # Add URLs
     output_parts.extend(
         [
             "",
@@ -1805,7 +1785,6 @@ async def get_drive_file_permissions(
         ]
     )
 
-    # webContentLink is only available for files that can be downloaded
     web_content_link = file_metadata.get("webContentLink")
     if web_content_link:
         output_parts.append(f"  Direct Download Link: {web_content_link}")
@@ -1924,7 +1903,7 @@ async def check_drive_file_public_access(
         .execute
     )
 
-    permissions = await _visible_permissions(service, file_id, file_metadata)
+    permissions = await visible_permissions(service, file_id, file_metadata)
 
     output_parts.extend(
         [
@@ -2441,17 +2420,7 @@ async def get_drive_shareable_link(
         .execute
     )
 
-    permissions = file_metadata.get("permissions", [])
-    if file_metadata.get("driveId"):
-        try:
-            permissions = await asyncio.to_thread(
-                list_all_permissions, service, file_id
-            )
-        except HttpError as e:
-            if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
-                raise
-            # Readers often can't list permissions; the links still apply.
-            logger.info("Could not list permissions for %s: HTTP 403", file_id)
+    permissions = await visible_permissions(service, file_id, file_metadata) or []
 
     output_parts = [
         f"File: {file_metadata.get('name', 'Unknown')}",
