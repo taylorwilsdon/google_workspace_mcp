@@ -10,11 +10,14 @@ import asyncio
 import base64
 import hashlib
 import pytest
+from types import SimpleNamespace
 from unittest.mock import Mock, AsyncMock, patch
 import io
 import sys
 import os
 import zipfile
+
+from googleapiclient.errors import HttpError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
@@ -29,8 +32,10 @@ from gdrive.drive_helpers import (
     resolve_drive_item,
 )
 from gdrive.drive_tools import (
+    check_drive_file_public_access,
     create_drive_file,
     get_drive_file_permissions,
+    get_drive_shareable_link,
     import_to_google_doc,
     import_to_google_sheets,
     import_to_google_slides,
@@ -2651,6 +2656,43 @@ async def test_import_to_google_doc_accepts_markdown_content(mock_resolve_folder
     assert "Successfully imported" in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_name, title",
+    [
+        ("Notes v1.2", "Notes v1.2"),
+        ("Minutes 11.12.2026", "Minutes 11.12.2026"),
+        ("Plan. Final draft", "Plan. Final draft"),
+        ("Budget 2025/2026.md", "Budget 2025/2026"),
+        ("My Doc.md", "My Doc"),
+        ("Report.bin", "Report"),
+        ("Report", "Report"),
+    ],
+)
+@patch("gdrive.drive_helpers.resolve_folder_id", new_callable=AsyncMock)
+async def test_import_to_google_doc_title_drops_only_the_extension(
+    mock_resolve_folder: AsyncMock, file_name: str, title: str
+) -> None:
+    mock_resolve_folder.return_value = "root"
+    mock_service = Mock()
+    mock_service.files().create().execute.return_value = {
+        "id": "doc123",
+        "mimeType": "application/vnd.google-apps.document",
+    }
+
+    result = await _unwrap(import_to_google_doc)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name=file_name,
+        content="# Title",
+        source_format="md",
+    )
+
+    body = mock_service.files.return_value.create.call_args.kwargs["body"]
+    assert body["name"] == title
+    assert f"Successfully imported '{title}'" in result
+
+
 # ---------------------------------------------------------------------------
 # Drive shortcut resolution
 # ---------------------------------------------------------------------------
@@ -3471,7 +3513,6 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
     public-access check must request driveId and fall back to permissions.list()
     to detect the 'anyone with link' grant.
     """
-    from gdrive.drive_tools import check_drive_file_public_access
 
     mock_resolve.return_value = ("file123", {})
     mock_service = Mock()
@@ -3517,6 +3558,155 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
     assert "PUBLIC ACCESS ENABLED" in result
     assert "Shared: True" in result
+
+
+@pytest.mark.asyncio
+async def test_check_drive_file_public_access_skips_trashed_files():
+    """The name lookup excludes trashed files."""
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {"files": []}
+
+    result = await _unwrap(check_drive_file_public_access)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name="Report",
+    )
+
+    list_kwargs = mock_service.files.return_value.list.call_args.kwargs
+    assert list_kwargs["q"] == "name = 'Report' and trashed=false"
+    assert result == "No file found with name 'Report'"
+
+
+# ---------------------------------------------------------------------------
+# get_drive_shareable_link - Shared Drive sharing status
+# ---------------------------------------------------------------------------
+
+
+def _shared_drive_link_service() -> Mock:
+    service = Mock()
+    service.files().get().execute.return_value = {
+        "id": "file123",
+        "name": "spec.pdf",
+        "mimeType": "application/pdf",
+        "driveId": "0ASharedDriveId",
+        "webViewLink": "https://drive.google.com/file/d/file123/view",
+    }
+    return service
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_shared_drive_uses_permissions_list(
+    mock_resolve,
+):
+    """files.get() leaves out permissions and shared for Shared Drive items."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = _shared_drive_link_service()
+    mock_service.permissions().list().execute.return_value = {
+        "permissions": [
+            {"id": "anyoneWithLink", "type": "anyone", "role": "reader"},
+        ]
+    }
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file123",
+    )
+
+    get_kwargs = mock_service.files.return_value.get.call_args.kwargs
+    assert "driveId" in get_kwargs["fields"]
+    list_kwargs = mock_service.permissions.return_value.list.call_args.kwargs
+    assert list_kwargs["fileId"] == "file123"
+    assert list_kwargs["supportsAllDrives"] is True
+
+    assert "Shared: True" in result
+    assert "Current permissions:" in result
+    assert "Anyone with the link" in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_shared_drive_keeps_links_without_permission_access(
+    mock_resolve,
+):
+    """A caller who can't list a Shared Drive file's permissions still gets its links."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = _shared_drive_link_service()
+    mock_service.permissions().list().execute.side_effect = HttpError(
+        SimpleNamespace(status=403, reason="Forbidden"),
+        b'{"error": {"errors": [{"reason": "insufficientFilePermissions"}]}}',
+    )
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file123",
+    )
+
+    assert "https://drive.google.com/file/d/file123/view" in result
+    assert "Current permissions:" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, content",
+    [
+        (429, b"{}"),
+        (403, b'{"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}'),
+        (500, b"{}"),
+    ],
+)
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_shared_drive_raises_other_permission_errors(
+    mock_resolve: AsyncMock, status: int, content: bytes
+) -> None:
+    """Quota, rate-limit and server errors reach handle_http_errors."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = _shared_drive_link_service()
+    mock_service.permissions().list().execute.side_effect = HttpError(
+        SimpleNamespace(status=status, reason="Error"), content
+    )
+
+    with pytest.raises(HttpError):
+        await _unwrap(get_drive_shareable_link)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_my_drive_uses_inline(mock_resolve):
+    """My Drive files keep the inline permissions with no permissions.list call."""
+    mock_resolve.return_value = ("file456", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "id": "file456",
+        "name": "private.pdf",
+        "mimeType": "application/pdf",
+        "shared": False,
+        "permissions": [
+            {
+                "id": "1",
+                "type": "user",
+                "role": "owner",
+                "emailAddress": "user@example.com",
+            }
+        ],
+        "webViewLink": "https://drive.google.com/file/d/file456/view",
+    }
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file456",
+    )
+
+    mock_service.permissions.return_value.list.return_value.execute.assert_not_called()
+    assert "Shared: False" in result
+    assert "user@example.com" in result
 
 
 # ---------------------------------------------------------------------------

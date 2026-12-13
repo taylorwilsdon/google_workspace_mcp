@@ -83,6 +83,7 @@ Download a file to local disk (stdio mode) or get a temporary URL (HTTP mode, va
 | user_google_email | string | yes | | |
 | file_id | string | yes | | Drive file ID |
 | export_format | string | no | | `pdf`, `docx`, `xlsx`, `csv`, `pptx`, `png`, `jpg`, `svg` |
+| return_base64 | boolean | no | false | Also return the file as standard base64, up to `WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES`, for clients that cannot reach the path or URL. Ignored in stateless mode without file storage, which already embeds the file |
 
 Default export formats for Google native files:
 - Docs: PDF (or `docx`)

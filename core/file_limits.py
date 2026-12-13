@@ -10,9 +10,9 @@ behavior. Set a positive integer (e.g. ``5242880`` for 5 MiB) to enable.
 from one Office file and the text extracted from it. It is on by default;
 ``0`` disables it.
 
-``WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES`` caps the file a stateless-mode
-download returns inline. It defaults to 10 MiB and never exceeds
-``WORKSPACE_MCP_MAX_FILE_BYTES``.
+``WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES`` caps the file a download returns
+inline, in stateless mode or with ``return_base64``. It defaults to 10 MiB and
+never exceeds ``WORKSPACE_MCP_MAX_FILE_BYTES``.
 
 ``WORKSPACE_MCP_MAX_CONTENT_CHARS`` sets the default page size of the text
 ``get_drive_file_content`` returns; the rest is available by calling again with
@@ -108,7 +108,7 @@ def get_max_office_xml_bytes() -> Optional[int]:
 
 
 def get_stateless_inline_max_bytes() -> int:
-    """Return the largest file a stateless-mode download may return inline.
+    """Return the largest file a download may return inline.
 
     Parsing rules:
     - unset or empty → ``DEFAULT_STATELESS_INLINE_MAX_BYTES``
