@@ -59,6 +59,7 @@ from gdocs.docs_helpers import (
     extract_text_from_elements,
     process_tab_hierarchy,
     utf16_length,
+    _normalize_body_start_index,
 )
 
 # Import document structure and table utilities
@@ -964,23 +965,9 @@ async def modify_doc_text(
 
     # Handle formatting
     if any(p is not None for p in formatting_params):
-        # Adjust range for formatting based on text operations
-        format_start = start_index
-        format_end = end_index
-
-        if text is not None:
-            actual_index = (
-                1
-                if start_index == 0 and segment_id is None and tab_id is None
-                else start_index
-            )
-            format_start = actual_index
-            format_end = actual_index + utf16_length(text)
-
-        # Handle special case for formatting at index 0
-        if format_start == 0 and segment_id is None and tab_id is None:
-            format_start = 1
-        if format_end is not None and format_end <= format_start:
+        format_start = _normalize_body_start_index(start_index, tab_id, segment_id)
+        format_end = end_index if text is None else format_start + utf16_length(text)
+        if format_end <= format_start:
             format_end = format_start + 1
 
         requests.append(

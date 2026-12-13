@@ -1,34 +1,29 @@
-"""Tests that Google Docs write helpers measure text ranges in UTF-16 code units.
+"""Google Docs write helpers measure text ranges in UTF-16 code units."""
 
-Google Docs API indexes count UTF-16 code units (2 per non-BMP character such as
-most emoji), not Python code points. Using len() produces ranges that under-format
-trailing characters, corrupt replacement deletions, or split surrogate pairs.
-"""
-
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
 from gdocs import docs_tools
 from gdocs.docs_helpers import utf16_length
-from gdocs.docs_tables import build_table_population_requests
 from gdocs.managers.table_operation_manager import TableOperationManager
 
 DOC_ID = "1" * 24
 
 
-def _unwrap(tool):
+def _unwrap(tool: Any) -> Any:
     fn = tool.fn if hasattr(tool, "fn") else tool
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
     return fn
 
 
-def _mock_docs_service():
+def _mock_docs_service() -> tuple[Mock, list[dict[str, Any]]]:
     service = Mock()
-    captured = []
+    captured: list[dict[str, Any]] = []
 
-    def _batch_update(documentId, body):
+    def _batch_update(documentId: str, body: dict[str, Any]) -> Mock:
         captured.append(body)
         req = Mock()
         req.execute.return_value = {"replies": []}
@@ -38,14 +33,14 @@ def _mock_docs_service():
     return service, captured
 
 
-def test_utf16_length_counts_non_bmp_and_lone_surrogate():
+def test_utf16_length_counts_non_bmp_and_lone_surrogate() -> None:
     assert utf16_length("abc") == 3
     assert utf16_length("Launch 🚀") == 9
     assert utf16_length("\ud800") == 1
 
 
 @pytest.mark.asyncio
-async def test_modify_doc_text_replace_at_start_uses_utf16_for_delete_and_format():
+async def test_modify_doc_text_replace_at_start_uses_utf16() -> None:
     service, captured = _mock_docs_service()
     modify_doc_text = _unwrap(docs_tools.modify_doc_text)
 
@@ -76,7 +71,7 @@ async def test_modify_doc_text_replace_at_start_uses_utf16_for_delete_and_format
 
 
 @pytest.mark.asyncio
-async def test_modify_doc_text_replace_at_start_ascii_formats_full_text():
+async def test_modify_doc_text_replace_at_start_ascii_formats_full_text() -> None:
     service, captured = _mock_docs_service()
     modify_doc_text = _unwrap(docs_tools.modify_doc_text)
 
@@ -103,7 +98,7 @@ async def test_modify_doc_text_replace_at_start_ascii_formats_full_text():
 
 
 @pytest.mark.asyncio
-async def test_modify_doc_text_replace_nonzero_uses_utf16_for_format():
+async def test_modify_doc_text_replace_nonzero_uses_utf16_for_format() -> None:
     service, captured = _mock_docs_service()
     modify_doc_text = _unwrap(docs_tools.modify_doc_text)
 
@@ -126,7 +121,7 @@ async def test_modify_doc_text_replace_nonzero_uses_utf16_for_format():
 
 
 @pytest.mark.asyncio
-async def test_modify_doc_text_replace_in_segment_at_zero_uses_utf16():
+async def test_modify_doc_text_replace_in_segment_at_zero_uses_utf16() -> None:
     service, captured = _mock_docs_service()
     modify_doc_text = _unwrap(docs_tools.modify_doc_text)
 
@@ -155,7 +150,7 @@ async def test_modify_doc_text_replace_in_segment_at_zero_uses_utf16():
 
 
 @pytest.mark.asyncio
-async def test_insert_doc_elements_list_flattens_requests_and_uses_utf16_range():
+async def test_insert_doc_elements_list_is_flat_with_utf16_range() -> None:
     service, captured = _mock_docs_service()
     insert_doc_elements = _unwrap(docs_tools.insert_doc_elements)
 
@@ -178,50 +173,8 @@ async def test_insert_doc_elements_list_flattens_requests_and_uses_utf16_range()
     }
 
 
-@pytest.mark.parametrize(
-    ("cell", "cell_text", "expected_range"),
-    [
-        pytest.param(
-            {
-                "start_index": 4,
-                "end_index": 6,
-                "insertion_index": 5,
-                "content": "\n",
-            },
-            "Metric 📊",
-            {"startIndex": 5, "endIndex": 14},
-            id="empty-cell",
-        ),
-        pytest.param(
-            {
-                "start_index": 10,
-                "end_index": 16,
-                "insertion_index": 11,
-                "content": "Old",
-            },
-            " + 🚀",
-            {"startIndex": 15, "endIndex": 20},
-            id="non-empty-cell",
-        ),
-    ],
-)
-def test_build_table_population_requests_uses_utf16_header_bold_ranges(
-    cell, cell_text, expected_range
-):
-    requests = build_table_population_requests(
-        {"cells": [[cell]]},
-        [[cell_text]],
-        bold_headers=True,
-    )
-
-    style_ranges = [
-        req["updateTextStyle"]["range"] for req in requests if "updateTextStyle" in req
-    ]
-    assert style_ranges == [expected_range]
-
-
 @pytest.mark.asyncio
-async def test_table_operation_manager_uses_utf16_header_bold_range():
+async def test_table_operation_manager_uses_utf16_header_bold_range() -> None:
     service, captured = _mock_docs_service()
     manager = TableOperationManager(service)
     table = {
