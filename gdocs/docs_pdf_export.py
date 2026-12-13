@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, Optional
 from urllib.parse import quote, urlencode
 
 import httpx
+from fastmcp.exceptions import ToolError
 from googleapiclient.http import MediaIoBaseUpload
 from pydantic import BeforeValidator, ConfigDict, with_config
 from typing_extensions import TypedDict
@@ -16,6 +17,7 @@ from auth.google_auth import build_google_service
 from core.file_limits import download_http_url_bytes
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
+    RATE_LIMIT_HINT,
     UserInputError,
     _coerce_json_str_to_dict,
 )
@@ -212,6 +214,10 @@ async def fetch_pdf(drive_service: Any, url: str, file_name: str) -> bytes:
             if attempt == 1 and (status == 429 or 500 <= status <= 599):
                 await asyncio.sleep(_RETRY_DELAY_SECONDS)
                 continue
+            if status == 429:
+                raise ToolError(
+                    f"PDF export failed: HTTP 429. {RATE_LIMIT_HINT}"
+                ) from e
             raise UserInputError(
                 f"PDF export failed: HTTP {status}, "
                 f"{e.response.headers.get('content-type', 'no content type')}: "

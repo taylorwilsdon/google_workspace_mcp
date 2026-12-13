@@ -6,10 +6,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from fastmcp.exceptions import ValidationError
+from fastmcp.exceptions import ToolError, ValidationError
 
 from core.server import server
-from core.utils import UserInputError
+from core.utils import RATE_LIMIT_HINT, UserInputError
 from gdocs import docs_pdf_export
 from gdocs.docs_pdf_export import (
     build_doc_tab_export_url,
@@ -214,6 +214,18 @@ async def test_fetch_pdf_gives_up(statuses: list[int]) -> None:
         with pytest.raises(UserInputError, match=f"HTTP {statuses[-1]}"):
             await fetch_pdf(_drive(""), "https://x", "f")
     assert download.await_count == len(statuses)
+
+
+@pytest.mark.asyncio
+async def test_fetch_pdf_rate_limit_gives_retry_guidance() -> None:
+    download = AsyncMock(side_effect=[_status_error(429), _status_error(429)])
+    with (
+        patch.object(docs_pdf_export, "download_http_url_bytes", download),
+        patch.object(docs_pdf_export, "_RETRY_DELAY_SECONDS", 0),
+    ):
+        with pytest.raises(ToolError) as excinfo:
+            await fetch_pdf(_drive(""), "https://x", "f")
+    assert str(excinfo.value) == f"PDF export failed: HTTP 429. {RATE_LIMIT_HINT}"
 
 
 @pytest.mark.asyncio
