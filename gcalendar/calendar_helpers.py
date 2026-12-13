@@ -305,6 +305,14 @@ def _format_person(person: Optional[Dict[str, Any]]) -> Optional[str]:
     return None
 
 
+def _format_freebusy_errors(errors: List[Dict[str, Any]]) -> List[str]:
+    """Format freebusy calendar or group errors as indented output lines."""
+    return ["  Errors:"] + [
+        f"    - {error.get('domain', 'unknown')}: {error.get('reason', 'unknown')}"
+        for error in errors
+    ]
+
+
 def _format_event_detail_lines(
     item: Dict[str, Any],
     prefix: str,
