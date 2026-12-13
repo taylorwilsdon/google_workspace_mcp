@@ -1348,13 +1348,14 @@ def _apply_event_list_order_and_types(
     order_by: Optional[str],
     event_types: Optional[List[str]],
 ) -> None:
-    """Set orderBy and eventTypes on an events.list request.
-
-    Without order_by, expanded results keep the historical startTime order.
-    The Calendar API only accepts orderBy=startTime when singleEvents is true.
-    """
+    """Set orderBy and eventTypes on an events.list request."""
     if order_by == "startTime" and not single_events:
         raise UserInputError("order_by='startTime' requires single_events=True.")
+    invalid_types = sorted(set(event_types or ()) - set(EVENT_TYPES))
+    if invalid_types:
+        raise UserInputError(
+            f"Invalid event_types {invalid_types}; expected any of {list(EVENT_TYPES)}."
+        )
     if order_by:
         request_params["orderBy"] = order_by
     elif single_events:

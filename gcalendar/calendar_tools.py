@@ -140,18 +140,7 @@ async def get_events(
     include_attachments: bool = False,
     single_events: bool = True,
     page_token: Optional[str] = None,
-    event_types: Optional[
-        List[
-            Literal[
-                "default",
-                "birthday",
-                "focusTime",
-                "fromGmail",
-                "outOfOffice",
-                "workingLocation",
-            ]
-        ]
-    ] = None,
+    event_types: Optional[StringList] = None,
     order_by: Optional[Literal["startTime", "updated"]] = None,
 ) -> str:
     """
@@ -245,9 +234,6 @@ async def get_events(
         if effective_time_min:
             request_params["timeMin"] = effective_time_min
 
-        # The Calendar API only permits start-time ordering when recurring
-        # series are expanded. Unexpanded results retain the API's stable
-        # default ordering and expose the master event's recurrence array.
         _apply_event_list_order_and_types(
             request_params, single_events, order_by, event_types
         )
