@@ -21,13 +21,10 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_option_values(options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Extract valid option objects from Forms choice option objects.
-
-    Returns the full option dicts (preserving fields like ``isOther``,
-    ``image``, ``goToAction``, and ``goToSectionId``) while filtering
-    out entries that lack a truthy ``value``.
-    """
-    return [option for option in options if option.get("value")]
+    """Return the option dicts that have a ``value`` or are the ``isOther`` choice."""
+    return [
+        option for option in options if option.get("value") or option.get("isOther")
+    ]
 
 
 def _get_question_type(question: Dict[str, Any]) -> str:
