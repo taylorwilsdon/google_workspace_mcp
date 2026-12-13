@@ -1,21 +1,22 @@
 """Unit tests for meeting slot suggestions in query_freebusy."""
 
 import datetime
-import os
-import sys
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
-
 from core.utils import UserInputError
-from gcalendar.calendar_helpers import compute_free_slots
+from gcalendar.calendar_helpers import (
+    _ceil_to_slot_step,
+    compute_free_slots,
+    format_slot_suggestions,
+)
 from gcalendar.calendar_tools import query_freebusy
 
 EMAIL = "user@example.com"
 PARIS = ZoneInfo("Europe/Paris")
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 def _unwrap(tool):
@@ -111,6 +112,7 @@ async def test_query_freebusy_suggests_slots_free_in_every_calendar():
     assert "Ignored, free/busy not readable: carol@example.com" in out
     body = service.freebusy().query.call_args.kwargs["body"]
     assert body["timeMin"] == "2026-11-30T23:00:00Z"
+    assert body["timeMax"] == "2026-12-01T23:00:00Z"
 
 
 @pytest.mark.asyncio
@@ -137,3 +139,112 @@ async def test_query_freebusy_rejects_inverted_working_hours():
             working_hours_start="18:00",
             working_hours_end="09:00",
         )
+
+
+def _utc(value):
+    return datetime.datetime.fromisoformat(value)
+
+
+def test_slots_advance_through_repeated_dst_hour():
+    busy_end = _utc("2026-11-01T06:30:00Z")
+    assert _ceil_to_slot_step(busy_end, NEW_YORK, 30) == busy_end
+    # 2026-11-01 01:00-02:00 repeats in New York; the busy end falls in the second pass.
+    slots = compute_free_slots(
+        [(_utc("2026-11-01T05:00:00Z"), _utc("2026-11-01T06:30:00Z"))],
+        _utc("2026-11-01T04:00:00Z"),
+        _utc("2026-11-02T04:00:00Z"),
+        NEW_YORK,
+        datetime.time(0),
+        datetime.time(4),
+        include_weekends=True,
+        duration=datetime.timedelta(minutes=60),
+        step_minutes=30,
+        max_slots=10,
+    )
+    assert slots == [
+        (_utc("2026-11-01T04:00:00Z"), _utc("2026-11-01T05:00:00Z")),
+        (_utc("2026-11-01T06:30:00Z"), _utc("2026-11-01T07:30:00Z")),
+        (_utc("2026-11-01T07:30:00Z"), _utc("2026-11-01T08:30:00Z")),
+    ]
+
+
+def test_slot_duration_is_elapsed_time_across_dst_gap():
+    slots = compute_free_slots(
+        [],
+        _utc("2027-03-14T05:00:00Z"),
+        _utc("2027-03-15T04:00:00Z"),
+        NEW_YORK,
+        datetime.time(1),
+        datetime.time(4),
+        include_weekends=True,
+        duration=datetime.timedelta(minutes=120),
+        step_minutes=30,
+        max_slots=10,
+    )
+    assert slots == [(_utc("2027-03-14T06:00:00Z"), _utc("2027-03-14T08:00:00Z"))]
+
+
+def test_unreadable_calendars_and_groups_are_ignored():
+    lines = format_slot_suggestions(
+        {
+            "calendars": {
+                "primary": {"busy": []},
+                "carol@example.com": {
+                    "errors": [{"reason": "notFound"}],
+                    "busy": [
+                        {"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T10:00:00Z"}
+                    ],
+                },
+            },
+            "groups": {"team@example.com": {"errors": [{"reason": "groupTooBig"}]}},
+        },
+        "2026-12-01T00:00:00Z",
+        "2026-12-02T00:00:00Z",
+        "UTC",
+        60,
+        "09:00",
+        "18:00",
+    )
+    assert lines[1].startswith("  - Tue 2026-12-01 09:00-10:00")
+    assert lines[-1] == (
+        "  Ignored, free/busy not readable: carol@example.com, team@example.com"
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"working_hours_start": "09:00+01:00"}, "working_hours_start must be HH:MM"),
+        ({"working_hours_end": "1800"}, "working_hours_end must be HH:MM"),
+        ({"timezone": "Not/AZone"}, "Unknown time zone"),
+        ({"suggest_duration_minutes": 0}, "must be positive"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_query_freebusy_rejects_invalid_suggestion_inputs(overrides, message):
+    with pytest.raises(UserInputError, match=message):
+        await _unwrap(query_freebusy)(
+            _freebusy_service({"primary": {"busy": []}}),
+            EMAIL,
+            time_min="2026-12-01",
+            time_max="2026-12-02",
+            **{"suggest_duration_minutes": 30, **overrides},
+        )
+
+
+@pytest.mark.asyncio
+async def test_query_freebusy_explicit_timezone_skips_settings_lookup():
+    service = _freebusy_service({"primary": {"busy": []}})
+    out = await _unwrap(query_freebusy)(
+        service,
+        EMAIL,
+        time_min="2026-12-01",
+        time_max="2026-12-02",
+        suggest_duration_minutes=60,
+        timezone="America/New_York",
+    )
+    service.settings().get().execute.assert_not_called()
+    body = service.freebusy().query.call_args.kwargs["body"]
+    assert body["timeMin"] == "2026-12-01T05:00:00Z"
+    assert body["timeMax"] == "2026-12-02T05:00:00Z"
+    assert "(09:00-18:00 America/New_York, weekdays):" in out

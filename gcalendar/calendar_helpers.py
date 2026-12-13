@@ -40,6 +40,9 @@ _RFC3339_DATETIME = re.compile(
 )
 _GOOGLE_ALL_DAY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
+_SLOT_STEP_MINUTES = 30
+_MAX_SLOT_SUGGESTIONS = 10
+
 
 @dataclass(frozen=True)
 class EventBoundary:
@@ -1335,7 +1338,7 @@ async def _manage_calendar_acl(
 def _parse_working_hour(value: str, param_name: str) -> datetime.time:
     """Parse an HH:MM working-hours bound."""
     try:
-        return datetime.time.fromisoformat(value.strip())
+        return datetime.datetime.strptime(value.strip(), "%H:%M").time()
     except (AttributeError, ValueError):
         raise UserInputError(f"{param_name} must be HH:MM, got '{value}'.")
 
@@ -1343,16 +1346,12 @@ def _parse_working_hour(value: str, param_name: str) -> datetime.time:
 def _ceil_to_slot_step(
     moment: datetime.datetime, tz: datetime.tzinfo, step_minutes: int
 ) -> datetime.datetime:
-    """Round moment up to the next multiple of step_minutes after local midnight."""
-    local = moment.astimezone(tz)
-    midnight = datetime.datetime.combine(local.date(), datetime.time(0), tzinfo=tz)
-    elapsed = (local - midnight).total_seconds() / 60
-    steps = -(-elapsed // step_minutes)
-    return midnight + datetime.timedelta(minutes=steps * step_minutes)
-
-
-def _parse_rfc3339(value: str) -> datetime.datetime:
-    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    """Round moment up to the next step_minutes multiple after its local midnight, in UTC."""
+    midnight = datetime.datetime.combine(
+        moment.astimezone(tz).date(), datetime.time(0), tzinfo=tz
+    ).astimezone(datetime.timezone.utc)
+    step = datetime.timedelta(minutes=step_minutes)
+    return midnight - ((midnight - moment) // step) * step
 
 
 def compute_free_slots(
@@ -1367,7 +1366,7 @@ def compute_free_slots(
     step_minutes: int,
     max_slots: int,
 ) -> List[tuple]:
-    """Return non-overlapping (start, end) slots inside working hours that avoid busy_periods.
+    """Return non-overlapping UTC (start, end) slots inside working hours that avoid busy_periods.
 
     Slots start on step_minutes boundaries in tz, earliest first.
     """
@@ -1406,15 +1405,10 @@ def format_slot_suggestions(
     duration_minutes: int,
     working_hours_start: str,
     working_hours_end: str,
-    include_weekends: bool,
-    step_minutes: int,
-    max_suggestions: int,
 ) -> List[str]:
     """Format the free slots common to every readable calendar of a freebusy result."""
-    if duration_minutes <= 0 or step_minutes <= 0 or max_suggestions <= 0:
-        raise UserInputError(
-            "suggest_duration_minutes, slot_step_minutes and max_suggestions must be positive."
-        )
+    if duration_minutes <= 0:
+        raise UserInputError("suggest_duration_minutes must be positive.")
     try:
         tz = ZoneInfo(timezone)
     except (ZoneInfoNotFoundError, ValueError):
@@ -1424,33 +1418,38 @@ def format_slot_suggestions(
     if day_end <= day_start:
         raise UserInputError("working_hours_end must be after working_hours_start.")
 
-    busy: List[tuple] = []
-    ignored: List[str] = []
-    for cal_id, cal_data in (freebusy_result.get("calendars") or {}).items():
-        if cal_data.get("errors"):
-            ignored.append(cal_id)
-            continue
-        busy.extend(
-            (_parse_rfc3339(p["start"]), _parse_rfc3339(p["end"]))
-            for p in cal_data.get("busy") or []
+    calendars = freebusy_result.get("calendars") or {}
+    groups = freebusy_result.get("groups") or {}
+    ignored = sorted(
+        source_id
+        for source_id, data in {**groups, **calendars}.items()
+        if data.get("errors")
+    )
+    busy = [
+        (
+            datetime.datetime.fromisoformat(period["start"]),
+            datetime.datetime.fromisoformat(period["end"]),
         )
+        for data in calendars.values()
+        if not data.get("errors")
+        for period in data.get("busy") or []
+    ]
 
     slots = compute_free_slots(
         busy,
-        _parse_rfc3339(time_min),
-        _parse_rfc3339(time_max),
+        datetime.datetime.fromisoformat(time_min),
+        datetime.datetime.fromisoformat(time_max),
         tz,
         day_start,
         day_end,
-        include_weekends,
+        False,
         datetime.timedelta(minutes=duration_minutes),
-        step_minutes,
-        max_suggestions,
+        _SLOT_STEP_MINUTES,
+        _MAX_SLOT_SUGGESTIONS,
     )
-    days = "every day" if include_weekends else "weekdays"
     lines = [
         f"Suggested free {duration_minutes}-minute slots "
-        f"({working_hours_start}-{working_hours_end} {timezone}, {days}):"
+        f"({working_hours_start}-{working_hours_end} {timezone}, weekdays):"
     ]
     for start, end in slots:
         local_start = start.astimezone(tz)
@@ -1461,5 +1460,5 @@ def format_slot_suggestions(
     if not slots:
         lines.append("  No free slot found.")
     if ignored:
-        lines.append("  Ignored, free/busy not readable: " + ", ".join(sorted(ignored)))
+        lines.append("  Ignored, free/busy not readable: " + ", ".join(ignored))
     return lines
