@@ -13,7 +13,6 @@ from typing import Optional, List, Dict, Any
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile
 from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
-from pathlib import Path
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
@@ -60,6 +59,7 @@ from core.utils import (
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
+    is_rate_limit_or_quota_error,
     open_validated_file,
 )
 from core.server import server
@@ -659,57 +659,31 @@ async def get_drive_file_download_url(
     output_mime_type = mime_type
 
     if mime_type == "application/vnd.google-apps.document":
-        # Google Docs
         if export_format == "docx":
+            extension = "docx"
             export_mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".docx"):
-                output_filename = f"{Path(output_filename).stem}.docx"
         else:
-            # Default to PDF
-            export_mime_type = "application/pdf"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
-
+            extension, export_mime_type = "pdf", "application/pdf"
     elif mime_type == "application/vnd.google-apps.spreadsheet":
-        # Google Sheets
         if export_format == "csv":
-            export_mime_type = "text/csv"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".csv"):
-                output_filename = f"{Path(output_filename).stem}.csv"
+            extension, export_mime_type = "csv", "text/csv"
         elif export_format == "pdf":
-            export_mime_type = "application/pdf"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
+            extension, export_mime_type = "pdf", "application/pdf"
         else:
-            # Default to XLSX
+            extension = "xlsx"
             export_mime_type = (
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".xlsx"):
-                output_filename = f"{Path(output_filename).stem}.xlsx"
-
     elif mime_type == "application/vnd.google-apps.presentation":
-        # Google Slides
         if export_format == "pptx":
+            extension = "pptx"
             export_mime_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pptx"):
-                output_filename = f"{Path(output_filename).stem}.pptx"
         else:
-            # Default to PDF
-            export_mime_type = "application/pdf"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
-
+            extension, export_mime_type = "pdf", "application/pdf"
     elif mime_type == GOOGLE_DRAWINGS_MIME_TYPE:
-        # Google Drawings
         extension, export_mime_type = drawing_export_target(export_format)
+
+    if export_mime_type:
         output_mime_type = export_mime_type
         if not output_filename.endswith(f".{extension}"):
             output_filename = f"{output_filename}.{extension}"
@@ -776,7 +750,7 @@ async def get_drive_file_download_url(
                 EmbeddedResource(
                     type="resource",
                     resource=BlobResourceContents(
-                        uri=f"gdrive://{file_id}/{quote(output_filename)}",
+                        uri=f"gdrive://{file_id}/{quote(output_filename, safe='')}",
                         mimeType=output_mime_type or "application/octet-stream",
                         blob=base64.b64encode(payload).decode("ascii"),
                     ),
@@ -1892,7 +1866,7 @@ async def check_drive_file_public_access(
 
     # Search for the file
     escaped_name = escape_drive_query_value(file_name)
-    query = f"name = '{escaped_name}'"
+    query = f"name = '{escaped_name}' and trashed=false"
 
     list_params: Dict[str, Any] = {
         "q": query,
@@ -2445,18 +2419,30 @@ async def get_drive_shareable_link(
         service.files()
         .get(
             fileId=file_id,
-            fields="id, name, mimeType, webViewLink, webContentLink, shared, "
+            fields="id, name, mimeType, driveId, webViewLink, webContentLink, shared, "
             "permissions(id, type, role, emailAddress, domain, expirationTime)",
             supportsAllDrives=True,
         )
         .execute
     )
 
+    permissions = file_metadata.get("permissions", [])
+    if file_metadata.get("driveId"):
+        try:
+            permissions = await asyncio.to_thread(
+                list_all_permissions, service, file_id
+            )
+        except HttpError as e:
+            if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
+                raise
+            # Readers often can't list permissions; the links still apply.
+            logger.info("Could not list permissions for %s: HTTP 403", file_id)
+
     output_parts = [
         f"File: {file_metadata.get('name', 'Unknown')}",
         f"ID: {file_id}",
         f"Type: {file_metadata.get('mimeType', 'Unknown')}",
-        f"Shared: {file_metadata.get('shared', False)}",
+        f"Shared: {derive_shared_state(file_metadata, permissions)}",
         "",
         "Links:",
         f"  View: {file_metadata.get('webViewLink', 'N/A')}",
@@ -2466,7 +2452,6 @@ async def get_drive_shareable_link(
     if web_content_link:
         output_parts.append(f"  Download: {web_content_link}")
 
-    permissions = file_metadata.get("permissions", [])
     if permissions:
         output_parts.append("")
         output_parts.append("Current permissions:")
