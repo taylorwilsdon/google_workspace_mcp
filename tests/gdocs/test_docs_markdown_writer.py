@@ -775,11 +775,12 @@ def test_list_item_keeps_code_block_without_restarting_numbers() -> None:
             "- a\n  - b\n    - c\n\n      p\n\n    q\n\n  r\n- d",
             [(1, "a"), (1, "b"), (1, "c"), (0, "p"), (0, "q"), (0, "r"), (1, "d")],
         ),
-        ("- a\n  -\n\n  p\n- d", [(1, "a"), (0, "p"), (1, "d")]),
+        ("- a\n\n  -\n\n  p\n- d", [(1, "a"), (0, "p"), (1, "d")]),
         (
             "- a\n\n  | H |\n  |---|\n  | c |\n\n  p",
             [(1, "a"), (1, "H"), (1, "c"), (0, "p")],
         ),
+        ("- | a&#10;b |\n  |---|\n  | c |", [(1, "a"), (1, "b"), (1, "c")]),
     ],
 )
 def test_list_item_bullets_only_its_first_line(
@@ -813,6 +814,13 @@ def test_styles_after_restored_tabs_cover_the_right_text() -> None:
     assert _styled_text(requests, "bold") == ["bold"]
     gap = requests[-1]["updateParagraphStyle"]["range"]
     assert gap["endIndex"] == 1 + len("a\n\tone\n\t\ttwo\nthen bold\n")
+
+
+def test_list_block_gap_lands_on_last_item_after_restored_tabs() -> None:
+    requests = markdown_to_docs_requests("- a\n\n  ```\n  \t\t\tx\n  ```\n- b")
+    gap = requests[-1]["updateParagraphStyle"]
+    assert "spaceBelow" in gap["paragraphStyle"]
+    assert gap["range"]["endIndex"] == 1 + len("a\n\t\t\tx\nb\n")
 
 
 def test_blockquote_keeps_code_and_headings_inside_its_indent() -> None:

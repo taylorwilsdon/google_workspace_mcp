@@ -33,7 +33,6 @@ _BLOCK_GAP = {"spaceBelow": {"magnitude": 12, "unit": "PT"}}
 _DOCS_MAX_TABLE_ROWS = 1000
 _DOCS_MAX_TABLE_COLS = 20
 _LEADING_TABS = re.compile(r"^\t+", re.MULTILINE)
-# Characters insertText drops, which would shift every index after them.
 _DOCS_STRIPPED_CHARS = re.compile(r"[\x00-\x08\x0c-\x1f\ue000-\uf8ff]")
 
 
@@ -57,7 +56,7 @@ def markdown_to_docs_requests(
 
     md = MarkdownIt("commonmark").enable("table")
     tokens = md.parse(markdown_text)
-    # Filter after parsing, which is when entities such as &#xE000; are decoded.
+    # After parsing, so decoded entities such as &#xE000; are filtered too.
     for tok in tokens:
         for part in (tok, *(tok.children or [])):
             part.content = _DOCS_STRIPPED_CHARS.sub("", part.content)
@@ -211,7 +210,6 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                         break
                 j += 1
             quote_start = cursor[0]
-            # Process paragraphs and code inside the blockquote
             k = i + 1
             while k < j:
                 if tokens[k].type == "table_open":
@@ -304,16 +302,10 @@ def _finish_list_block(
     bullet_lines: int,
     tab_id: Optional[str],
 ) -> int:
-    """Finish a block inside a list once the list has its bullets.
+    """Unbullet lines past ``bullet_lines``, restore leading tabs, apply styles.
 
-    Bullets are created once for the whole list and then removed from all but
-    the first ``bullet_lines`` lines of the block: a separate
-    createParagraphBullets after them would start a new list and restart its
-    numbers.
-
-    createParagraphBullets also deletes the tabs that lead a paragraph, so
-    ``text`` was inserted without them and gets them back here. Returns how
-    many tabs were added.
+    createParagraphBullets strips leading tabs, so ``text`` was inserted
+    without them. Returns how many tabs were restored.
     """
     tab_inserts: list[dict] = []
     index = start
