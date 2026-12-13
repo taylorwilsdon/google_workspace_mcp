@@ -4253,6 +4253,26 @@ def _format_thread_content(
     return "\n".join(content_lines)
 
 
+def _format_thread_metadata(thread_data: dict, thread_id: str) -> str:
+    """Format a metadata-format thread as one header block per message, without bodies."""
+    messages = thread_data.get("messages", [])
+    if not messages:
+        return f"No messages found in thread '{thread_id}'."
+
+    lines = [f"Thread ID: {thread_id}", f"Messages: {len(messages)}", ""]
+    for i, message in enumerate(messages, 1):
+        metadata = _extract_search_metadata(message)
+        lines.append(f"=== Message {i}{thread_message_status(message)} ===")
+        lines.extend(_format_message_header_lines(metadata, message.get("id")))
+        lines.extend(
+            f"{key}: {metadata[key]}"
+            for key in ("Labels", "Snippet")
+            if key in metadata
+        )
+        lines.append("")
+    return "\n".join(lines)
+
+
 @server.tool(
     title="Get Gmail Thread Content",
     annotations=ToolAnnotations(
@@ -4294,6 +4314,7 @@ async def get_gmail_thread_content(
     include_links: Annotated[
         bool, Field(description=INCLUDE_LINKS_DESCRIPTION)
     ] = False,
+    format: Literal["full", "metadata"] = "full",
 ) -> "str | Dict[str, Any]":
     """
     Retrieves the complete content of a Gmail conversation thread, including all messages.
@@ -4314,6 +4335,9 @@ async def get_gmail_thread_content(
             False (default), returns the formatted content string (existing
             behavior, unchanged).
         include_links (bool): Append the HTML body's http(s) links missing from the text output.
+        format (Literal["full", "metadata"]): "full" (default) includes bodies and
+            attachments. "metadata" lists each message's Gmail message ID, Subject,
+            From, To, Cc and Date, labels and snippet without bodies.
 
     Returns:
         str: When `include_analysis=False` (default). The complete thread
@@ -4328,9 +4352,12 @@ async def get_gmail_thread_content(
         f"Email: '{user_google_email}', include_analysis={include_analysis}"
     )
 
-    # Fetch the complete thread with all messages
+    _validate_message_format_options(format, body_format)
+    request_kwargs = {"userId": "me", "id": thread_id, "format": format}
+    if format == "metadata":
+        request_kwargs["metadataHeaders"] = ["Subject", "From", "To", "Cc", "Date"]
     thread_response = await asyncio.to_thread(
-        service.users().threads().get(userId="me", id=thread_id, format="full").execute
+        service.users().threads().get(**request_kwargs).execute
     )
 
     raw_contents = None
@@ -4343,17 +4370,21 @@ async def get_gmail_thread_content(
         raw_contents = await _fetch_raw_message_contents(
             service, message_ids, log_prefix="get_gmail_thread_content"
         )
-    else:
+    elif format == "full":
         await fetch_attachment_backed_bodies(
             service, thread_response.get("messages", [])
         )
 
-    content = _format_thread_content(
-        thread_response,
-        thread_id,
-        body_format=body_format,
-        raw_contents=raw_contents,
-        include_links=include_links,
+    content = (
+        _format_thread_metadata(thread_response, thread_id)
+        if format == "metadata"
+        else _format_thread_content(
+            thread_response,
+            thread_id,
+            body_format=body_format,
+            raw_contents=raw_contents,
+            include_links=include_links,
+        )
     )
 
     if not include_analysis:
@@ -4361,81 +4392,6 @@ async def get_gmail_thread_content(
 
     analysis = _analyze_thread_ownership_impl(thread_response, user_google_email)
     return {"content": content, "analysis": analysis}
-
-
-@server.tool(
-    title="List Gmail Thread Messages",
-    annotations=ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
-    ),
-)
-@require_google_service("gmail", "gmail_read")
-@handle_http_errors(
-    "list_gmail_thread_messages", is_read_only=True, service_type="gmail"
-)
-async def list_gmail_thread_messages(
-    service: Any,
-    thread_id: str,
-    user_google_email: str,
-    headers: Annotated[
-        _OptionalLabelIdList,
-        Field(
-            description=(
-                "Header names to include for each message. "
-                "Defaults to From, To, Date and Subject."
-            ),
-        ),
-    ] = None,
-) -> Dict[str, Any]:
-    """
-    Lists the messages in a Gmail thread as IDs plus headers, without bodies or attachments.
-
-    Args:
-        thread_id (str): The unique ID of the Gmail thread.
-        user_google_email (str): The user's Google email address. Required.
-        headers (Optional[List[str]]): Header names to include per message.
-            Defaults to From, To, Date and Subject.
-
-    Returns:
-        Dict[str, Any]: thread_id, message_count and messages in thread order. Each
-        message has id, label_ids, internal_date, snippet and the requested headers.
-    """
-    header_names = headers or ["From", "To", "Date", "Subject"]
-    logger.info(
-        f"[list_gmail_thread_messages] Invoked. Thread ID: '{thread_id}', "
-        f"Email: '{user_google_email}'"
-    )
-
-    thread = await asyncio.to_thread(
-        service.users()
-        .threads()
-        .get(
-            userId="me",
-            id=thread_id,
-            format="metadata",
-            metadataHeaders=header_names,
-        )
-        .execute
-    )
-
-    messages = [
-        {
-            "id": message.get("id"),
-            "label_ids": message.get("labelIds", []),
-            "internal_date": message.get("internalDate"),
-            "snippet": message.get("snippet", ""),
-            "headers": _extract_headers(message.get("payload", {}), header_names),
-        }
-        for message in thread.get("messages", [])
-    ]
-    return {
-        "thread_id": thread_id,
-        "message_count": len(messages),
-        "messages": messages,
-    }
 
 
 @server.tool(
