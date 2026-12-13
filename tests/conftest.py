@@ -1,3 +1,6 @@
+import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -7,6 +10,16 @@ import pytest
 import auth.google_auth as google_auth
 import core.utils
 from auth.oauth_config import reload_oauth_config
+
+
+def pytest_configure(config):
+    """Point file logging at a throwaway dir before collection imports main."""
+    config._test_log_dir = tempfile.mkdtemp(prefix="workspace-mcp-test-logs-")
+    os.environ["WORKSPACE_MCP_LOG_DIR"] = config._test_log_dir
+
+
+def pytest_unconfigure(config):
+    shutil.rmtree(getattr(config, "_test_log_dir", ""), ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
