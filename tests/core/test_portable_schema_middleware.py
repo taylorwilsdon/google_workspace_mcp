@@ -26,10 +26,12 @@ from core.server import server
 
 
 def _unportable_keywords(node, path="$"):
-    """Yield the path of every null union, list-valued type, or const."""
+    """Yield the path of every null union, null default, list-valued type, or const."""
     if isinstance(node, dict):
         if "const" in node:
             yield f"{path}.const"
+        if "default" in node and node["default"] is None:
+            yield f"{path}.default"
         if isinstance(node.get("type"), list):
             yield f"{path}.type"
         for key in ("anyOf", "oneOf"):
