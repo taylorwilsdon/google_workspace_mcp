@@ -1,10 +1,11 @@
 """Raw People API person fields through get_contact and manage_contact."""
 
 import json
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, get_type_hints
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import TypeAdapter
 
 from core.utils import UserInputError
 from gcontacts.contacts_helpers import ALL_PERSON_FIELDS
@@ -189,6 +190,7 @@ class TestManageContactRawValidation:
                 person={"nicknames": []},
             )
 
+        service.people.return_value.get.assert_not_called()
         service.people.return_value.updateContact.assert_not_called()
 
 
@@ -256,3 +258,8 @@ class TestManageContactRawUpdate:
             await _manage(
                 service, action="update", contact_id="c1", person={"etag": "x"}
             )
+
+
+def test_person_accepts_a_json_encoded_object() -> None:
+    hint = get_type_hints(_unwrap(manage_contact), include_extras=True)["person"]
+    assert TypeAdapter(hint).validate_python('{"names": []}') == {"names": []}

@@ -19,6 +19,7 @@ from auth.oauth_config import is_service_account_enabled
 from auth.service_decorator import require_google_service
 from core.server import server
 from core.utils import (
+    JsonDict,
     StringList,
     UserInputError,
     handle_http_errors,
@@ -769,7 +770,7 @@ async def manage_contact(
     notes: Optional[str] = None,
     address: Optional[str] = None,
     birthday: Optional[str] = None,
-    person: Optional[Dict[str, Any]] = None,
+    person: Optional[JsonDict] = None,
     # Merge modes for update action
     phones_mode: Literal["merge", "replace", "remove"] = "merge",
     emails_mode: Literal["merge", "replace", "remove"] = "merge",
@@ -928,6 +929,32 @@ async def manage_contact(
         )
 
     if action == "update":
+        # Build body from provided params (returns new values only)
+        new_body = _build_person_body(
+            given_name=given_name,
+            family_name=family_name,
+            phones=phones,
+            emails=emails,
+            organizations=organizations,
+            nicknames=nicknames,
+            urls=urls,
+            user_defined=user_defined,
+            relations=relations,
+            notes=notes,
+            address=address,
+            birthday=birthday,
+            phone=phone,
+            email=email,
+            organization=organization,
+            job_title=job_title,
+        )
+        body = _combine_person_body(new_body, raw_fields)
+
+        if not body:
+            raise UserInputError(
+                "At least one field (name, email, phone, etc.) must be provided."
+            )
+
         # Retry loop for etag conflicts (412 Precondition Failed)
         max_retries = 3
         for attempt in range(max_retries):
@@ -942,31 +969,7 @@ async def manage_contact(
             if not etag:
                 raise Exception("Unable to get contact etag for update.")
 
-            # Build body from provided params (returns new values only)
-            new_body = _build_person_body(
-                given_name=given_name,
-                family_name=family_name,
-                phones=phones,
-                emails=emails,
-                organizations=organizations,
-                nicknames=nicknames,
-                urls=urls,
-                user_defined=user_defined,
-                relations=relations,
-                notes=notes,
-                address=address,
-                birthday=birthday,
-                phone=phone,
-                email=email,
-                organization=organization,
-                job_title=job_title,
-            )
-            merged_body = _combine_person_body(new_body, raw_fields)
-
-            if not merged_body:
-                raise UserInputError(
-                    "At least one field (name, email, phone, etc.) must be provided."
-                )
+            merged_body = dict(body)
 
             # Apply merge modes for array fields
             if "names" in new_body:
