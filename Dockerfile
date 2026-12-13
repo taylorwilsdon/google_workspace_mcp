@@ -4,7 +4,7 @@ WORKDIR /app
 
 # Install system dependencies
 RUN apt-get update \
-    && apt-get install -y --only-upgrade libzstd1 \
+    && apt-get upgrade -y \
     && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
