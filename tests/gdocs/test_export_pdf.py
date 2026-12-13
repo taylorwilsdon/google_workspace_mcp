@@ -1,5 +1,6 @@
 """export_doc_to_pdf: single Doc tab, single sheet, page setup."""
 
+import logging
 from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -9,7 +10,7 @@ import pytest
 from fastmcp.exceptions import ToolError, ValidationError
 
 from core.server import server
-from core.utils import RATE_LIMIT_HINT, UserInputError
+from core.utils import RATE_LIMIT_HINT, UserInputError, handle_http_errors
 from gdocs import docs_pdf_export
 from gdocs.docs_pdf_export import (
     build_doc_tab_export_url,
@@ -153,9 +154,26 @@ async def test_unknown_tab_lists_tabs() -> None:
     }
     with patch.object(docs_pdf_export, "build_google_service", return_value=_api(doc)):
         assert await resolve_doc_tab(_drive(""), "D", "t.3") == "Notes"
-        with pytest.raises(UserInputError) as exc:
+        with pytest.raises(ToolError) as exc:
             await resolve_doc_tab(_drive(""), "D", "t.9")
     assert "t.1 (2026-10), t.2 (2026-11), t.3 (Notes)" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_unknown_tab_listing_stays_out_of_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    doc = {"tabs": [{"tabProperties": {"tabId": "t.1", "title": "Salary review"}}]}
+    wrapped = handle_http_errors("export_doc_to_pdf", service_type="drive")(
+        resolve_doc_tab
+    )
+    with (
+        patch.object(docs_pdf_export, "build_google_service", return_value=_api(doc)),
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(ToolError, match="Salary review"),
+    ):
+        await wrapped(_drive(""), "D", "t.9")
+    assert "Salary review" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -176,7 +194,7 @@ async def test_resolve_sheet_by_name_or_gid() -> None:
             261485773,
             "2026-11",
         )
-        with pytest.raises(UserInputError, match="2026-10 \\(gid 1\\)"):
+        with pytest.raises(ToolError, match="2026-10 \\(gid 1\\)"):
             await resolve_sheet(drive, "S", "2026-12", None)
 
 

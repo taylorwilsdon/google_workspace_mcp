@@ -135,7 +135,7 @@ async def resolve_doc_tab(drive_service: Any, document_id: str, tab_id: str) -> 
     listing = ", ".join(
         f"{p.get('tabId')} ({p.get('title', 'Untitled')})" for p in tabs
     )
-    raise UserInputError(f"Tab '{tab_id}' not found. Tabs: {listing}.")
+    raise ToolError(f"Tab '{tab_id}' not found. Tabs: {listing}.")
 
 
 async def resolve_sheet(
@@ -162,7 +162,7 @@ async def resolve_sheet(
             return p.get("sheetId", 0), p.get("title", "")
     wanted = f"'{sheet_name}'" if sheet_name is not None else f"gid {gid}"
     listing = ", ".join(f"{p.get('title')} (gid {p.get('sheetId')})" for p in props)
-    raise UserInputError(f"Sheet {wanted} not found. Sheets: {listing}.")
+    raise ToolError(f"Sheet {wanted} not found. Sheets: {listing}.")
 
 
 async def resolve_export_url(

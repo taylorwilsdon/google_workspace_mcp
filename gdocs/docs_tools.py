@@ -2420,7 +2420,7 @@ async def export_doc_to_pdf(
         str: Confirmation message with PDF file details and links
     """
     logger.info(
-        f"[export_doc_to_pdf] Email={user_google_email}, Doc={document_id}, pdf_filename={pdf_filename}, folder_id={folder_id}, tab_id={tab_id}, sheet_name={sheet_name}, gid={gid}"
+        f"[export_doc_to_pdf] Email={user_google_email}, Doc={document_id}, pdf_filename={pdf_filename}, folder_id={folder_id}, tab_id={tab_id}, sheet_name_len={len(sheet_name) if sheet_name else 0}, gid={gid}"
     )
 
     # Get file metadata first to validate the file type
