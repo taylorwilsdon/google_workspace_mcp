@@ -25,13 +25,22 @@ def _freebusy_service(response: Dict[str, Any]) -> Mock:
 
 
 async def _query(response: Dict[str, Any], calendar_ids: list[str]) -> str:
-    return await _unwrap(calendar_tools.query_freebusy)(
-        service=_freebusy_service(response),
+    service = _freebusy_service(response)
+    result = await _unwrap(calendar_tools.query_freebusy)(
+        service=service,
         user_google_email="user@example.com",
         time_min="2026-12-14T09:00:00Z",
         time_max="2026-12-14T18:00:00Z",
         calendar_ids=calendar_ids,
     )
+    service.freebusy.return_value.query.assert_called_once_with(
+        body={
+            "timeMin": "2026-12-14T09:00:00Z",
+            "timeMax": "2026-12-14T18:00:00Z",
+            "items": [{"id": cal_id} for cal_id in calendar_ids],
+        }
+    )
+    return result
 
 
 @pytest.mark.asyncio
