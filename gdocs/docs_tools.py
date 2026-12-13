@@ -111,8 +111,7 @@ HEADER_FOOTER_RUNTIME_CANARY = "docs-hf-canary-20260328b"
 _STRUCTURE_CONTENT_FIELDS = (
     "content("
     "startIndex,endIndex,"
-    "paragraph(elements(startIndex,endIndex,textRun(content,"
-    "suggestedInsertionIds,suggestedDeletionIds)),paragraphStyle,bullet,"
+    "paragraph(elements(startIndex,endIndex,textRun/content),paragraphStyle,bullet,"
     "positionedObjectIds,suggestedPositionedObjectIds),"
     "table(tableRows/tableCells(startIndex,endIndex,content),tableStyle),"
     "sectionBreak/sectionStyle,"
@@ -1841,17 +1840,11 @@ async def inspect_doc_structure(
     ranges to format.
 
     SUB-PARAGRAPH FORMATTING:
-    Pass find_text to get the exact start_index and end_index of every occurrence
-    of a phrase in the inspected tab's body, including table cells and tables of
-    contents, under text_matches. Those ranges go straight into format_text,
-    update_paragraph_style or delete_text operations without offset arithmetic.
-    For delete_text, exclude protected final newlines of a body, table cell or
-    table of contents. A newline immediately before a table, table of contents
-    or section break can only be deleted together with that structural element.
-    Without find_text, text_preview is truncated to 100 characters by default; pass
-    preview_chars=0 or None for untruncated text and add the token's UTF-16 offset
-    within that text to the paragraph's start_index (non-BMP characters such as
-    emoji occupy two UTF-16 units).
+    Pass find_text to get text_matches: the start_index and end_index of each
+    occurrence in the inspected tab's body paragraphs and table cells, ready for
+    format_text, update_paragraph_style or delete_text. For delete_text, keep the
+    final newline of a body or table cell and any newline before a table, table of
+    contents or section break.
 
     Args:
         user_google_email: User's Google email address
@@ -1861,16 +1854,13 @@ async def inspect_doc_structure(
         preview_chars: Maximum characters of paragraph, header and footer text
             preview. Pass 0 or None for the full text, needed to locate a token inside a
             paragraph longer than the default 100 characters.
-        find_text: Optional literal text to locate in the inspected tab's body. The
-            result gains text_matches with the index range of each occurrence (at
-            most 50; count stays exact), its paragraph range, whether it sits in a
-            table, whether it is pending suggestion text (in_suggestion: insertion,
-            deletion, mixed or null), and surrounding context with suggested text
-            marked as {++inserted++} or {--deleted--}.
+        find_text: Optional literal text to locate; adds text_matches with an exact
+            count and at most 50 matches.
 
     Returns:
         str: JSON string containing document structure and safe insertion indices
     """
+    find_text = find_text or None
     find_text_error = validate_find_text(find_text)
     if find_text_error:
         return find_text_error
