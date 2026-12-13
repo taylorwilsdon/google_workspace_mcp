@@ -432,9 +432,8 @@ def _validate_space_target(
     space_id: Optional[str],
     message_name: Optional[str],
     create_space_name: Optional[str],
-    member_emails: Optional[List[str]],
-    thread_name: Optional[str] = None,
-    caller_email: Optional[str] = None,
+    member_emails: List[str],
+    thread_name: Optional[str],
 ) -> None:
     """Require exactly one message target: an existing space or a space to create."""
     if create_space_name is not None:
@@ -449,20 +448,20 @@ def _validate_space_target(
                 f"create_space_name is limited to {_SPACE_DISPLAY_NAME_MAX_LENGTH} "
                 "characters."
             )
-        emails = _clean_emails(member_emails, caller_email)
-        invalid = [e for e in emails if "@" not in e]
+        invalid = [e for e in member_emails if "@" not in e]
         if invalid:
             raise UserInputError(
                 f"member_emails must be email addresses of people: {', '.join(invalid)}"
             )
-        if len(emails) > _SPACE_SETUP_MAX_MEMBERS:
+        if len(member_emails) > _SPACE_SETUP_MAX_MEMBERS:
             raise UserInputError(
                 f"A new space can start with at most {_SPACE_SETUP_MAX_MEMBERS} "
-                f"members besides you; {len(emails)} were given."
+                f"members besides you; {len(member_emails)} were given."
             )
     elif space_id is None:
         raise UserInputError(
-            "Provide space_id, or create_space_name to create a space."
+            "space_id is required (find it with list_spaces); use "
+            "create_space_name only to create a new space."
         )
     elif member_emails:
         raise UserInputError(
@@ -470,12 +469,9 @@ def _validate_space_target(
         )
 
 
-def _clean_emails(
-    member_emails: Optional[List[str]], caller_email: Optional[str] = None
-) -> List[str]:
-    """Normalize member emails: drop blanks, a users/ prefix, duplicates and the
-    caller, whom spaces.setup adds on its own."""
-    seen = {(caller_email or "").strip().lower()}
+def _clean_emails(member_emails: Optional[List[str]], caller_email: str) -> List[str]:
+    """Drop blanks, a users/ prefix, duplicates and the caller from member emails."""
+    seen = {caller_email.strip().lower()}
     emails = []
     for email in member_emails or []:
         email = (email or "").strip().removeprefix("users/")
@@ -486,43 +482,31 @@ def _clean_emails(
 
 
 async def _setup_space(
-    chat_service,
-    display_name: str,
-    member_emails: Optional[List[str]] = None,
-    caller_email: Optional[str] = None,
-) -> dict:
-    """Create a named space via spaces.setup; the caller is added as a manager.
-
-    A transport failure leaves it unknown whether the space was created, so the
-    request is retried once with the same requestId, which makes the API return
-    the space it already created instead of failing on the taken display name.
-    """
+    chat_service, display_name: str, member_emails: List[str]
+) -> Tuple[str, str]:
+    """Create a named space via spaces.setup; return its ID and a result note."""
     body = {
         "space": {"spaceType": "SPACE", "displayName": display_name},
         "requestId": str(uuid.uuid4()),
     }
-    emails = _clean_emails(member_emails, caller_email)
-    if emails:
+    if member_emails:
         body["memberships"] = [
-            {"member": {"name": f"users/{email}", "type": "HUMAN"}} for email in emails
+            {"member": {"name": f"users/{email}", "type": "HUMAN"}}
+            for email in member_emails
         ]
+    setup = chat_service.spaces().setup
     try:
         try:
-            return await asyncio.to_thread(
-                chat_service.spaces().setup(body=body).execute
-            )
+            space = await asyncio.to_thread(setup(body=body).execute)
         except OSError as e:
+            # The same requestId makes the retry return a space the first call created.
             logger.warning(f"spaces.setup interrupted ({e}); retrying with requestId")
-            try:
-                return await asyncio.to_thread(
-                    chat_service.spaces().setup(body=body).execute
-                )
-            except OSError as retry_error:
-                raise ToolError(
-                    f"Creating space '{display_name}' was interrupted twice "
-                    f"({retry_error}), so it may already exist. Check list_spaces "
-                    "before retrying."
-                ) from retry_error
+            space = await asyncio.to_thread(setup(body=body).execute)
+    except OSError as e:
+        raise ToolError(
+            f"Creating space '{display_name}' was interrupted twice ({e}), so it "
+            "may already exist. Check list_spaces before retrying."
+        ) from e
     except HttpError as e:
         if _is_scope_error(e):
             raise ToolError(
@@ -530,65 +514,20 @@ async def _setup_space(
                 "lacks. Re-authenticate with the default Chat scopes and retry."
             ) from e
         raise
-
-
-async def _unconfirmed_members(
-    chat_service,
-    space_id: str,
-    member_emails: Optional[List[str]],
-    caller_email: Optional[str] = None,
-) -> str:
-    """Check each requested member of a new space; describe any not confirmed.
-
-    The spaces.setup response does not list memberships, so each email is looked
-    up with members.get, which accepts an email as the member ID. People outside
-    the organization are invited rather than added, so they are listed as pending.
-    Failures are reported rather than raised: the space already exists, and an
-    error would prompt the client to create it again.
-    """
-    unconfirmed = []
-    invited = []
-    for email in _clean_emails(member_emails, caller_email):
-        try:
-            membership = await asyncio.to_thread(
-                chat_service.spaces()
-                .members()
-                .get(name=f"{space_id}/members/{email}")
-                .execute
-            )
-            state = membership.get("state")
-            if state == "INVITED":
-                invited.append(email)
-            elif state != "JOINED":
-                unconfirmed.append(email)
-        except HttpError as e:
-            if _is_scope_error(e):
-                return (
-                    "Member additions not confirmed: checking them needs the "
-                    "chat.memberships.readonly scope, which this token lacks."
-                )
-            unconfirmed.append(email)
-        except Exception as e:
-            logger.debug(f"Could not confirm member {email} of {space_id}: {e}")
-            unconfirmed.append(email)
-    notes = []
-    if invited:
-        notes.append(f"Invited (pending acceptance): {', '.join(invited)}.")
-    if unconfirmed:
-        notes.append(
-            f"Member additions not confirmed for: {', '.join(unconfirmed)}. "
-            "They may not have been added to the space."
+    space_id = space["name"]
+    note = (
+        f"Created space '{space.get('displayName', display_name)}' (ID: {space_id}).\n"
+    )
+    if member_emails:
+        note += (
+            f"Requested {len(member_emails)} member(s); Chat skips people you "
+            f"cannot add, so check with list_spaces(space_id='{space_id}').\n"
         )
-    return "\n".join(notes)
+    return space_id, note
 
 
 async def _create_message(chat_service, request_params: dict, created_space: bool):
-    """Create a message; when its space was just created, name that space on failure.
-
-    The space already exists at that point, and its display name is now taken, so
-    retrying with create_space_name would fail. The caller needs the space ID to
-    retry with space_id instead.
-    """
+    """Create a message; when its space was just created, name that space on failure."""
     try:
         return await asyncio.to_thread(
             chat_service.spaces().messages().create(**request_params).execute
@@ -604,8 +543,6 @@ async def _create_message(chat_service, request_params: dict, created_space: boo
     except OSError as e:
         if not created_space:
             raise
-        # A dropped connection leaves delivery unknown; name the new space so the
-        # retry targets it instead of creating another one.
         space_id = request_params["parent"]
         raise ToolError(
             f"Created space '{space_id}', but the message send was interrupted "
@@ -615,11 +552,7 @@ async def _create_message(chat_service, request_params: dict, created_space: boo
 
 
 async def _pin_message(chat_service, space_id: str, message_name: str) -> str:
-    """Pin a message in its space and return a one-line outcome for the tool reply.
-
-    A pin failure is reported instead of raised: the message itself has already
-    been sent or edited, and raising would invite the caller to send it again.
-    """
+    """Pin a message, returning a one-line outcome; failures are reported, not raised."""
     try:
         pin = await asyncio.to_thread(
             chat_service.spaces()
