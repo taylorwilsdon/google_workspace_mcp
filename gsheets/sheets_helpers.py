@@ -2246,13 +2246,13 @@ async def _insert_cell_comment(
 
 
 async def _write_values(
-    service,
+    service: Any,
     spreadsheet_id: str,
     range_name: str,
     values: List[List[Any]],
     value_input_option: str,
     append: bool,
-) -> dict:
+) -> dict[str, Any]:
     """Overwrite range_name with values, or append them after its data; return the update summary."""
     # NOTE: This increases response payload/shape by including `updatedData`, but lets
     # us detect Sheets error tokens (e.g. "#VALUE!", "#REF!") without an extra read.
