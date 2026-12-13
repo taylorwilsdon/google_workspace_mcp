@@ -33,6 +33,7 @@ from gcalendar.calendar_helpers import (
     _preserve_existing_fields,
     _resolve_color_id,
     _resolve_conference_data,
+    _resolve_time_zone,
     _saved_event_times,
     _split_recurring_event,
     _status_event_time_entry,
@@ -2114,7 +2115,9 @@ async def query_freebusy(
         f"[query_freebusy] Invoked. Email: '{user_google_email}', time_min: '{time_min}', time_max: '{time_max}'"
     )
 
-    if suggest_duration_minutes is not None and not timezone:
+    if timezone:
+        _resolve_time_zone(timezone)
+    elif suggest_duration_minutes is not None:
         setting = await asyncio.to_thread(
             lambda: service.settings().get(setting="timezone").execute()
         )

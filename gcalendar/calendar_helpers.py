@@ -1352,6 +1352,14 @@ async def _manage_calendar_acl(
     return f"Removed sharing rule '{rule_id}' from calendar '{calendar_id}'."
 
 
+def _resolve_time_zone(timezone: str) -> ZoneInfo:
+    """Return the ZoneInfo for an IANA time zone name, rejecting unknown names."""
+    try:
+        return ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise UserInputError(f"Unknown time zone '{timezone}'.")
+
+
 def _parse_working_hour(value: str, param_name: str) -> datetime.time:
     """Parse an HH:MM working-hours bound."""
     try:
@@ -1426,10 +1434,7 @@ def format_slot_suggestions(
     """Format the free slots common to every readable calendar of a freebusy result."""
     if duration_minutes <= 0:
         raise UserInputError("suggest_duration_minutes must be positive.")
-    try:
-        tz = ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise UserInputError(f"Unknown time zone '{timezone}'.")
+    tz = _resolve_time_zone(timezone)
     day_start = _parse_working_hour(working_hours_start, "working_hours_start")
     day_end = _parse_working_hour(working_hours_end, "working_hours_end")
     if day_end <= day_start:
@@ -1442,40 +1447,45 @@ def format_slot_suggestions(
         for source_id, data in {**groups, **calendars}.items()
         if data.get("errors")
     )
+    readable = [data for data in calendars.values() if not data.get("errors")]
     busy = [
         (
             datetime.datetime.fromisoformat(period["start"]),
             datetime.datetime.fromisoformat(period["end"]),
         )
-        for data in calendars.values()
-        if not data.get("errors")
+        for data in readable
         for period in data.get("busy") or []
     ]
 
-    slots = compute_free_slots(
-        busy,
-        datetime.datetime.fromisoformat(time_min),
-        datetime.datetime.fromisoformat(time_max),
-        tz,
-        day_start,
-        day_end,
-        False,
-        datetime.timedelta(minutes=duration_minutes),
-        _SLOT_STEP_MINUTES,
-        _MAX_SLOT_SUGGESTIONS,
-    )
     lines = [
         f"Suggested free {duration_minutes}-minute slots "
         f"({working_hours_start}-{working_hours_end} {timezone}, weekdays):"
     ]
-    for start, end in slots:
-        local_start = start.astimezone(tz)
+    if not readable:
         lines.append(
-            f"  - {local_start.strftime('%a %Y-%m-%d %H:%M')}-"
-            f"{end.astimezone(tz).strftime('%H:%M')} (start: {local_start.isoformat()})"
+            "  Availability could not be determined: no requested calendar is readable."
         )
-    if not slots:
-        lines.append("  No free slot found.")
+    else:
+        slots = compute_free_slots(
+            busy,
+            datetime.datetime.fromisoformat(time_min),
+            datetime.datetime.fromisoformat(time_max),
+            tz,
+            day_start,
+            day_end,
+            False,
+            datetime.timedelta(minutes=duration_minutes),
+            _SLOT_STEP_MINUTES,
+            _MAX_SLOT_SUGGESTIONS,
+        )
+        for start, end in slots:
+            local_start = start.astimezone(tz)
+            lines.append(
+                f"  - {local_start.strftime('%a %Y-%m-%d %H:%M')}-"
+                f"{end.astimezone(tz).strftime('%H:%M')} (start: {local_start.isoformat()})"
+            )
+        if not slots:
+            lines.append("  No free slot found.")
     if ignored:
         lines.append("  Ignored, free/busy not readable: " + ", ".join(ignored))
     return lines

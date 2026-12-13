@@ -1,6 +1,7 @@
 """Unit tests for meeting slot suggestions in query_freebusy."""
 
 import datetime
+from typing import Any, Dict
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -19,7 +20,7 @@ PARIS = ZoneInfo("Europe/Paris")
 NEW_YORK = ZoneInfo("America/New_York")
 
 
-def _unwrap(tool):
+def _unwrap(tool: Any) -> Any:
     """Unwrap FunctionTool + decorators to the original async function."""
     fn = tool.fn if hasattr(tool, "fn") else tool
     while hasattr(fn, "__wrapped__"):
@@ -27,11 +28,11 @@ def _unwrap(tool):
     return fn
 
 
-def _at(day, hour, minute=0):
+def _at(day: int, hour: int, minute: int = 0) -> datetime.datetime:
     return datetime.datetime(2026, 12, day, hour, minute, tzinfo=PARIS)
 
 
-def _freebusy_service(calendars):
+def _freebusy_service(calendars: Dict[str, Any]) -> Mock:
     service = Mock()
     service.freebusy().query().execute = Mock(
         return_value={
@@ -44,7 +45,7 @@ def _freebusy_service(calendars):
     return service
 
 
-def test_slots_skip_busy_periods_and_weekends():
+def test_slots_skip_busy_periods_and_weekends() -> None:
     # Friday 4 December: busy 09:00-10:15, then the weekend.
     slots = compute_free_slots(
         [(_at(4, 9), _at(4, 10, 15))],
@@ -61,7 +62,7 @@ def test_slots_skip_busy_periods_and_weekends():
     assert slots == [(_at(4, 10, 30), _at(4, 11, 30))]
 
 
-def test_slots_do_not_overlap_and_respect_max():
+def test_slots_do_not_overlap_and_respect_max() -> None:
     slots = compute_free_slots(
         [],
         _at(5, 0),
@@ -78,7 +79,7 @@ def test_slots_do_not_overlap_and_respect_max():
 
 
 @pytest.mark.asyncio
-async def test_query_freebusy_suggests_slots_free_in_every_calendar():
+async def test_query_freebusy_suggests_slots_free_in_every_calendar() -> None:
     service = _freebusy_service(
         {
             "primary": {
@@ -116,7 +117,7 @@ async def test_query_freebusy_suggests_slots_free_in_every_calendar():
 
 
 @pytest.mark.asyncio
-async def test_query_freebusy_without_suggestions_is_unchanged():
+async def test_query_freebusy_without_suggestions_is_unchanged() -> None:
     service = _freebusy_service({"primary": {"busy": []}})
     out = await _unwrap(query_freebusy)(
         service, EMAIL, time_min="2026-12-01", time_max="2026-12-02"
@@ -128,7 +129,7 @@ async def test_query_freebusy_without_suggestions_is_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_query_freebusy_rejects_inverted_working_hours():
+async def test_query_freebusy_rejects_inverted_working_hours() -> None:
     with pytest.raises(UserInputError, match="working_hours_end"):
         await _unwrap(query_freebusy)(
             _freebusy_service({"primary": {"busy": []}}),
@@ -141,11 +142,11 @@ async def test_query_freebusy_rejects_inverted_working_hours():
         )
 
 
-def _utc(value):
+def _utc(value: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(value)
 
 
-def test_slots_advance_through_repeated_dst_hour():
+def test_slots_advance_through_repeated_dst_hour() -> None:
     busy_end = _utc("2026-11-01T06:30:00Z")
     assert _ceil_to_slot_step(busy_end, NEW_YORK, 30) == busy_end
     # 2026-11-01 01:00-02:00 repeats in New York; the busy end falls in the second pass.
@@ -168,7 +169,7 @@ def test_slots_advance_through_repeated_dst_hour():
     ]
 
 
-def test_slot_duration_is_elapsed_time_across_dst_gap():
+def test_slot_duration_is_elapsed_time_across_dst_gap() -> None:
     slots = compute_free_slots(
         [],
         _utc("2027-03-14T05:00:00Z"),
@@ -184,7 +185,7 @@ def test_slot_duration_is_elapsed_time_across_dst_gap():
     assert slots == [(_utc("2027-03-14T06:00:00Z"), _utc("2027-03-14T08:00:00Z"))]
 
 
-def test_unreadable_calendars_and_groups_are_ignored():
+def test_unreadable_calendars_and_groups_are_ignored() -> None:
     lines = format_slot_suggestions(
         {
             "calendars": {
@@ -221,7 +222,9 @@ def test_unreadable_calendars_and_groups_are_ignored():
     ],
 )
 @pytest.mark.asyncio
-async def test_query_freebusy_rejects_invalid_suggestion_inputs(overrides, message):
+async def test_query_freebusy_rejects_invalid_suggestion_inputs(
+    overrides: Dict[str, Any], message: str
+) -> None:
     with pytest.raises(UserInputError, match=message):
         await _unwrap(query_freebusy)(
             _freebusy_service({"primary": {"busy": []}}),
@@ -233,7 +236,7 @@ async def test_query_freebusy_rejects_invalid_suggestion_inputs(overrides, messa
 
 
 @pytest.mark.asyncio
-async def test_query_freebusy_explicit_timezone_skips_settings_lookup():
+async def test_query_freebusy_explicit_timezone_skips_settings_lookup() -> None:
     service = _freebusy_service({"primary": {"busy": []}})
     out = await _unwrap(query_freebusy)(
         service,
@@ -248,3 +251,38 @@ async def test_query_freebusy_explicit_timezone_skips_settings_lookup():
     assert body["timeMin"] == "2026-12-01T05:00:00Z"
     assert body["timeMax"] == "2026-12-02T05:00:00Z"
     assert "(09:00-18:00 America/New_York, weekdays):" in out
+
+
+@pytest.mark.asyncio
+async def test_query_freebusy_rejects_unknown_timezone_without_suggestions() -> None:
+    service = _freebusy_service({"primary": {"busy": []}})
+    with pytest.raises(UserInputError, match="Unknown time zone 'Europe/Pariss'"):
+        await _unwrap(query_freebusy)(
+            service,
+            EMAIL,
+            time_min="2026-12-01",
+            time_max="2026-12-02",
+            timezone="Europe/Pariss",
+        )
+    service.freebusy().query().execute.assert_not_called()
+
+
+def test_no_suggestions_when_no_calendar_is_readable() -> None:
+    lines = format_slot_suggestions(
+        {
+            "calendars": {
+                "carol@example.com": {"errors": [{"reason": "notFound"}]},
+                "dave@example.com": {"errors": [{"reason": "notFound"}]},
+            }
+        },
+        "2026-12-01T00:00:00Z",
+        "2026-12-02T00:00:00Z",
+        "UTC",
+        60,
+        "09:00",
+        "18:00",
+    )
+    assert lines[1:] == [
+        "  Availability could not be determined: no requested calendar is readable.",
+        "  Ignored, free/busy not readable: carol@example.com, dave@example.com",
+    ]
