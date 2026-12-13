@@ -194,6 +194,8 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
                     key = (list_id, nesting)
                     ordered_counters[key] = ordered_counters.get(key, 0) + 1
                     counter = ordered_counters[key]
+                    if counter > 1 and list_columns and max(list_columns) < nesting:
+                        lines.append("")
                     default_indent = "   " * nesting
                     marker, item_text = f"{counter}. ", text
                 else:

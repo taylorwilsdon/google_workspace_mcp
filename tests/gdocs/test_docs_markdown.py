@@ -697,7 +697,11 @@ class TestLists:
         )
         doc["lists"]["kix.num002"] = doc["lists"]["kix.num001"]
         doc["body"]["content"][3]["paragraph"]["bullet"]["listId"] = "kix.num002"
-        assert "   2. Detail B\n" in convert_doc_to_markdown(doc)
+        md = convert_doc_to_markdown(doc)
+        assert md == (
+            "1. First step\n   1. Detail A\n1. Other list\n\n   2. Detail B\n"
+        )
+        assert _list_items_by_depth(md)[-1] == (2, "Detail B")
 
     def test_empty_parent_item_restarts_nested_numbering(self) -> None:
         doc = _numbered_list_doc(
@@ -731,6 +735,28 @@ class TestLists:
             (2, "Detail"),
             (3, "Sub detail"),
         ]
+
+    @pytest.mark.parametrize(
+        "separator",
+        [
+            {"paragraph": {"elements": [{"textRun": {"content": "Note\n"}}]}},
+            TABLE_DOC["body"]["content"][1],
+        ],
+        ids=["paragraph", "table"],
+    )
+    def test_item_after_list_break_ignores_earlier_list(
+        self, separator: dict[str, Any]
+    ) -> None:
+        items = [(f"Step {i}", 0) for i in range(1, 11)]
+        doc = _numbered_list_doc(items + [("Detail", 1)])
+        doc["body"]["content"].insert(-1, separator)
+        assert convert_doc_to_markdown(doc).endswith("\n\n   1. Detail\n")
+
+    def test_skipped_level_nests_under_current_parent(self) -> None:
+        doc = _numbered_list_doc([("A", 0), ("B", 1), ("C", 2), ("D", 0), ("E", 3)])
+        assert convert_doc_to_markdown(doc) == (
+            "1. A\n   1. B\n      1. C\n2. D\n   - E\n"
+        )
 
 
 CHECKLIST_DOC = {
