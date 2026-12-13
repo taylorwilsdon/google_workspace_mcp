@@ -13,7 +13,6 @@ from typing import Optional, List, Dict, Any
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile
 from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
-from pathlib import Path
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
@@ -54,12 +53,13 @@ from core.utils import (
     sniff_inline_image_mime_type,
     svg_content,
     OfficeXmlExtractionError,
+    NotARegularFileError,
     OfficeXmlTooLargeError,
     UserInputError,
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
-    validate_file_path,
+    open_validated_file,
 )
 from core.server import server
 from core.telemetry import record_degraded_failure
@@ -91,6 +91,7 @@ from gdrive.drive_helpers import (
     _splice_content,
     _stream_url_with_validation,
     _use_resumable_upload,
+    base64_block_for_file,
     build_drive_list_params,
     check_public_link_permission,
     flag_incomplete_search,
@@ -115,6 +116,7 @@ from gdrive.drive_helpers import (
     validate_share_role,
     validate_share_type,
     validate_shortcut_request,
+    visible_permissions,
 )
 
 logger = logging.getLogger(__name__)
@@ -599,6 +601,7 @@ async def get_drive_file_download_url(
     user_google_email: str,
     file_id: str,
     export_format: Optional[str] = None,
+    return_base64: bool = False,
 ) -> str:
     """
     Downloads a Google Drive file and saves it to local disk.
@@ -625,6 +628,10 @@ async def get_drive_file_download_url(
                       If not specified, uses sensible defaults (PDF for Docs/Slides, XLSX for Sheets,
                       PNG for Drawings).
                       For Sheets: supports 'csv', 'pdf', or 'xlsx' (default).
+        return_base64: Also return the file as standard base64, up to
+            WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, for clients that cannot reach
+            the path or URL. Ignored in stateless mode without file storage, which
+            already embeds the file.
 
     Returns:
         str: File metadata with either a local file path or download URL. In
@@ -633,7 +640,7 @@ async def get_drive_file_download_url(
         schema is unchanged.
     """
     logger.info(
-        f"[get_drive_file_download_url] Invoked. File ID: '{file_id}', Export format: {export_format}"
+        f"[get_drive_file_download_url] Invoked. File ID: '{file_id}', Export format: {export_format}, return_base64: {return_base64}"
     )
 
     # Resolve shortcuts and get file metadata
@@ -652,57 +659,31 @@ async def get_drive_file_download_url(
     output_mime_type = mime_type
 
     if mime_type == "application/vnd.google-apps.document":
-        # Google Docs
         if export_format == "docx":
+            extension = "docx"
             export_mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".docx"):
-                output_filename = f"{Path(output_filename).stem}.docx"
         else:
-            # Default to PDF
-            export_mime_type = "application/pdf"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
-
+            extension, export_mime_type = "pdf", "application/pdf"
     elif mime_type == "application/vnd.google-apps.spreadsheet":
-        # Google Sheets
         if export_format == "csv":
-            export_mime_type = "text/csv"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".csv"):
-                output_filename = f"{Path(output_filename).stem}.csv"
+            extension, export_mime_type = "csv", "text/csv"
         elif export_format == "pdf":
-            export_mime_type = "application/pdf"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
+            extension, export_mime_type = "pdf", "application/pdf"
         else:
-            # Default to XLSX
+            extension = "xlsx"
             export_mime_type = (
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".xlsx"):
-                output_filename = f"{Path(output_filename).stem}.xlsx"
-
     elif mime_type == "application/vnd.google-apps.presentation":
-        # Google Slides
         if export_format == "pptx":
+            extension = "pptx"
             export_mime_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pptx"):
-                output_filename = f"{Path(output_filename).stem}.pptx"
         else:
-            # Default to PDF
-            export_mime_type = "application/pdf"
-            output_mime_type = export_mime_type
-            if not output_filename.endswith(".pdf"):
-                output_filename = f"{Path(output_filename).stem}.pdf"
-
+            extension, export_mime_type = "pdf", "application/pdf"
     elif mime_type == GOOGLE_DRAWINGS_MIME_TYPE:
-        # Google Drawings
         extension, export_mime_type = drawing_export_target(export_format)
+
+    if export_mime_type:
         output_mime_type = export_mime_type
         if not output_filename.endswith(f".{extension}"):
             output_filename = f"{output_filename}.{extension}"
@@ -729,8 +710,8 @@ async def get_drive_file_download_url(
             file_name, file_id, declared_size, output_mime_type, inline_max_bytes
         )
 
-    # Stream the download straight to disk. Outside the capped stateless inline
-    # return, the payload is never held in memory as a whole.
+    # Stream the download straight to disk. Outside the capped inline returns
+    # (stateless, return_base64), the payload is never held in memory as a whole.
     tmp_path = await _download_file_to_temp(service, file_id, export_mime_type)
     size_bytes = tmp_path.stat().st_size
     size_kb = size_bytes / 1024 if size_bytes else 0
@@ -769,7 +750,7 @@ async def get_drive_file_download_url(
                 EmbeddedResource(
                     type="resource",
                     resource=BlobResourceContents(
-                        uri=f"gdrive://{file_id}/{quote(output_filename)}",
+                        uri=f"gdrive://{file_id}/{quote(output_filename, safe='')}",
                         mimeType=output_mime_type or "application/octet-stream",
                         blob=base64.b64encode(payload).decode("ascii"),
                     ),
@@ -777,6 +758,16 @@ async def get_drive_file_download_url(
             ],
             structured_content={"result": summary},
         )
+
+    base64_lines: list[str] = []
+    if return_base64:
+        try:
+            base64_lines = await asyncio.to_thread(
+                base64_block_for_file, tmp_path, get_stateless_inline_max_bytes()
+            )
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     # Move the download into attachment storage and return its path/URL
     try:
@@ -813,6 +804,7 @@ async def get_drive_file_download_url(
             result_lines.append(
                 f"\nNote: Google native file exported to {output_mime_type} format."
             )
+        result_lines.extend(base64_lines)
 
         logger.info(
             f"[get_drive_file_download_url] Successfully saved {size_kb:.1f} KB file to {result.path}"
@@ -1263,35 +1255,29 @@ async def create_drive_file(
 
             # Validate path safety and verify file exists
             try:
-                path_obj = validate_file_path(file_path)
-            except (OSError, ValueError) as exc:
-                raise ValueError(
-                    f"Local file could not be accessed ({type(exc).__name__})."
-                ) from None
-            if not path_obj.exists():
-                extra = (
-                    " The server is running via streamable-http, so file:// URLs must point to files inside the container or remote host."
-                    if running_streamable
-                    else ""
-                )
-                raise Exception(f"Local file does not exist.{extra}")
-            if not path_obj.is_file():
+                handle = open_validated_file(file_path)
+            except NotARegularFileError:
                 extra = (
                     " In streamable-http/Docker deployments, mount the file into the container or provide an HTTP(S) URL."
                     if running_streamable
                     else ""
                 )
-                raise Exception(f"Local path is not a file.{extra}")
+                raise Exception(f"Local path is not a file.{extra}") from None
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"Local file could not be accessed ({type(exc).__name__})."
+                ) from None
 
             logger.info("[create_drive_file] Reading local file")
 
             # Read file and upload
-            try:
-                file_data = await asyncio.to_thread(path_obj.read_bytes)
-            except OSError as exc:
-                raise OSError(
-                    f"Failed to read local file ({type(exc).__name__})."
-                ) from None
+            with handle:
+                try:
+                    file_data = await asyncio.to_thread(handle.read)
+                except OSError as exc:
+                    raise OSError(
+                        f"Failed to read local file ({type(exc).__name__})."
+                    ) from None
             total_bytes = len(file_data)
             logger.info(f"[create_drive_file] Read {total_bytes} bytes from local file")
 
@@ -1711,6 +1697,7 @@ async def get_drive_file_permissions(
 
     Returns:
         str: Detailed file metadata including parents, owners, timestamps, sharing status, and URLs.
+             Permissions and public link status read as unknown when the caller can't share the file.
     """
     logger.info(
         f"[get_drive_file_permissions] Checking file {file_id} for {user_google_email}"
@@ -1719,122 +1706,113 @@ async def get_drive_file_permissions(
     resolved_file_id, _ = await resolve_drive_item(service, file_id)
     file_id = resolved_file_id
 
-    try:
-        # Get comprehensive file metadata including permissions with details
-        file_metadata = await asyncio.to_thread(
-            service.files()
-            .get(
-                fileId=file_id,
-                fields="id, name, mimeType, size, parents, createdTime, modifiedTime, "
-                "trashed, driveId, owners(displayName,emailAddress), "
-                "permissions(id, type, role, emailAddress, domain, expirationTime, permissionDetails), "
-                "webViewLink, webContentLink, shared, sharingUser, viewersCanCopyContent",
-                supportsAllDrives=True,
-            )
-            .execute
+    file_metadata = await asyncio.to_thread(
+        service.files()
+        .get(
+            fileId=file_id,
+            fields="id, name, mimeType, size, parents, createdTime, modifiedTime, "
+            "trashed, driveId, owners(displayName,emailAddress), "
+            "permissions(id, type, role, emailAddress, domain, expirationTime, permissionDetails), "
+            "webViewLink, webContentLink, shared, sharingUser, viewersCanCopyContent",
+            supportsAllDrives=True,
         )
+        .execute
+    )
 
-        # Format the response
-        # Resolve permissions up front: Shared Drive items omit inline permissions
-        # (and the `shared` boolean) on files.get(), so fetch via permissions.list().
-        _perms_for_shared = file_metadata.get("permissions", [])
-        if file_metadata.get("driveId"):
-            _perms_for_shared = await asyncio.to_thread(
-                list_all_permissions, service, file_id
+    permissions = await visible_permissions(service, file_id, file_metadata)
+    parents = file_metadata.get("parents")
+    parent_str = ", ".join(parents) if parents else "None (root or orphaned)"
+    owners = file_metadata.get("owners") or []
+    if owners:
+        owner_str = ", ".join(
+            (
+                f"{owner.get('displayName') or owner.get('name') or 'Unknown'} "
+                f"({owner.get('emailAddress') or owner.get('email')})"
             )
-        parents = file_metadata.get("parents")
-        parent_str = ", ".join(parents) if parents else "None (root or orphaned)"
-        owners = file_metadata.get("owners") or []
-        if owners:
-            owner_str = ", ".join(
-                (
-                    f"{owner.get('displayName') or owner.get('name') or 'Unknown'} "
-                    f"({owner.get('emailAddress') or owner.get('email')})"
-                )
-                if (owner.get("emailAddress") or owner.get("email"))
-                else owner.get("displayName") or owner.get("name") or "Unknown"
-                for owner in owners
-            )
-        else:
-            owner_str = "None available"
+            if (owner.get("emailAddress") or owner.get("email"))
+            else owner.get("displayName") or owner.get("name") or "Unknown"
+            for owner in owners
+        )
+    else:
+        owner_str = "None available"
 
-        output_parts = [
-            f"File: {file_metadata.get('name', 'Unknown')}",
-            f"ID: {file_id}",
-            f"Type: {file_metadata.get('mimeType', 'Unknown')}",
-            f"Parents: {parent_str}",
-            f"Owners: {owner_str}",
-            f"Size: {file_metadata.get('size', 'N/A')} bytes",
-            f"Created: {file_metadata.get('createdTime', 'N/A')}",
-            f"Modified: {file_metadata.get('modifiedTime', 'N/A')}",
-            f"Trashed: {file_metadata.get('trashed', False)}",
+    output_parts = [
+        f"File: {file_metadata.get('name', 'Unknown')}",
+        f"ID: {file_id}",
+        f"Type: {file_metadata.get('mimeType', 'Unknown')}",
+        f"Parents: {parent_str}",
+        f"Owners: {owner_str}",
+        f"Size: {file_metadata.get('size', 'N/A')} bytes",
+        f"Created: {file_metadata.get('createdTime', 'N/A')}",
+        f"Modified: {file_metadata.get('modifiedTime', 'N/A')}",
+        f"Trashed: {file_metadata.get('trashed', False)}",
+    ]
+
+    if file_metadata.get("driveId"):
+        output_parts.append(f"Shared Drive ID: {file_metadata['driveId']}")
+
+    output_parts.extend(
+        [
+            "",
+            "Sharing Status:",
+            f"  Shared: {derive_shared_state(file_metadata, permissions or [])}",
         ]
+    )
 
-        if file_metadata.get("driveId"):
-            output_parts.append(f"Shared Drive ID: {file_metadata['driveId']}")
+    sharing_user = file_metadata.get("sharingUser")
+    if sharing_user:
+        output_parts.append(
+            f"  Shared by: {sharing_user.get('displayName', 'Unknown')} ({sharing_user.get('emailAddress', 'Unknown')})"
+        )
 
+    if permissions is None:
+        output_parts.append(
+            "  Permissions hidden (only users who can share this file can see them)"
+        )
+    elif permissions:
+        output_parts.append(f"  Number of permissions: {len(permissions)}")
+        output_parts.append("  Permissions:")
+        for perm in permissions:
+            output_parts.append(f"    - {format_permission_info(perm)}")
+    else:
+        output_parts.append("  No additional permissions (private file)")
+
+    output_parts.extend(
+        [
+            "",
+            "URLs:",
+            f"  View Link: {file_metadata.get('webViewLink', 'N/A')}",
+        ]
+    )
+
+    web_content_link = file_metadata.get("webContentLink")
+    if web_content_link:
+        output_parts.append(f"  Direct Download Link: {web_content_link}")
+
+    if permissions is None:
         output_parts.extend(
             [
                 "",
-                "Sharing Status:",
-                f"  Shared: {derive_shared_state(file_metadata, _perms_for_shared)}",
+                "❔ Unknown whether this file is shared with 'Anyone with the link' - someone who can share it can check in Drive → Share",
             ]
         )
-
-        # Add sharing user if available
-        sharing_user = file_metadata.get("sharingUser")
-        if sharing_user:
-            output_parts.append(
-                f"  Shared by: {sharing_user.get('displayName', 'Unknown')} ({sharing_user.get('emailAddress', 'Unknown')})"
-            )
-
-        # Process permissions (already resolved above as _perms_for_shared)
-        permissions = _perms_for_shared
-        if permissions:
-            output_parts.append(f"  Number of permissions: {len(permissions)}")
-            output_parts.append("  Permissions:")
-            for perm in permissions:
-                output_parts.append(f"    - {format_permission_info(perm)}")
-        else:
-            output_parts.append("  No additional permissions (private file)")
-
-        # Add URLs
+    elif check_public_link_permission(permissions):
         output_parts.extend(
             [
                 "",
-                "URLs:",
-                f"  View Link: {file_metadata.get('webViewLink', 'N/A')}",
+                "✅ This file is shared with 'Anyone with the link' - it can be inserted into Google Docs",
+            ]
+        )
+    else:
+        output_parts.extend(
+            [
+                "",
+                "❌ This file is NOT shared with 'Anyone with the link' - it cannot be inserted into Google Docs",
+                "   To fix: Right-click the file in Google Drive → Share → Anyone with the link → Viewer",
             ]
         )
 
-        # webContentLink is only available for files that can be downloaded
-        web_content_link = file_metadata.get("webContentLink")
-        if web_content_link:
-            output_parts.append(f"  Direct Download Link: {web_content_link}")
-
-        has_public_link = check_public_link_permission(permissions)
-
-        if has_public_link:
-            output_parts.extend(
-                [
-                    "",
-                    "✅ This file is shared with 'Anyone with the link' - it can be inserted into Google Docs",
-                ]
-            )
-        else:
-            output_parts.extend(
-                [
-                    "",
-                    "❌ This file is NOT shared with 'Anyone with the link' - it cannot be inserted into Google Docs",
-                    "   To fix: Right-click the file in Google Drive → Share → Anyone with the link → Viewer",
-                ]
-            )
-
-        return "\n".join(output_parts)
-
-    except Exception as e:
-        logger.error(f"Error getting file permissions: {e}")
-        return f"Error getting file permissions: {e}"
+    return "\n".join(output_parts)
 
 
 @server.tool(
@@ -1870,6 +1848,7 @@ async def check_drive_file_public_access(
 
     Returns:
         str: Information about the file's sharing status and whether it can be used in Google Docs.
+             Public access reads as unknown when the caller can't share the file.
     """
     logger.info(
         f"[check_drive_file_public_access] Invoked. "
@@ -1880,7 +1859,7 @@ async def check_drive_file_public_access(
 
     # Search for the file
     escaped_name = escape_drive_query_value(file_name)
-    query = f"name = '{escaped_name}'"
+    query = f"name = '{escaped_name}' and trashed=false"
 
     list_params: Dict[str, Any] = {
         "q": query,
@@ -1924,25 +1903,26 @@ async def check_drive_file_public_access(
         .execute
     )
 
-    permissions = file_metadata.get("permissions", [])
-    # Shared Drive items do not return inline permissions on files.get(); fall
-    # back to permissions.list() so 'anyone with link' surfaces correctly.
-    if file_metadata.get("driveId"):
-        permissions = await asyncio.to_thread(list_all_permissions, service, file_id)
-
-    has_public_link = check_public_link_permission(permissions)
+    permissions = await visible_permissions(service, file_id, file_metadata)
 
     output_parts.extend(
         [
             f"File: {file_metadata['name']}",
             f"ID: {file_id}",
             f"Type: {file_metadata['mimeType']}",
-            f"Shared: {derive_shared_state(file_metadata, permissions)}",
+            f"Shared: {derive_shared_state(file_metadata, permissions or [])}",
             "",
         ]
     )
 
-    if has_public_link:
+    if permissions is None:
+        output_parts.extend(
+            [
+                "❔ PUBLIC ACCESS UNKNOWN - You can't see this file's permissions",
+                "Ask someone who can share it to check Drive → Share → 'Anyone with the link'",
+            ]
+        )
+    elif check_public_link_permission(permissions):
         output_parts.extend(
             [
                 "✅ PUBLIC ACCESS ENABLED - This file can be inserted into Google Docs",
@@ -2433,18 +2413,20 @@ async def get_drive_shareable_link(
         service.files()
         .get(
             fileId=file_id,
-            fields="id, name, mimeType, webViewLink, webContentLink, shared, "
+            fields="id, name, mimeType, driveId, webViewLink, webContentLink, shared, "
             "permissions(id, type, role, emailAddress, domain, expirationTime)",
             supportsAllDrives=True,
         )
         .execute
     )
 
+    permissions = await visible_permissions(service, file_id, file_metadata) or []
+
     output_parts = [
         f"File: {file_metadata.get('name', 'Unknown')}",
         f"ID: {file_id}",
         f"Type: {file_metadata.get('mimeType', 'Unknown')}",
-        f"Shared: {file_metadata.get('shared', False)}",
+        f"Shared: {derive_shared_state(file_metadata, permissions)}",
         "",
         "Links:",
         f"  View: {file_metadata.get('webViewLink', 'N/A')}",
@@ -2454,7 +2436,6 @@ async def get_drive_shareable_link(
     if web_content_link:
         output_parts.append(f"  Download: {web_content_link}")
 
-    permissions = file_metadata.get("permissions", [])
     if permissions:
         output_parts.append("")
         output_parts.append("Current permissions:")
@@ -2892,8 +2873,7 @@ async def copy_drive_file(
     else:
         copy_body["name"] = f"Copy of {original_name}"
 
-    if resolved_folder_id != "root":
-        copy_body["parents"] = [resolved_folder_id]
+    copy_body["parents"] = [resolved_folder_id]
 
     copied_file = await asyncio.to_thread(
         service.files()

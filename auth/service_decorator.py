@@ -95,7 +95,10 @@ def _missing_scope_message(service_name: str, error: GoogleScopeError) -> str:
 
 
 def _release_google_service_cycles() -> None:
-    """Collect cyclic references retained by googleapiclient Resource objects."""
+    """Collect cyclic references retained by googleapiclient Resource objects.
+
+    A client the caller still references survives, so callers drop theirs first.
+    """
     gc.collect()
 
 
@@ -913,6 +916,7 @@ def require_google_service(
                 )
                 raise GoogleAuthenticationError(error_message)
             finally:
+                del service
                 _release_google_service_cycles()
 
         # Set the wrapper's signature to the one without 'service'
@@ -1080,6 +1084,7 @@ def require_multiple_services(service_configs: List[Dict[str, Any]]):
                         raise GoogleAuthenticationError(error_message)
             finally:
                 if services_created:
+                    del service, kwargs
                     _release_google_service_cycles()
 
         # Set the wrapper's signature
