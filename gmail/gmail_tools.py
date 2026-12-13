@@ -62,7 +62,6 @@ from auth.scopes import (
     GMAIL_LABELS_SCOPE,
     has_required_scopes,
 )
-from gmail.gmail_quoted_html import normalize_quoted_html
 from gmail.gmail_helpers import (
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
     GMAIL_METADATA_HEADERS,
@@ -118,6 +117,7 @@ from gmail.gmail_helpers import (
     thread_message_status,
     update_gmail_filter,
 )
+from gmail.gmail_quoted_html import normalize_quoted_html
 from gmail.gmail_web_mime import TextDirection, format_address_list
 
 logger = logging.getLogger(__name__)
@@ -747,7 +747,7 @@ def _build_quoted_reply_body(
     if body_format == "html":
         signed_body = _append_signature_to_body(reply_body, "html", signature_html)
 
-        # Quoted original, as a fragment: it is nested in this message's HTML.
+        # Quoted original
         orig_html = normalize_quoted_html(original.get("html_body") or "")
         if not orig_html:
             orig_text = original.get("text_body", "")

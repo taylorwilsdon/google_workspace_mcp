@@ -1,11 +1,4 @@
-"""A quoted or forwarded HTML document is nested as a fragment.
-
-Desktop mail clients send their HTML part as a whole document. Quoted or
-forwarded unchanged, its ``<html>``, ``<head>`` and ``<body>`` would end up
-inside the new message's own HTML fragment.
-
-All Gmail API calls are mocked. Synthetic data only (example.com, generic names).
-"""
+"""A quoted or forwarded HTML document is nested as a fragment."""
 
 import base64
 import re
@@ -73,9 +66,6 @@ DOCUMENT_MARKUP = re.compile(
     r"<(?:html|head|body|meta|title|style|base|link|script|xml)\b|<!doctype|<!--",
     re.IGNORECASE,
 )
-MSO_NORMAL = (
-    'style="margin:0cm;font-size:12.0pt;font-family:&quot;Aptos&quot;,sans-serif"'
-)
 REPLY = "The figures are attached."
 PARENT = {
     "from": "Ada Example <ada@example.com>",
@@ -103,12 +93,10 @@ def test_outlook_document_becomes_a_fragment() -> None:
     # The body's lang and style move to a div; its link colours do not.
     assert out.startswith('<div lang="EN-GB" style="word-wrap:break-word">')
     assert out.endswith("</div>")
-    # The style sheet is inlined, without the Office-only declarations.
-    assert f'<p class="MsoNormal" {MSO_NORMAL}>Dear Grace,<o:p></o:p></p>' in out
-    assert "mso-" not in out
-    assert 'Aptos&quot;,sans-serif;color:red">Cell' in out
-    # ":link" styles a link, never a named anchor.
-    assert 'b=2" style="color:#467886;text-decoration:underline">link</a>' in out
+    assert '<p class="MsoNormal">Dear Grace,<o:p></o:p></p>' in out
+    assert '<p class="MsoNormal" style="color:red">Cell' in out
+    assert '<a href="https://example.com/?a=1&amp;b=2">link</a>' in out
+    assert "Aptos" not in out and "mso-" not in out
     assert '<a name="_MailOriginal"><b>From:</b></a>' in out
     # Text is copied as written, and so is what the conditional markers enclose.
     assert "The AT&T offer &amp; the <a" in out
@@ -168,13 +156,26 @@ def test_outlook_document_becomes_a_fragment() -> None:
         pytest.param(
             '<meta name="x" content="y"><link rel="stylesheet" href="x.css">'
             '<base href="https://example.com/"><a href="page.html">relative</a>',
-            '<a href="page.html">relative</a>',
+            '<a href="https://example.com/page.html">relative</a>',
             id="head-only-tags-in-a-fragment",
         ),
     ],
 )
 def test_document_markup_is_dropped(source: str, expected: str) -> None:
     assert normalize_quoted_html(source) == expected
+
+
+def test_relative_urls_resolve_against_the_dropped_base() -> None:
+    out = normalize_quoted_html(
+        '<html><head><base target="_blank"><base href="https://example.com/news/">'
+        "</head><body><a HREF='item.html?a=1&amp;b=2'>x</a><img src=\"/logo.png\">"
+        '<a href="https://other.example/">y</a><img src="cid:logo"></body></html>'
+    )
+    assert out == (
+        '<a href="https://example.com/news/item.html?a=1&amp;b=2">x</a>'
+        '<img src="https://example.com/logo.png">'
+        '<a href="https://other.example/">y</a><img src="cid:logo">'
+    )
 
 
 def test_kept_markup_is_copied_as_written() -> None:
@@ -187,137 +188,48 @@ def test_kept_markup_is_copied_as_written() -> None:
     )
     assert normalize_quoted_html(f"<html><body>{body}</body></html>") == body
 
-    styled = normalize_quoted_html(
-        "<html><head><style>a{color:red} .a{fill:blue}</style></head>"
-        f"<body>{body}</body></html>"
+    assert (
+        normalize_quoted_html(
+            "<html><head><style>a{color:red} .a{fill:blue}</style></head>"
+            f"<body>{body}</body></html>"
+        )
+        == body
     )
-    assert (
-        '<a href="https://example.com/?a=1&currency=EUR&timestamp=5" '
-        'style="color:red">pay</a>'
-    ) in styled
-    assert (
-        '<p CLASS="a" hidden data-x=\'say "hi"\' title="it&apos;s" style="fill:blue">'
-    ) in styled
-    # A self-closing tag stays self-closing, or the next element nests in it.
-    assert '<path class="a" d="M0 0" style="fill:blue"/></svg>' in styled
 
 
 @pytest.mark.parametrize(
-    ("sheet", "element", "expected"),
+    "sheet",
     [
-        pytest.param(
-            "p{color:blue} .a{color:red} p.a{margin:0}",
-            '<p class="a" style="color:black">',
-            '<p class="a" style="color:blue;color:red;margin:0;color:black">',
-            id="cascade-order-own-style-last",
-        ),
-        pytest.param(
-            "p{color:blue !important} .a{color:red}",
-            '<p class="a">',
-            '<p class="a" style="color:blue !important;color:red">',
-            id="important-is-left-to-the-reader",
-        ),
-        pytest.param(
-            '.a{background:url(data:image/png;base64,AAAA) no-repeat;font-family:"x;y"}',
-            "<p class=a style='font-family:\"Aptos\"'>",
-            "<p class=a style='background:url(data:image/png;base64,AAAA) "
-            'no-repeat;font-family:&quot;x;y&quot;;font-family:"Aptos"\'>',
-            id="semicolons-in-urls-and-strings",
-        ),
-        pytest.param(
-            'p{font-family:"unterminated\n;color:red} .a{color:blue}',
-            '<p class="a">',
-            '<p class="a" style="color:red;color:blue">',
-            id="unterminated-string-drops-its-declaration",
-        ),
-        pytest.param(
-            "@media (max-width:480px){.a{display:none}} @font-face{font-family:x}"
-            " div .a{color:red} .a:hover{color:red} #a{color:red} .a{color:blue}",
-            '<p class="a" id="a">',
-            '<p class="a" id="a" style="color:blue">',
-            id="at-rules-and-other-selectors-are-skipped",
-        ),
-        pytest.param(
-            "a:link{color:red}",
-            '<a name="bookmark">',
-            '<a name="bookmark">',
-            id="link-rule-skips-a-named-anchor",
-        ),
+        "body{background:#000} div p{color:#fff}",
+        ".hero td{background:#000} .t{color:#fff}",
+        "P {margin-top:0;margin-bottom:0;}",
+        "@media screen{p{background:#000}}p{color:#fff}",
     ],
 )
-def test_style_sheet_rules_are_inlined(sheet: str, element: str, expected: str) -> None:
+def test_style_sheet_is_dropped_whole(sheet: str) -> None:
+    body = '<div><p class="t">Text</p></div>'
+    assert (
+        normalize_quoted_html(
+            f"<html><head><style>{sheet}</style></head><body>{body}</body></html>"
+        )
+        == body
+    )
+
+
+def test_style_sheet_for_any_medium_or_place_is_dropped() -> None:
     out = normalize_quoted_html(
-        f"<html><head><style>{sheet}</style></head><body>{element}x</body></html>"
+        '<html><head><style media="print">.a{display:none}</style></head>'
+        '<body><style>.c{color:red}</style><p class="a">a</p><p class="c">c</p>'
+        "</body></html>"
     )
-    assert out == f"{expected}x"
-
-
-def test_custom_property_names_keep_their_case() -> None:
-    out = normalize_quoted_html(
-        "<html><head><style>p{--Theme:black;background:var(--Theme);COLOR:white}"
-        "</style></head><body><p>x</p></body></html>"
-    )
-    assert out == '<p style="--Theme:black;background:var(--Theme);color:white">x</p>'
-
-
-@pytest.mark.parametrize(
-    ("sheet", "expected"),
-    [
-        pytest.param(
-            "@media screen{p{background:#000}}p{color:#fff}",
-            '<p class="a" style="background:#000;color:#fff">',
-            id="screen",
-        ),
-        pytest.param(
-            "@media all{.a{color:red}}",
-            '<p class="a" style="color:red">',
-            id="all",
-        ),
-        pytest.param(
-            "@media screen, print{.a{margin:0}}",
-            '<p class="a" style="margin:0">',
-            id="screen-in-a-list",
-        ),
-        pytest.param(
-            "@media screen{@media all{.a{color:red}}} .a{margin:0}",
-            '<p class="a" style="color:red;margin:0">',
-            id="nested",
-        ),
-        pytest.param(
-            "@media print{.a{color:blue}}"
-            " @media screen and (max-width:480px){.a{color:green}}",
-            '<p class="a">',
-            id="print-and-conditional-are-skipped",
-        ),
-    ],
-)
-def test_media_blocks_for_the_screen_count_as_top_level(
-    sheet: str, expected: str
-) -> None:
-    out = normalize_quoted_html(
-        f"<html><head><style>{sheet}</style></head>"
-        '<body><p class="a">x</p></body></html>'
-    )
-    assert out == f"{expected}x</p>"
-
-
-def test_style_for_another_medium_is_not_inlined() -> None:
-    out = normalize_quoted_html(
-        '<html><head><style media="print">.a{display:none}</style>'
-        '<style media="only screen and (max-width:480px)">.b{display:none}</style>'
-        '<style media="screen">.c{color:red}</style></head>'
-        '<body><p class="a">a</p><p class="b">b</p><p class="c">c</p></body></html>'
-    )
-    assert out == (
-        '<p class="a">a</p><p class="b">b</p><p class="c" style="color:red">c</p>'
-    )
+    assert out == '<p class="a">a</p><p class="c">c</p>'
 
 
 def test_body_colour_still_reaches_a_table() -> None:
     """Without a doctype a table takes its colour from <body>, not from a div."""
     out = normalize_quoted_html(
-        "<html><head><style>body{color:#fff;background:#222}</style></head>"
-        "<body><table><tr><td>cell</td></tr></table></body></html>"
+        '<html><body style="color:#fff;background:#222">'
+        "<table><tr><td>cell</td></tr></table></body></html>"
     )
     assert out == (
         '<div style="color:#fff;background:#222">'
@@ -360,51 +272,14 @@ def test_body_colour_attributes_move_to_the_div(body: str, expected: str) -> Non
     assert normalize_quoted_html(f"<html>{body}</html>") == expected
 
 
-def test_white_background_stays_when_the_style_sheet_fixes_the_text_colour() -> None:
+def test_inline_style_outranks_the_body_attributes() -> None:
     out = normalize_quoted_html(
-        "<html><head><style>body{color:#111}</style></head>"
-        '<body bgcolor="#FFFFFF">x</body></html>'
-    )
-    assert out == '<div style="background-color:#FFFFFF;color:#111">x</div>'
-
-
-def test_style_sheet_and_inline_style_outrank_the_body_attributes() -> None:
-    out = normalize_quoted_html(
-        "<html><head><style>body{background-color:#222}</style></head>"
-        '<body bgcolor="#000000" style="margin:0">x</body></html>'
+        '<html><body bgcolor="#000000" style="background-color:#222;margin:0">'
+        "x</body></html>"
     )
     assert out == (
         '<div style="background-color:#000000;background-color:#222;margin:0">x</div>'
     )
-
-
-def test_selector_listed_many_times_is_indexed_once() -> None:
-    rules = gmail_quoted_html._style_rules(",".join(["p"] * 1000) + "{color:red}")
-    assert len(rules[("p", None)]) == 1
-
-
-def test_matching_rules_are_measured_before_they_are_joined() -> None:
-    """One element can match thousands of rules: nothing past the limit is joined."""
-    names = [f"c{number}" for number in range(2000)]
-    rules = gmail_quoted_html._style_rules(
-        "".join(f".{name}{{margin:0 auto 0 auto}}" for name in names)
-    )
-    attrs = [("class", " ".join(names))]
-    assert gmail_quoted_html._matching_style(rules, "p", attrs, 10_000) is None
-    joined = gmail_quoted_html._matching_style(rules, "p", attrs, 100_000)
-    assert joined is not None and joined.count("margin:0 auto 0 auto") == 2000
-
-
-def test_style_sheet_that_would_multiply_is_not_inlined(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gmail_quoted_html, "_MIN_INLINE_BUDGET", 100)
-    sheet = "".join(f"p{{margin-top:{n}px}}" for n in range(50))
-    body = "<p>x</p>" * 50
-    out = normalize_quoted_html(
-        f"<html><head><style>{sheet}</style></head><body>{body}</body></html>"
-    )
-    assert out == body
 
 
 @pytest.mark.parametrize(
@@ -412,10 +287,8 @@ def test_style_sheet_that_would_multiply_is_not_inlined(
     [
         "<html><body>" + "<!--[if x]>-->" * 50_000,
         "<html><body>" + "<style>" * 50_000,
-        "<html><head><style>" + "/* " * 50_000 + "</style></head><body>",
-        "<html><head><style>p{a:" + "(" * 50_000 + "}</style></head><body>",
     ],
-    ids=["conditional-comments", "style-tags", "css-comments", "css-brackets"],
+    ids=["conditional-comments", "style-tags"],
 )
 def test_unterminated_markup_is_handled_in_linear_time(source: str) -> None:
     """Inbound HTML is untrusted: nothing may rescan the rest of the document."""
@@ -583,7 +456,7 @@ async def test_quoted_reply_holds_no_nested_document(
     html_part = _html_part(gmail, tool)
     assert not DOCUMENT_MARKUP.search(html_part), html_part
     assert html_part.index(REPLY) < html_part.index("Dear Grace,")
-    assert f'<p class="MsoNormal" {MSO_NORMAL}>Dear Grace,' in html_part
+    assert '<p class="MsoNormal">Dear Grace,' in html_part
 
 
 @pytest.mark.asyncio
@@ -607,4 +480,4 @@ async def test_forward_holds_no_nested_document(
     html_part = _html_part(gmail, tool)
     assert not DOCUMENT_MARKUP.search(html_part), html_part
     assert html_part.index("FYI") < html_part.index("Dear Grace,")
-    assert f'<p class="MsoNormal" {MSO_NORMAL}>Dear Grace,' in html_part
+    assert '<p class="MsoNormal">Dear Grace,' in html_part
