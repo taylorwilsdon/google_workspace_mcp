@@ -24,6 +24,7 @@ from gcalendar.calendar_helpers import (
     _create_calendar,
     _format_event_detail_lines,
     _format_event_time,
+    _format_freebusy_errors,
     _get_meeting_link,
     _manage_calendar_acl,
     _move_event,
@@ -791,6 +792,7 @@ async def _delete_event_impl(
     event_id: str,
     calendar_id: str = "primary",
     send_updates: str = "all",
+    only_if_no_attendees: bool = False,
 ) -> str:
     """Internal implementation for deleting a calendar event."""
     logger.info(
@@ -804,7 +806,7 @@ async def _delete_event_impl(
 
     # Try to get the event first to verify it exists
     try:
-        await asyncio.to_thread(
+        existing_event = await asyncio.to_thread(
             lambda: (
                 service.events().get(calendarId=calendar_id, eventId=event_id).execute()
             )
@@ -817,23 +819,34 @@ async def _delete_event_impl(
             )
             message = f"Event not found during verification. The event with ID '{event_id}' could not be found in calendar '{calendar_id}'. This may be due to incorrect ID format or the event no longer exists."
             raise Exception(message)
-        else:
-            logger.warning(
-                f"[delete_event] Error during pre-delete verification, but proceeding with deletion: {get_error}"
-            )
-
-    # Proceed with the deletion
-    await asyncio.to_thread(
-        lambda: (
-            service.events()
-            .delete(
-                calendarId=calendar_id,
-                eventId=event_id,
-                sendUpdates=send_updates,
-            )
-            .execute()
+        if only_if_no_attendees:
+            raise
+        logger.warning(
+            f"[delete_event] Error during pre-delete verification, but proceeding with deletion: {get_error}"
         )
+
+    delete_request = service.events().delete(
+        calendarId=calendar_id,
+        eventId=event_id,
+        sendUpdates=send_updates,
     )
+    if only_if_no_attendees:
+        if existing_event.get("recurrence"):
+            raise UserInputError(
+                "only_if_no_attendees cannot check every instance of a recurring series; "
+                "delete instances individually or omit the guard."
+            )
+        guests = sum(
+            a.get("additionalGuests", 0) + (0 if a.get("self") else 1)
+            for a in existing_event.get("attendees", [])
+        )
+        if guests:
+            raise UserInputError(
+                f"Event has {guests} attendee(s) besides the calendar owner; "
+                "refusing to delete."
+            )
+        delete_request.headers["If-Match"] = existing_event["etag"]
+    await asyncio.to_thread(delete_request.execute)
 
     confirmation_message = f"Successfully deleted event (ID: {event_id}) from calendar '{calendar_id}' for {user_google_email}."
     logger.info(f"Event deleted successfully for {user_google_email}. ID: {event_id}")
@@ -953,6 +966,7 @@ async def manage_event(
     end_timezone: Optional[str] = None,
     this_and_following: bool = False,
     destination_calendar_id: Optional[str] = None,
+    only_if_no_attendees: bool = False,
 ) -> str:
     """
     Manages calendar events. Supports creating, updating, deleting, moving, and RSVP.
@@ -1015,6 +1029,10 @@ async def manage_event(
             series before it and starting a new series there; earlier instances are kept.
             Updating the series ID instead changes every instance, and moving its start or
             recurrence drops past instances that no longer match. Defaults to False.
+        only_if_no_attendees (bool): Delete only. Refuses the delete unless the event lists
+            no attendees besides the calendar it is deleted from, checked server-side
+            against the current event. Recurring series are refused; delete their
+            instances individually. Defaults to False.
 
     Returns:
         str: Confirmation message with event details.
@@ -1030,6 +1048,9 @@ async def manage_event(
 
     if this_and_following and action_lower != "update":
         raise UserInputError("this_and_following applies only to the update action.")
+
+    if only_if_no_attendees and action_lower != "delete":
+        raise UserInputError("only_if_no_attendees applies only to the delete action.")
 
     # Resolve the conferencing inputs (raw payload or helper params) once for the
     # actions that build an event body.
@@ -1120,6 +1141,7 @@ async def manage_event(
             event_id=event_id,
             calendar_id=calendar_id,
             send_updates=send_updates or "all",
+            only_if_no_attendees=only_if_no_attendees,
         )
     elif action_lower == "move":
         if not event_id or not destination_calendar_id:
@@ -2113,10 +2135,11 @@ async def query_freebusy(
 
     # Parse the response
     calendars = freebusy_result.get("calendars", {})
+    groups = freebusy_result.get("groups", {})
     time_min_result = freebusy_result.get("timeMin", formatted_time_min)
     time_max_result = freebusy_result.get("timeMax", formatted_time_max)
 
-    if not calendars:
+    if not calendars and not groups:
         return f"No free/busy information found for the requested calendars for {user_google_email}."
 
     # Format the output
@@ -2126,17 +2149,23 @@ async def query_freebusy(
         "",
     ]
 
+    for group_id, group_data in groups.items():
+        output_lines.append(f"Group: {group_id}")
+        errors = group_data.get("errors", [])
+        if errors:
+            output_lines.extend(_format_freebusy_errors(errors))
+        else:
+            members = group_data.get("calendars", [])
+            output_lines.append(f"  Members: {', '.join(members) or 'none'}")
+        output_lines.append("")
+
     for cal_id, cal_data in calendars.items():
         output_lines.append(f"Calendar: {cal_id}")
 
         # Check for errors
         errors = cal_data.get("errors", [])
         if errors:
-            output_lines.append("  Errors:")
-            for error in errors:
-                domain = error.get("domain", "unknown")
-                reason = error.get("reason", "unknown")
-                output_lines.append(f"    - {domain}: {reason}")
+            output_lines.extend(_format_freebusy_errors(errors))
             output_lines.append("")
             continue
 
