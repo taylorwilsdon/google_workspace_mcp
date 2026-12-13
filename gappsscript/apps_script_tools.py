@@ -12,11 +12,13 @@ import weakref
 from functools import wraps
 from typing import Any, Dict, List, Optional
 
+from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from auth.service_decorator import require_google_service
 from core.server import server
 from core.utils import ObjectList, UserInputError, handle_http_errors
+from gappsscript.apps_script_helpers import format_script_error
 from gdrive.drive_helpers import flag_incomplete_search
 
 logger = logging.getLogger(__name__)
@@ -530,8 +532,7 @@ async def _run_script_function_impl(
     )
 
     if "error" in response:
-        error_details = response["error"]
-        error_message = error_details.get("message", "Unknown error")
+        error_message = format_script_error(response["error"])
         return f"Execution failed\nFunction: {function_name}\nError: {error_message}"
 
     result = response.get("response", {}).get("result")
@@ -1789,8 +1790,8 @@ async def _run_trigger_admin(
     )
 
     if "error" in response:
-        message = response["error"].get("message", "Unknown error")
-        raise RuntimeError(f"{function_name} execution failed: {message}")
+        message = format_script_error(response["error"])
+        raise ToolError(f"{function_name} execution failed: {message}")
 
     result = response.get("response", {}).get("result")
     return json.loads(result) if result else []
