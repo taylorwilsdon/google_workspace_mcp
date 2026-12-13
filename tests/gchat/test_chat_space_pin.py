@@ -40,9 +40,6 @@ def chat_service(monkeypatch):
         "name": "spaces/NEW/messages/M",
         "createTime": "2026-01-01T00:00:00Z",
     }
-    spaces.members.return_value.get.return_value.execute.return_value = {
-        "state": "JOINED"
-    }
     spaces.messagePins.return_value.create.return_value.execute.return_value = {
         "name": "spaces/NEW/messagePins/M",
         "message": "spaces/NEW/messages/M",
@@ -93,7 +90,12 @@ async def test_create_space_with_members_then_send(chat_service):
         parent="spaces/NEW", body={"text": "hello"}
     )
     spaces.messagePins.return_value.create.assert_not_called()
+    spaces.members.return_value.get.assert_not_called()
     assert "Created space 'Project 8542' (ID: spaces/NEW)" in result
+    assert (
+        "Requested 2 member(s); Chat skips people you cannot add, so check with "
+        "list_spaces(space_id='spaces/NEW')."
+    ) in result
     assert "Message sent to space 'spaces/NEW'" in result
 
 
@@ -108,9 +110,6 @@ async def test_create_space_leaves_out_the_caller(chat_service):
     assert spaces.setup.call_args.kwargs["body"]["memberships"] == [
         {"member": {"name": "users/a@example.com", "type": "HUMAN"}}
     ]
-    spaces.members.return_value.get.assert_called_once_with(
-        name="spaces/NEW/members/a@example.com"
-    )
 
 
 @pytest.mark.asyncio
@@ -125,33 +124,17 @@ async def test_create_space_cleans_member_emails(chat_service):
         {"member": {"name": "users/a@example.com", "type": "HUMAN"}},
         {"member": {"name": "users/b@example.com", "type": "HUMAN"}},
     ]
-    assert spaces.members.return_value.get.call_count == 2
 
 
 @pytest.mark.asyncio
 async def test_create_space_with_only_the_caller_sends_no_memberships(chat_service):
-    await _send(create_space_name="Solo", member_emails=["test@example.com", " "])
+    result = await _send(
+        create_space_name="Solo", member_emails=["test@example.com", " "]
+    )
 
     spaces = chat_service.spaces.return_value
     assert "memberships" not in spaces.setup.call_args.kwargs["body"]
-    spaces.members.return_value.get.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_create_space_lists_invited_and_missing_members(chat_service):
-    states = {"a@example.com": "INVITED", "b@example.com": "NOT_A_MEMBER"}
-    members = chat_service.spaces.return_value.members.return_value
-    members.get.side_effect = lambda name: Mock(
-        execute=Mock(return_value={"state": states[name.rsplit("/", 1)[1]]})
-    )
-
-    result = await _send(
-        create_space_name="Project 8542",
-        member_emails=["a@example.com", "b@example.com"],
-    )
-
-    assert "Invited (pending acceptance): a@example.com." in result
-    assert "Member additions not confirmed for: b@example.com." in result
+    assert "Requested" not in result
 
 
 @pytest.mark.asyncio
@@ -174,60 +157,6 @@ async def test_setup_interrupted_twice_says_the_space_may_exist(chat_service):
 
     assert setup.call_count == 2
     chat_service.spaces.return_value.messages.return_value.create.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_create_space_confirms_each_member(chat_service):
-    result = await _send(
-        create_space_name="Project 8542", member_emails=["a@example.com"]
-    )
-
-    chat_service.spaces.return_value.members.return_value.get.assert_called_once_with(
-        name="spaces/NEW/members/a@example.com"
-    )
-    assert "not confirmed" not in result
-
-
-@pytest.mark.asyncio
-async def test_create_space_reports_members_not_confirmed(chat_service):
-    def get(name):
-        request = Mock()
-        request.execute.return_value = {"state": "JOINED"}
-        if name.endswith("b@example.com"):
-            request.execute.side_effect = HttpError(
-                Response({"status": "404"}),
-                json.dumps({"error": {"code": 404, "message": "Not found"}}).encode(),
-            )
-        elif name.endswith("c@example.com"):
-            request.execute.side_effect = ConnectionResetError("connection reset")
-        return request
-
-    chat_service.spaces.return_value.members.return_value.get.side_effect = get
-
-    result = await _send(
-        create_space_name="Project 8542",
-        member_emails=["a@example.com", "b@example.com", "c@example.com"],
-    )
-
-    assert "Member additions not confirmed for: b@example.com, c@example.com." in result
-    assert "Message sent to space 'spaces/NEW'" in result
-
-
-@pytest.mark.asyncio
-async def test_create_space_without_memberships_scope_says_members_unconfirmed(
-    chat_service,
-):
-    members = chat_service.spaces.return_value.members.return_value
-    members.get.return_value.execute.side_effect = _scope_error()
-
-    result = await _send(
-        create_space_name="Project 8542",
-        member_emails=["a@example.com", "b@example.com"],
-    )
-
-    assert "chat.memberships.readonly scope" in result
-    members.get.assert_called_once()
-    assert "Message sent to space 'spaces/NEW'" in result
 
 
 @pytest.mark.asyncio
@@ -420,3 +349,28 @@ async def test_invalid_space_arguments(chat_service, kwargs, match):
         await _send(**kwargs)
 
     chat_service.spaces.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_caller_does_not_count_toward_the_member_limit(chat_service):
+    others = [f"u{i}@example.com" for i in range(49)]
+
+    await _send(
+        create_space_name="Project 8542", member_emails=["test@example.com", *others]
+    )
+
+    memberships = chat_service.spaces.return_value.setup.call_args.kwargs["body"][
+        "memberships"
+    ]
+    assert len(memberships) == 49
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("space_id", ["", "  ", "null"])
+async def test_blank_space_id_with_create_space_name_creates_the_space(
+    chat_service, space_id
+):
+    result = await _send(space_id=space_id, create_space_name="Solo")
+
+    chat_service.spaces.return_value.setup.assert_called_once()
+    assert "Message sent to space 'spaces/NEW'" in result

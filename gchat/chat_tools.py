@@ -22,6 +22,7 @@ from core.gcs_attachment_storage import gcs_files_enabled
 from core.server import server
 from core.utils import TransientNetworkError, UserInputError, handle_http_errors
 from gchat.chat_helpers import (
+    _clean_emails,
     _create_message,
     _execute_chat_request,
     _extract_rich_links,
@@ -35,7 +36,6 @@ from gchat.chat_helpers import (
     _pin_message,
     _resolve_sender,
     _setup_space,
-    _unconfirmed_members,
     _validate_space_target,
 )
 
@@ -339,14 +339,9 @@ async def send_message(
         create_space_name: Create a new named space with this display name, then
             send the message into it. Cannot be combined with space_id,
             message_name or thread_name.
-        member_emails: With create_space_name, email addresses of people to add to
-            the new space (people only, at most 49). The calling user is added
-            automatically. Pending invitations and members that cannot be
-            confirmed afterwards are named in the result.
+        member_emails: With create_space_name, email addresses of people (not
+            groups) to add to the new space, at most 49. You are added automatically.
         pin: Pin the sent or edited message in its space.
-
-    Creating a space and pinning also need the chat.spaces scope (part of the
-    default Chat scopes); a plain send needs only chat.messages.
 
     Returns:
         str: Confirmation message with the sent or updated message details.
@@ -358,15 +353,11 @@ async def send_message(
     thread_name = _none_if_blank(thread_name)
     message_name = _none_if_null_sentinel(message_name)
     create_space_name = _none_if_blank(create_space_name)
+    member_emails = _clean_emails(member_emails, user_google_email)
     logger.info(f"[send_message] Email: '{user_google_email}', Space: '{space_id}'")
 
     _validate_space_target(
-        space_id,
-        message_name,
-        create_space_name,
-        member_emails,
-        thread_name,
-        caller_email=user_google_email,
+        space_id, message_name, create_space_name, member_emails, thread_name
     )
 
     if message_name is not None:
@@ -407,19 +398,9 @@ async def send_message(
 
     space_note = ""
     if create_space_name is not None:
-        space = await _setup_space(
-            service, create_space_name, member_emails, user_google_email
+        space_id, space_note = await _setup_space(
+            service, create_space_name, member_emails
         )
-        space_id = space.get("name", "")
-        space_note = (
-            f"Created space '{space.get('displayName', create_space_name)}' "
-            f"(ID: {space_id}).\n"
-        )
-        members_note = await _unconfirmed_members(
-            service, space_id, member_emails, user_google_email
-        )
-        if members_note:
-            space_note += f"{members_note}\n"
 
     message_body = {"text": message_text}
 
