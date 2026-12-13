@@ -21,13 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_option_values(options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Extract valid option objects from Forms choice option objects.
-
-    Returns the full option dicts (preserving fields like ``isOther``,
-    ``image``, ``goToAction``, and ``goToSectionId``) while filtering
-    out entries that lack a truthy ``value``. The "Other" choice is the
-    exception: the API does not allow ``value`` on it, only ``isOther``.
-    """
+    """Return the option dicts that have a ``value`` or are the ``isOther`` choice."""
     return [
         option for option in options if option.get("value") or option.get("isOther")
     ]
