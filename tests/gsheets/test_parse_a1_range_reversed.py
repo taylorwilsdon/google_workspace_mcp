@@ -17,17 +17,17 @@ A1_C5 = {
 }
 
 
-def test_reversed_range_matches_the_forward_range():
+def test_reversed_range_matches_the_forward_range() -> None:
     assert _parse_a1_range("Data!C5:A1", SHEETS) == A1_C5
     assert _parse_a1_range("Data!A1:C5", SHEETS) == A1_C5
 
 
-def test_range_reversed_on_one_axis_only():
+def test_range_reversed_on_one_axis_only() -> None:
     assert _parse_a1_range("Data!A5:C1", SHEETS) == A1_C5
     assert _parse_a1_range("Data!C1:A5", SHEETS) == A1_C5
 
 
-def test_reversed_whole_rows_and_columns():
+def test_reversed_whole_rows_and_columns() -> None:
     assert _parse_a1_range("Data!5:1", SHEETS) == {
         "sheetId": 7,
         "startRowIndex": 0,
