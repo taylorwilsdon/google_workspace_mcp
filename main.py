@@ -1,6 +1,5 @@
 import io
 import argparse
-import asyncio
 import errno
 import json
 import logging
@@ -218,7 +217,7 @@ def add_startup_notice(message: str) -> None:
 def resolve_bind_host_for_transport(transport: str) -> str:
     """Choose a safe default bind host for the selected transport/auth mode."""
     configured_host = os.getenv("WORKSPACE_MCP_HOST")
-    host = configured_host or ""
+    host = configured_host or "0.0.0.0"
     if transport != "streamable-http":
         return host
 
@@ -337,48 +336,51 @@ def _local_ipv4_addresses() -> list[str]:
 
 
 def _format_address(host: str, port: int) -> str:
-    """Render host:port for messages, bracketing IPv6 and showing "" as *."""
-    return f"[{host}]:{port}" if ":" in host else f"{host or '*'}:{port}"
+    """Format a host and port, with brackets around IPv6 literals."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def _http_port_conflict(host: str, port: int) -> str | None:
     """Return why uvicorn could not serve host:port, or None if it can."""
+    host = host or "0.0.0.0"
     # macOS SO_REUSEADDR wildcard binds coexist with specific-address listeners.
     connect_hosts = [host]
-    if host in ("", "0.0.0.0", "::"):
-        connect_hosts = [
-            *([] if host == "::" else _local_ipv4_addresses()),
-            *([] if host == "0.0.0.0" else ["::1"]),
-        ]
+    if host == "0.0.0.0":
+        connect_hosts = _local_ipv4_addresses()
+    elif host == "::":
+        connect_hosts = ["::1"]
     for connect_host in connect_hosts:
         try:
             socket.create_connection((connect_host, port), timeout=0.5).close()
-        except OSError:
+        except (OSError, UnicodeError):
             continue
         return f"a server is already listening on {_format_address(connect_host, port)}"
 
     try:
-        infos = socket.getaddrinfo(
-            host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        addresses = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
         )
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         return str(e)
-    bound, skipped = False, None
-    for family, kind, proto, _, address in infos:
+
+    bound = False
+    unavailable = None
+    for family, kind, protocol, _, address in addresses:
         try:
-            with socket.socket(family, kind, proto) as s:
+            with socket.socket(family, kind, protocol) as s:
                 if os.name != "nt":  # matches asyncio's reuse_address default
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                if family == socket.AF_INET6:  # asyncio never binds dual-stack
+                if family == socket.AF_INET6:  # asyncio binds IPv6-only sockets
                     s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 s.bind(address)
-            bound = True
         except OSError as e:
-            # asyncio skips address families the host has disabled.
             if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
                 return str(e)
-            skipped = str(e)
-    return None if bound else skipped
+            unavailable = str(e)
+        else:
+            bound = True
+
+    return None if bound else unavailable
 
 
 def configure_safe_logging():
@@ -1108,6 +1110,7 @@ def main():
         else:
             if http_port is not None:
                 # Dual transport: stdio for MCP client + HTTP for workspace-cli
+                import asyncio
                 import uvicorn
 
                 # Bind sidecar to loopback only — auth provider is not initialized
