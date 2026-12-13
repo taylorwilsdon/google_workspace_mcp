@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import ssl
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
 from googleapiclient.errors import HttpError
@@ -356,7 +356,9 @@ def _normalize_message_resource_name(
     return message_name
 
 
-async def _get_chat_message_json(chat_service, space_id: str, message_id: str) -> str:
+async def _get_chat_message_json(
+    chat_service: Any, space_id: str, message_id: str
+) -> str:
     """Return message_id, which must be in space_id, as the full message JSON."""
     name = _normalize_message_resource_name(message_id)
     if name.split("/messages/", 1)[0] != space_id:

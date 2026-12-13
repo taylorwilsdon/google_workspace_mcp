@@ -68,8 +68,8 @@ def _unwrap(tool):
 
 @pytest.mark.asyncio
 async def test_get_messages_with_message_id_returns_card_only_message_via_mcp(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     message_id = "spaces/S/messages/M"
     message = {
         "name": message_id,
@@ -125,7 +125,9 @@ async def test_get_messages_with_message_id_returns_card_only_message_via_mcp(
 @pytest.mark.parametrize(
     "message_id", ["M", "spaces/S/messages/..", "spaces/OTHER/messages/M"]
 )
-async def test_get_messages_rejects_malformed_or_cross_space_message_id(message_id):
+async def test_get_messages_rejects_malformed_or_cross_space_message_id(
+    message_id: str,
+) -> None:
     chat_service = Mock()
     with pytest.raises(UserInputError, match="message_id"):
         await _unwrap(get_messages)(
@@ -139,7 +141,7 @@ async def test_get_messages_rejects_malformed_or_cross_space_message_id(message_
 
 
 @pytest.mark.asyncio
-async def test_get_messages_detail_mode_ignores_listing_options():
+async def test_get_messages_detail_mode_ignores_listing_options() -> None:
     chat_service = Mock()
     messages_resource = chat_service.spaces.return_value.messages.return_value
     messages_resource.get.return_value.execute.return_value = {"name": "x"}
@@ -160,7 +162,7 @@ async def test_get_messages_detail_mode_ignores_listing_options():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("message_id", ["", "  ", "null", "None"])
-async def test_get_messages_blank_message_id_lists_messages(message_id):
+async def test_get_messages_blank_message_id_lists_messages(message_id: str) -> None:
     chat_service = Mock()
     chat_service.spaces().get().execute.return_value = {"displayName": "Room"}
     chat_service.spaces().messages().list().execute.return_value = {"messages": []}
