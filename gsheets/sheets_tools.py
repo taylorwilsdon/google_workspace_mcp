@@ -437,7 +437,8 @@ async def modify_sheet_values(
             with value_input_option applied. range_name may be just the top-left cell (e.g., "Sheet1!A2"
             to load below a header row). Use instead of values, chips, source_range, or clear_values.
         append (bool): Insert the rows after the logical table found by searching range_name
-            (e.g. "Sheet1!A:D") instead of overwriting range_name. No named table needed. Defaults to False.
+            (e.g. "Sheet1!A:D") instead of overwriting range_name. Inserts whole sheet rows, so cells in
+            other columns below the table shift down too. No named table needed. Defaults to False.
 
     Returns:
         str: Confirmation message of the successful modification operation.
