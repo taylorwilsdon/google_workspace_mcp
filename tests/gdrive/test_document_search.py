@@ -59,7 +59,9 @@ async def test_search_scope(search_tool, scope, expected_corpora, expected_drive
     else:
         assert params["pageSize"] == 25
         assert params["orderBy"] == "modifiedTime desc"
-        assert params["q"] == "mimeType='application/vnd.google-apps.spreadsheet'"
+        assert params["q"] == (
+            "mimeType='application/vnd.google-apps.spreadsheet' and trashed=false"
+        )
 
 
 @pytest.mark.asyncio
