@@ -38,8 +38,6 @@ from gchat.chat_helpers import (
 logger = logging.getLogger(__name__)
 
 
-_DEFAULT_MESSAGES_PAGE_SIZE = 50
-_DEFAULT_MESSAGES_ORDER = "createTime desc"
 _SEARCH_MESSAGES_MAX_CONCURRENT_SPACE_FETCHES = 1
 _SEARCH_MESSAGES_SSL_RETRIES = 3
 
@@ -176,8 +174,8 @@ async def get_messages(
     people_service,
     user_google_email: str,
     space_id: str,
-    page_size: int = _DEFAULT_MESSAGES_PAGE_SIZE,
-    order_by: str = _DEFAULT_MESSAGES_ORDER,
+    page_size: int = 50,
+    order_by: str = "createTime desc",
     message_filter: Optional[str] = None,
     page_token: Optional[str] = None,
     message_id: Optional[str] = None,
@@ -194,28 +192,15 @@ async def get_messages(
                           'thread.name = spaces/X/threads/Y'
         page_token: Token for the next page, taken from a previous response. Keep all other arguments unchanged.
         message_id: Full resource name (spaces/X/messages/Y) in space_id. If set,
-                    returns one message as JSON. Omit listing options in this mode.
+                    returns that one message as JSON and ignores the listing options.
 
     Returns:
         str: A single message as JSON when message_id is provided; otherwise,
             formatted messages with a next page token when more messages remain.
     """
     space_id = _normalize_space_resource_name(space_id)
+    message_id = _none_if_blank(message_id)
     if message_id is not None:
-        conflicts = [
-            name
-            for name, supplied in (
-                ("message_filter", message_filter is not None),
-                ("page_token", page_token is not None),
-                ("page_size", page_size != _DEFAULT_MESSAGES_PAGE_SIZE),
-                ("order_by", order_by != _DEFAULT_MESSAGES_ORDER),
-            )
-            if supplied
-        ]
-        if conflicts:
-            raise UserInputError(
-                f"message_id cannot be combined with listing options: {', '.join(conflicts)}."
-            )
         return await _get_chat_message_json(chat_service, space_id, message_id)
     logger.info(f"[get_messages] Space ID: '{space_id}' for user '{user_google_email}'")
 

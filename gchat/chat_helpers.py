@@ -357,7 +357,7 @@ def _normalize_message_resource_name(
 
 
 async def _get_chat_message_json(chat_service, space_id: str, message_id: str) -> str:
-    """Fetch one message without discarding card data."""
+    """Return message_id, which must be in space_id, as the full message JSON."""
     name = _normalize_message_resource_name(message_id)
     if name.split("/messages/", 1)[0] != space_id:
         raise UserInputError("message_id must belong to space_id.")

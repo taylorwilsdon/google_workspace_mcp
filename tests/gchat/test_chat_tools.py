@@ -80,11 +80,7 @@ async def test_get_messages_with_message_id_returns_card_only_message_via_mcp(
                     "sections": [
                         {
                             "widgets": [
-                                {
-                                    "buttonList": {
-                                        "buttons": [{"text": "View synthetic alert"}]
-                                    }
-                                }
+                                {"buttonList": {"buttons": [{"text": "Pokaż alert"}]}}
                             ]
                         }
                     ]
@@ -118,6 +114,7 @@ async def test_get_messages_with_message_id_returns_card_only_message_via_mcp(
         result = await client.call_tool("get_messages", arguments)
 
     assert json.loads(result.content[0].text) == message
+    assert "Pokaż alert" in result.content[0].text
     messages_resource.get.assert_called_once_with(name=message_id)
     messages_resource.list.assert_not_called()
     space_resource.get.assert_not_called()
@@ -125,7 +122,9 @@ async def test_get_messages_with_message_id_returns_card_only_message_via_mcp(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message_id", ["M", "spaces/OTHER/messages/M"])
+@pytest.mark.parametrize(
+    "message_id", ["M", "spaces/S/messages/..", "spaces/OTHER/messages/M"]
+)
 async def test_get_messages_rejects_malformed_or_cross_space_message_id(message_id):
     chat_service = Mock()
     with pytest.raises(UserInputError, match="message_id"):
@@ -140,29 +139,40 @@ async def test_get_messages_rejects_malformed_or_cross_space_message_id(message_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("option", "value"),
-    [
-        ("message_filter", 'createTime > "2026-03-18T00:00:00Z"'),
-        ("page_token", "next-page"),
-        ("page_size", 10),
-        ("order_by", "createTime asc"),
-    ],
-)
-async def test_get_messages_rejects_listing_options_in_detail_mode(option, value):
+async def test_get_messages_detail_mode_ignores_listing_options():
     chat_service = Mock()
-    with pytest.raises(
-        UserInputError, match=rf"message_id cannot be combined.*{option}"
-    ):
-        await _unwrap(get_messages)(
-            chat_service=chat_service,
-            people_service=Mock(),
-            user_google_email="test@example.com",
-            space_id="spaces/S",
-            message_id="spaces/S/messages/M",
-            **{option: value},
-        )
-    assert not chat_service.mock_calls
+    messages_resource = chat_service.spaces.return_value.messages.return_value
+    messages_resource.get.return_value.execute.return_value = {"name": "x"}
+    result = await _unwrap(get_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        space_id="spaces/S",
+        message_id="spaces/S/messages/M",
+        page_size=10,
+        order_by="createTime asc",
+        message_filter='createTime > "2026-03-18T00:00:00Z"',
+        page_token="next-page",
+    )
+    assert json.loads(result) == {"name": "x"}
+    messages_resource.list.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_id", ["", "  ", "null", "None"])
+async def test_get_messages_blank_message_id_lists_messages(message_id):
+    chat_service = Mock()
+    chat_service.spaces().get().execute.return_value = {"displayName": "Room"}
+    chat_service.spaces().messages().list().execute.return_value = {"messages": []}
+    result = await _unwrap(get_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        space_id="spaces/S",
+        message_id=message_id,
+    )
+    assert result.startswith("No messages found in space")
+    chat_service.spaces().messages().get.assert_not_called()
 
 
 @pytest.mark.asyncio
