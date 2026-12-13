@@ -290,6 +290,21 @@ def _format_attachment_details(
     return f"\n{indent}".join(attachment_details_list)
 
 
+def _format_reminder_overrides(overrides: Any) -> str:
+    """Format reminder overrides as "popup 10 min before" prose, or "none"."""
+    if not isinstance(overrides, list):
+        return "none"
+    parts = [
+        f"{o['method'].strip()} {o['minutes']} min before"
+        for o in overrides
+        if isinstance(o, dict)
+        and isinstance(o.get("method"), str)
+        and o["method"].strip()
+        and type(o.get("minutes")) is int
+    ]
+    return ", ".join(parts) or "none"
+
+
 def _format_person(person: Optional[Dict[str, Any]]) -> Optional[str]:
     """Format a Google Calendar person dict (creator or organizer) for display."""
     if not person:
@@ -303,6 +318,14 @@ def _format_person(person: Optional[Dict[str, Any]]) -> Optional[str]:
     if email:
         return f"<{email}>"
     return None
+
+
+def _format_freebusy_errors(errors: List[Dict[str, Any]]) -> List[str]:
+    """Format freebusy calendar or group errors as indented output lines."""
+    return ["  Errors:"] + [
+        f"    - {error.get('domain', 'unknown')}: {error.get('reason', 'unknown')}"
+        for error in errors
+    ]
 
 
 def _format_event_detail_lines(
@@ -361,7 +384,9 @@ def _format_event_detail_lines(
 
     reminders = item.get("reminders") or {}
     if not reminders.get("useDefault", True):
-        lines.append(f"{prefix}Reminders: {json.dumps(reminders.get('overrides', []))}")
+        lines.append(
+            f"{prefix}Reminders: {_format_reminder_overrides(reminders.get('overrides'))}"
+        )
 
     visibility = item.get("visibility")
     if visibility and visibility != "default":
@@ -661,20 +686,21 @@ def _correct_time_format_for_api(
         )
         return formatted
 
-    # Handle offset-free date-time format (YYYY-MM-DDTHH:MM:SS)
+    # Handle offset-free date-time formats
     if (
-        len(time_str) == 19
+        len(time_str) >= 16
         and time_str[10] == "T"
-        and time_str.count(":") == 2
         and not (
-            time_str.endswith("Z") or ("+" in time_str[10:]) or ("-" in time_str[10:])
+            time_str.upper().endswith("Z")
+            or ("+" in time_str[10:])
+            or ("-" in time_str[10:])
         )
     ):
         try:
-            naive = datetime.datetime.strptime(time_str, "%Y-%m-%dT%H:%M:%S")
+            naive = datetime.datetime.fromisoformat(time_str)
         except ValueError:
             logger.warning(
-                f"{param_name} '{time_str}' looks like it needs 'Z' but is not valid YYYY-MM-DDTHH:MM:SS. Using as is."
+                f"{param_name} '{time_str}' looks like it needs 'Z' but is not a valid ISO 8601 date-time. Using as is."
             )
             return time_str
         formatted = _naive_to_utc_rfc3339(naive, param_name, timezone)
