@@ -2,6 +2,7 @@
 
 import sys
 import os
+from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
@@ -611,11 +612,151 @@ class TestTables:
         assert "| Alice | 30 |" in md
 
 
+def _numbered_list_doc(
+    items: list[tuple[str, int]],
+    nesting_levels: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a doc with one numbered list from (text, nesting level) pairs."""
+    content = [{"sectionBreak": {"sectionStyle": {}}}]
+    for text, level in items:
+        content.append(
+            {
+                "paragraph": {
+                    "elements": [
+                        {"textRun": {"content": f"{text}\n", "textStyle": {}}}
+                    ],
+                    "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                    "bullet": {"listId": "kix.num001", "nestingLevel": level},
+                }
+            }
+        )
+    return {
+        "title": "Numbered List Test",
+        "lists": {
+            "kix.num001": {
+                "listProperties": {
+                    "nestingLevels": nesting_levels
+                    or [
+                        {"glyphType": "DECIMAL"},
+                        {"glyphType": "ALPHA"},
+                        {"glyphType": "ROMAN"},
+                    ]
+                }
+            }
+        },
+        "body": {"content": content},
+    }
+
+
+def _list_items_by_depth(markdown: str) -> list[tuple[int, str]]:
+    """Return (depth, text) for each list item as a CommonMark parser nests it."""
+    depth, items = 0, []
+    for token in MarkdownIt().parse(markdown):
+        if token.type in ("bullet_list_open", "ordered_list_open"):
+            depth += 1
+        elif token.type in ("bullet_list_close", "ordered_list_close"):
+            depth -= 1
+        elif token.type == "inline":
+            items.append((depth, token.content))
+    return items
+
+
 class TestLists:
     def test_unordered(self):
         md = convert_doc_to_markdown(LIST_DOC)
         assert "- Item one" in md
         assert "- Item two" in md
+
+    def test_nested_numbering_restarts_under_each_parent(self) -> None:
+        doc = _numbered_list_doc(
+            [
+                ("First step", 0),
+                ("Detail A", 1),
+                ("Detail B", 1),
+                ("Second step", 0),
+                ("Detail C", 1),
+                ("Sub detail", 2),
+                ("Detail D", 1),
+                ("Sub detail", 2),
+            ]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. First step\n"
+            "   1. Detail A\n"
+            "   2. Detail B\n"
+            "2. Second step\n"
+            "   1. Detail C\n"
+            "      1. Sub detail\n"
+            "   2. Detail D\n"
+            "      1. Sub detail\n"
+        )
+
+    def test_other_list_item_does_not_restart_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("First step", 0), ("Detail A", 1), ("Other list", 0), ("Detail B", 1)]
+        )
+        doc["lists"]["kix.num002"] = doc["lists"]["kix.num001"]
+        doc["body"]["content"][3]["paragraph"]["bullet"]["listId"] = "kix.num002"
+        md = convert_doc_to_markdown(doc)
+        assert md == (
+            "1. First step\n   1. Detail A\n1. Other list\n\n   2. Detail B\n"
+        )
+        assert _list_items_by_depth(md)[-1] == (2, "Detail B")
+
+    def test_empty_parent_item_restarts_nested_numbering(self) -> None:
+        doc = _numbered_list_doc(
+            [("Parent", 0), ("Child A", 1), ("", 0), ("Child B", 1)]
+        )
+        assert convert_doc_to_markdown(doc) == (
+            "1. Parent\n   1. Child A\n   1. Child B\n"
+        )
+
+    def test_bullet_items_nest_under_numbered_items(self) -> None:
+        doc = _numbered_list_doc(
+            [("Install", 0), ("Needs Python", 1), ("Configure", 0), ("Set token", 1)],
+            nesting_levels=[{"glyphType": "DECIMAL"}, {"glyphSymbol": "●"}],
+        )
+        md = convert_doc_to_markdown(doc)
+        assert md == "1. Install\n   - Needs Python\n2. Configure\n   - Set token\n"
+        assert _list_items_by_depth(md) == [
+            (1, "Install"),
+            (2, "Needs Python"),
+            (1, "Configure"),
+            (2, "Set token"),
+        ]
+
+    def test_items_nest_under_two_digit_numbers(self) -> None:
+        items = [(f"Step {i}", 0) for i in range(1, 11)]
+        doc = _numbered_list_doc(items + [("Detail", 1), ("Sub detail", 2)])
+        md = convert_doc_to_markdown(doc)
+        assert md.endswith("10. Step 10\n    1. Detail\n       1. Sub detail\n")
+        assert _list_items_by_depth(md)[-3:] == [
+            (1, "Step 10"),
+            (2, "Detail"),
+            (3, "Sub detail"),
+        ]
+
+    @pytest.mark.parametrize(
+        "separator",
+        [
+            {"paragraph": {"elements": [{"textRun": {"content": "Note\n"}}]}},
+            TABLE_DOC["body"]["content"][1],
+        ],
+        ids=["paragraph", "table"],
+    )
+    def test_item_after_list_break_ignores_earlier_list(
+        self, separator: dict[str, Any]
+    ) -> None:
+        items = [(f"Step {i}", 0) for i in range(1, 11)]
+        doc = _numbered_list_doc(items + [("Detail", 1)])
+        doc["body"]["content"].insert(-1, separator)
+        assert convert_doc_to_markdown(doc).endswith("\n\n   1. Detail\n")
+
+    def test_skipped_level_nests_under_current_parent(self) -> None:
+        doc = _numbered_list_doc([("A", 0), ("B", 1), ("C", 2), ("D", 0), ("E", 3)])
+        assert convert_doc_to_markdown(doc) == (
+            "1. A\n   1. B\n      1. C\n2. D\n   - E\n"
+        )
 
 
 CHECKLIST_DOC = {
