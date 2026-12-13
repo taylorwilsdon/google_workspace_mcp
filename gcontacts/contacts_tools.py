@@ -589,7 +589,6 @@ async def list_contacts(
     sort_order: Optional[str] = None,
     request_sync_token: bool = False,
     sync_token: Optional[str] = None,
-    raw: bool = False,
 ) -> str:
     """
     List contacts for the authenticated user, optionally as a full or incremental sync.
@@ -601,7 +600,6 @@ async def list_contacts(
         sort_order (Optional[str]): Sort order: "LAST_MODIFIED_ASCENDING", "LAST_MODIFIED_DESCENDING", "FIRST_NAME_ASCENDING", or "LAST_NAME_ASCENDING". Not supported when syncing.
         request_sync_token (bool): Start a full sync. The last page returns a sync token.
         sync_token (Optional[str]): List only changes since the sync that returned this token, marking deleted contacts. The last page returns a new sync token.
-        raw (bool): Return the People API JSON with every person field (phonetic names, events, external IDs, metadata and the rest) instead of the text summary.
 
     Returns:
         str: List of contacts with their basic information.
@@ -614,7 +612,6 @@ async def list_contacts(
         sort_order,
         request_sync_token,
         sync_token,
-        raw,
     )
 
 
@@ -641,7 +638,7 @@ async def get_contact(
     Args:
         user_google_email (str): The user's Google email address. Required.
         contact_id (str): The contact ID (e.g., "c1234567890" or full resource name "people/c1234567890").
-        raw (bool): Return the People API person JSON with every field (phonetic names, events, external IDs, metadata and the rest) instead of the text summary. Its fields can be edited and passed back as manage_contact's person.
+        raw (bool): Return the People API person JSON with every field (phonetic names, events, external IDs, metadata and the rest) instead of the text summary. Its writable fields can be edited and passed back as manage_contact's person.
 
     Returns:
         str: Detailed contact information.
@@ -661,14 +658,12 @@ async def get_contact(
         .execute
     )
 
+    logger.info(f"Retrieved contact {resource_name} for {user_google_email}")
     if raw:
-        logger.info(f"Retrieved raw contact {resource_name} for {user_google_email}")
         return _format_raw(person)
 
     response = f"Contact Details for {user_google_email}:\n\n"
     response += _format_contact(person, detailed=True)
-
-    logger.info(f"Retrieved contact {resource_name} for {user_google_email}")
     return response
 
 
@@ -820,11 +815,12 @@ async def manage_contact(
         notes (Optional[str]): Additional notes (for create/update).
         address (Optional[str]): Street address, replacing any existing addresses. "" clears them (for create/update).
         birthday (Optional[str]): Birthday as 'YYYY-MM-DD', 'MM-DD' (no year), or 'clear'/'' to remove.
-        person (Optional[Dict]): People API person fields, as get_contact(raw=True) returns them, for any
-            writable field: names (with phonetic parts), events, externalIds, imClients, genders, locations and
-            the rest. Each field given replaces that field whole, e.g. {"names": [{"givenName": "Dana",
-            "phoneticGivenName": "DAH-na"}]}; [] clears it. resourceName, etag and metadata are ignored. A field
-            can't also be set through a named parameter. When given, the result is the raw person JSON.
+        person (Optional[Dict]): Writable People API person fields, in the shape get_contact(raw=True) returns:
+            names (with phonetic parts), events, externalIds, imClients, genders, locations and the rest.
+            Read-only fields such as photos are rejected, as is memberships (use manage_contact_group);
+            resourceName, etag and metadata are ignored. Each field given replaces that field whole, e.g.
+            {"names": [{"givenName": "Dana", "phoneticGivenName": "DAH-na"}]}; [] clears it. A field can't also
+            be set through a named parameter. When given, the result is the raw person JSON.
         phones_mode (str): How to update phones on "update": "merge" (default), "replace", or "remove".
             merge = read-modify-write with dedup by canonicalForm/normalized value.
             replace = overwrite all phones with provided list.
@@ -876,8 +872,9 @@ async def manage_contact(
         f"[manage_contact] Invoked. Action: '{action}', Email: '{user_google_email}'"
     )
 
-    raw_fields = _raw_person_fields(person) if action != "delete" else {}
-    result_fields = ALL_PERSON_FIELDS if raw_fields else DETAILED_PERSON_FIELDS
+    raw = person is not None
+    raw_fields = _raw_person_fields(person)
+    result_fields = ALL_PERSON_FIELDS if raw else DETAILED_PERSON_FIELDS
 
     if action == "create":
         body = _build_person_body(
@@ -913,7 +910,7 @@ async def manage_contact(
 
         created_id = result.get("resourceName", "").replace("people/", "")
         logger.info(f"Created contact {created_id} for {user_google_email}")
-        if raw_fields:
+        if raw:
             return _format_raw(result)
 
         response = f"Contact Created for {user_google_email}:\n\n"
@@ -964,18 +961,14 @@ async def manage_contact(
                 organization=organization,
                 job_title=job_title,
             )
-            # Raw fields are checked here but applied after the merges below,
-            # which only touch fields from the named parameters.
-            _combine_person_body(new_body, raw_fields)
+            merged_body = _combine_person_body(new_body, raw_fields)
 
-            if not new_body and not raw_fields:
+            if not merged_body:
                 raise UserInputError(
                     "At least one field (name, email, phone, etc.) must be provided."
                 )
 
             # Apply merge modes for array fields
-            merged_body: Dict[str, Any] = dict(new_body)
-
             if "names" in new_body:
                 merged_body["names"] = _merge_names(
                     current.get("names", []), new_body["names"]
@@ -1030,7 +1023,6 @@ async def manage_contact(
                     relations_mode,
                 )
 
-            merged_body.update(raw_fields)
             merged_body["etag"] = etag
 
             update_person_fields = []
@@ -1072,16 +1064,12 @@ async def manage_contact(
                     .execute
                 )
 
-                if raw_fields:
-                    logger.info(
-                        f"Updated contact {resource_name} for {user_google_email}"
-                    )
+                logger.info(f"Updated contact {resource_name} for {user_google_email}")
+                if raw:
                     return _format_raw(result)
 
                 response = f"Contact Updated for {user_google_email}:\n\n"
                 response += _format_contact(result, detailed=True)
-
-                logger.info(f"Updated contact {resource_name} for {user_google_email}")
                 return response
 
             except HttpError as e:

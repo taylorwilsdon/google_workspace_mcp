@@ -1,16 +1,16 @@
-"""Raw People API person fields through get_contact, list_contacts and manage_contact."""
+"""Raw People API person fields through get_contact and manage_contact."""
 
 import json
+from typing import Any, Callable, Dict, Optional
 from unittest.mock import MagicMock
 
 import pytest
 
 from core.utils import UserInputError
-from gcontacts.contacts_helpers import ALL_PERSON_FIELDS, DEFAULT_PERSON_FIELDS
+from gcontacts.contacts_helpers import ALL_PERSON_FIELDS
 from gcontacts.contacts_tools import (
     DETAILED_PERSON_FIELDS,
     get_contact,
-    list_contacts,
     manage_contact,
 )
 
@@ -33,27 +33,28 @@ PERSON = {
 }
 
 
-def _unwrap(function):
+def _unwrap(function: Callable[..., Any]) -> Callable[..., Any]:
     """Get the tool implementation without authentication/error decorators."""
     while hasattr(function, "__wrapped__"):
         function = function.__wrapped__
     return function
 
 
-def _service(get=None, create=None, update=None, listing=None):
-    """Build a People API double with canned get/create/update/list responses."""
+def _service(
+    get: Optional[Dict[str, Any]] = None,
+    create: Optional[Dict[str, Any]] = None,
+    update: Optional[Dict[str, Any]] = None,
+) -> MagicMock:
+    """Build a People API double with canned get/create/update responses."""
     service = MagicMock()
     people = service.people.return_value
     people.get.return_value.execute.return_value = get or {}
     people.createContact.return_value.execute.return_value = create or {}
     people.updateContact.return_value.execute.return_value = update or {}
-    people.connections.return_value.list.return_value.execute.return_value = (
-        listing or {}
-    )
     return service
 
 
-async def _manage(service, **kwargs):
+async def _manage(service: MagicMock, **kwargs: Any) -> str:
     return await _unwrap(manage_contact)(
         service=service, user_google_email=EMAIL, **kwargs
     )
@@ -61,7 +62,7 @@ async def _manage(service, **kwargs):
 
 class TestGetContactRaw:
     @pytest.mark.asyncio
-    async def test_raw_returns_every_field_as_json(self):
+    async def test_raw_returns_every_field_as_json(self) -> None:
         service = _service(get=PERSON)
 
         result = await _unwrap(get_contact)(
@@ -77,7 +78,7 @@ class TestGetContactRaw:
         assert "דנה" in result
 
     @pytest.mark.asyncio
-    async def test_default_keeps_text_summary(self):
+    async def test_default_keeps_text_summary(self) -> None:
         service = _service(get=PERSON)
 
         result = await _unwrap(get_contact)(
@@ -89,53 +90,9 @@ class TestGetContactRaw:
         assert result.startswith(f"Contact Details for {EMAIL}:")
 
 
-class TestListContactsRaw:
-    def _request(self, service):
-        return (
-            service.people.return_value.connections.return_value.list.call_args.kwargs
-        )
-
-    @pytest.mark.asyncio
-    async def test_raw_page_is_json_with_cursor(self):
-        listing = {"connections": [PERSON], "totalPeople": 2, "nextPageToken": "p2"}
-        service = _service(listing=listing)
-
-        result = await _unwrap(list_contacts)(
-            service=service, user_google_email=EMAIL, raw=True
-        )
-
-        assert self._request(service)["personFields"] == ALL_PERSON_FIELDS
-        assert json.loads(result) == listing
-
-    @pytest.mark.asyncio
-    async def test_raw_sync_requests_token_once_with_all_fields(self):
-        listing = {"connections": [], "nextSyncToken": "s1"}
-        service = _service(listing=listing)
-
-        result = await _unwrap(list_contacts)(
-            service=service,
-            user_google_email=EMAIL,
-            raw=True,
-            request_sync_token=True,
-        )
-
-        request = self._request(service)
-        assert request["personFields"] == ALL_PERSON_FIELDS
-        assert request["requestSyncToken"] is True
-        assert json.loads(result) == listing
-
-    @pytest.mark.asyncio
-    async def test_default_listing_fields_unchanged(self):
-        service = _service(listing={"connections": [PERSON]})
-
-        await _unwrap(list_contacts)(service=service, user_google_email=EMAIL)
-
-        assert self._request(service)["personFields"] == DEFAULT_PERSON_FIELDS
-
-
 class TestManageContactRawCreate:
     @pytest.mark.asyncio
-    async def test_create_sends_person_fields_and_returns_json(self):
+    async def test_create_sends_person_fields_and_returns_json(self) -> None:
         service = _service(create=PERSON)
         person = {"names": PERSON["names"], "events": PERSON["events"]}
 
@@ -147,7 +104,7 @@ class TestManageContactRawCreate:
         assert json.loads(result) == PERSON
 
     @pytest.mark.asyncio
-    async def test_create_combines_named_parameters_and_person(self):
+    async def test_create_combines_named_parameters_and_person(self) -> None:
         service = _service(create=PERSON)
 
         await _manage(
@@ -162,7 +119,7 @@ class TestManageContactRawCreate:
         assert body["phoneNumbers"][0]["value"] == "+15550100"
 
     @pytest.mark.asyncio
-    async def test_identity_fields_are_dropped(self):
+    async def test_identity_fields_are_dropped(self) -> None:
         service = _service(create=PERSON)
 
         await _manage(service, action="create", person=PERSON)
@@ -171,7 +128,17 @@ class TestManageContactRawCreate:
         assert set(body) == {"names", "nicknames", "events"}
 
     @pytest.mark.asyncio
-    async def test_create_without_person_keeps_text_result(self):
+    async def test_empty_person_still_returns_json(self) -> None:
+        service = _service(create=PERSON)
+
+        result = await _manage(service, action="create", given_name="Dana", person={})
+
+        kwargs = service.people.return_value.createContact.call_args.kwargs
+        assert kwargs["personFields"] == ALL_PERSON_FIELDS
+        assert json.loads(result) == PERSON
+
+    @pytest.mark.asyncio
+    async def test_create_without_person_keeps_text_result(self) -> None:
         service = _service(create=PERSON)
 
         result = await _manage(service, action="create", given_name="Dana")
@@ -191,6 +158,7 @@ class TestManageContactRawValidation:
                 "names given both",
             ),
             ({"person": {"photos": []}}, "cannot be written: photos"),
+            ({"person": {"memberships": []}}, "cannot be written: memberships"),
             (
                 {"person": {"names": {"givenName": "Dana"}}},
                 "person.names must be a list",
@@ -198,7 +166,9 @@ class TestManageContactRawValidation:
             ({"person": ["names"]}, "person must be an object"),
         ],
     )
-    async def test_invalid_person_never_calls_google(self, kwargs, message):
+    async def test_invalid_person_never_calls_google(
+        self, kwargs: Dict[str, Any], message: str
+    ) -> None:
         service = _service()
 
         with pytest.raises(UserInputError, match=message):
@@ -207,7 +177,7 @@ class TestManageContactRawValidation:
         service.people.return_value.createContact.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_update_overlap_is_rejected_before_writing(self):
+    async def test_update_overlap_is_rejected_before_writing(self) -> None:
         service = _service(get=PERSON)
 
         with pytest.raises(UserInputError, match="nicknames given both"):
@@ -224,7 +194,7 @@ class TestManageContactRawValidation:
 
 class TestManageContactRawUpdate:
     @pytest.mark.asyncio
-    async def test_update_replaces_person_fields_whole(self):
+    async def test_update_replaces_person_fields_whole(self) -> None:
         service = _service(get=PERSON, update=PERSON)
         names = [{"givenName": "Dana", "phoneticGivenName": "DAH-nah"}]
 
@@ -243,7 +213,7 @@ class TestManageContactRawUpdate:
         assert json.loads(result) == PERSON
 
     @pytest.mark.asyncio
-    async def test_update_merges_named_parameters_next_to_person(self):
+    async def test_update_merges_named_parameters_next_to_person(self) -> None:
         current = {**PERSON, "phoneNumbers": [{"value": "+15550100"}]}
         service = _service(get=current, update=current)
 
@@ -262,7 +232,24 @@ class TestManageContactRawUpdate:
         assert kwargs["updatePersonFields"].split(",") == ["phoneNumbers", "events"]
 
     @pytest.mark.asyncio
-    async def test_update_needs_some_field(self):
+    async def test_identity_only_person_still_returns_json(self) -> None:
+        service = _service(get=PERSON, update=PERSON)
+
+        result = await _manage(
+            service,
+            action="update",
+            contact_id="c1",
+            given_name="Dana",
+            person={"etag": "ignored"},
+        )
+
+        kwargs = service.people.return_value.updateContact.call_args.kwargs
+        assert kwargs["updatePersonFields"] == "names"
+        assert kwargs["personFields"] == ALL_PERSON_FIELDS
+        assert json.loads(result) == PERSON
+
+    @pytest.mark.asyncio
+    async def test_update_needs_some_field(self) -> None:
         service = _service(get=PERSON)
 
         with pytest.raises(UserInputError, match="At least one field"):

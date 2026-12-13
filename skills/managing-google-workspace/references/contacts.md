@@ -32,7 +32,6 @@ List contacts for the authenticated user.
 | sort_order | string | no | | `LAST_MODIFIED_ASCENDING`, `LAST_MODIFIED_DESCENDING`, `FIRST_NAME_ASCENDING`, or `LAST_NAME_ASCENDING` |
 | request_sync_token | boolean | no | false | Start a full sync; the last page ends with `Next sync token` |
 | sync_token | string | no | | List changes since that sync token; deleted contacts show `Deleted: yes` |
-| raw | boolean | no | false | Return the People API JSON with every person field instead of the text summary |
 
 Keep every argument unchanged when following `page_token`. `sort_order` is
 rejected when syncing. Sync tokens expire after seven days; an expired token
@@ -69,7 +68,7 @@ On `update`, each list field has a `*_mode` companion that controls how the list
 | notes | string | no | | Free-text notes. `""` clears them |
 | address | string | no | | Street address; replaces existing addresses. `""` clears them |
 | birthday | string | no | | `YYYY-MM-DD`, `MM-DD` (no year), or `clear`/`""` to remove |
-| person | object | no | | Raw People API person fields, as `get_contact(raw=true)` returns them. Each field given replaces that field whole; `[]` clears it. `resourceName`, `etag` and `metadata` are ignored. Can't overlap a named parameter. The result is then the raw person JSON |
+| person | object | no | | Writable People API person fields, in the shape `get_contact(raw=true)` returns. Read-only fields such as `photos` are rejected, as is `memberships` (use `manage_contact_group`); `resourceName`, `etag` and `metadata` are ignored. Each field given replaces that field whole; `[]` clears it. Can't overlap a named parameter. The result is then the raw person JSON |
 | phones_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
 | emails_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
 | organizations_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |

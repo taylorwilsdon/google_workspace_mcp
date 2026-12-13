@@ -44,13 +44,11 @@ WRITABLE_PERSON_FIELDS = frozenset(
     (
         "addresses,biographies,birthdays,calendarUrls,clientData,emailAddresses,"
         "events,externalIds,genders,imClients,interests,locales,locations,"
-        "memberships,miscKeywords,names,nicknames,occupations,organizations,"
-        "phoneNumbers,relations,sipAddresses,urls,userDefined"
+        "miscKeywords,names,nicknames,occupations,organizations,phoneNumbers,"
+        "relations,sipAddresses,urls,userDefined"
     ).split(",")
 )
 
-# Identity fields of a raw person. They are dropped from a raw write, so a
-# person read with raw=True can be edited and sent back as it is.
 _PERSON_IDENTITY_FIELDS = frozenset(("resourceName", "etag", "metadata"))
 
 
@@ -226,7 +224,6 @@ async def _list_contacts(
     sort_order: Optional[str],
     request_sync_token: bool,
     sync_token: Optional[str],
-    raw: bool = False,
 ) -> str:
     """List one page of contacts, ending the last sync page with a sync token."""
     if page_size < 1:
@@ -246,11 +243,8 @@ async def _list_contacts(
         params["pageToken"] = page_token
     if sort_order:
         params["sortOrder"] = sort_order
-    if raw:
-        params["personFields"] = ALL_PERSON_FIELDS
-    elif syncing:
-        params["personFields"] += ",metadata"
     if syncing:
+        params["personFields"] += ",metadata"
         params["requestSyncToken"] = True
     if sync_token:
         params["syncToken"] = sync_token
@@ -265,9 +259,6 @@ async def _list_contacts(
         raise
 
     connections = result.get("connections", [])
-    if raw:
-        keys = ("connections", "totalPeople", "nextPageToken", "nextSyncToken")
-        return _format_raw({k: result[k] for k in keys if k in result})
     if connections:
         total_people = result.get("totalPeople", len(connections))
         response = f"Contacts for {user_google_email} ({len(connections)} of {total_people}):\n\n"

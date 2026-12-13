@@ -457,7 +457,7 @@
           }
         ],
         "default": null,
-        "description": "People API person fields, as get_contact(raw=True) returns them, for any\nwritable field: names (with phonetic parts), events, externalIds, imClients, genders, locations and\nthe rest. Each field given replaces that field whole, e.g. {\"names\": [{\"givenName\": \"Dana\",\n\"phoneticGivenName\": \"DAH-na\"}]}; [] clears it. resourceName, etag and metadata are ignored. A field\ncan't also be set through a named parameter. When given, the result is the raw person JSON."
+        "description": "Writable People API person fields, in the shape get_contact(raw=True) returns:\nnames (with phonetic parts), events, externalIds, imClients, genders, locations and the rest.\nRead-only fields such as photos are rejected, as is memberships (use manage_contact_group);\nresourceName, etag and metadata are ignored. Each field given replaces that field whole, e.g.\n{\"names\": [{\"givenName\": \"Dana\", \"phoneticGivenName\": \"DAH-na\"}]}; [] clears it. A field can't also\nbe set through a named parameter. When given, the result is the raw person JSON."
       },
       "phones_mode": {
         "default": "merge",
