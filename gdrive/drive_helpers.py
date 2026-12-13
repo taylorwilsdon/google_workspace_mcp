@@ -36,9 +36,10 @@ from core.http_utils import (
 )
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
+    NotARegularFileError,
     UserInputError,
     local_file_access_enabled,
-    validate_file_path,
+    open_validated_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -1362,13 +1363,11 @@ async def _resolve_import_media(
                 f"file_path should be a local path or file:// URL, got: {file_path}"
             )
 
-        path_obj = validate_file_path(actual_path)
-        if not path_obj.exists():
-            raise FileNotFoundError(f"File not found: {actual_path}")
-        if not path_obj.is_file():
-            raise ValueError(f"Path is not a file: {actual_path}")
-
-        file_data = await asyncio.to_thread(path_obj.read_bytes)
+        try:
+            with open_validated_file(actual_path) as handle:
+                file_data = await asyncio.to_thread(handle.read)
+        except NotARegularFileError:
+            raise ValueError(f"Path is not a file: {actual_path}") from None
         logger.info(f"[{tool_name}] Read local file: {len(file_data)} bytes")
 
         # Re-detect from the real file extension when no explicit hint was given.
@@ -1581,6 +1580,14 @@ async def _list_shared_drives_impl(
     return "\n".join(parts)
 
 
+def _import_title(file_name: str) -> str:
+    """Drop a trailing file extension; keep other dots and any slashes."""
+    base, _, ext = file_name.rpartition(".")
+    if base and ext.isalnum() and not ext.isdigit():
+        return base
+    return file_name
+
+
 async def _import_with_conversion(
     service,
     *,
@@ -1649,7 +1656,7 @@ async def _import_with_conversion(
             raise ValueError(
                 f"Unsupported source_format: '{source_format}'. Supported: {supported}."
             )
-        doc_name = Path(file_name).stem if Path(file_name).suffix else file_name
+        doc_name = _import_title(file_name)
         # body.mimeType is the Google Apps target; the PUT carries the source type,
         # so Drive converts exactly as it does for an inline import.
         upload_url = await initiate_resumable_upload_session(
@@ -1684,7 +1691,7 @@ async def _import_with_conversion(
     )
 
     # Clean up file name (remove extension since it becomes a Google Apps file)
-    doc_name = Path(file_name).stem if Path(file_name).suffix else file_name
+    doc_name = _import_title(file_name)
 
     # Resolve folder
     resolved_folder_id = await resolve_folder_id(service, folder_id)
@@ -1737,3 +1744,16 @@ async def _import_with_conversion(
 
     logger.info(f"[{tool_name}] Success. Link: {link}")
     return confirmation
+
+
+def base64_block_for_file(path: Path, max_bytes: int) -> List[str]:
+    """The file as standard base64 result lines, or a note if over max_bytes."""
+    size = path.stat().st_size
+    if size > max_bytes:
+        return [
+            f"\n⚠️ Base64 content omitted: {size} bytes is over the "
+            f"{max_bytes}-byte inline limit (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, "
+            "or WORKSPACE_MCP_MAX_FILE_BYTES if lower)."
+        ]
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return [f"\n📦 Base64 content ({len(encoded)} chars, standard base64):", encoded]

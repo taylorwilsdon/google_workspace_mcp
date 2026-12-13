@@ -7,7 +7,6 @@ This module provides MCP tools for interacting with Google Chat API.
 import base64
 import logging
 import asyncio
-import re
 import ssl
 from typing import List, Optional
 
@@ -30,6 +29,7 @@ from gchat.chat_helpers import (
     _name_spaces,
     _none_if_blank,
     _none_if_null_sentinel,
+    _normalize_message_resource_name,
     _normalize_space_resource_name,
     _resolve_sender,
 )
@@ -72,6 +72,7 @@ async def list_spaces(
     page_size: int = 100,
     space_type: str = "all",  # "all", "room", "dm"
     space_id: Optional[str] = None,
+    page_token: Optional[str] = None,
 ) -> str:
     """
     Lists Google Chat spaces (rooms and direct messages) accessible to the user,
@@ -81,11 +82,15 @@ async def list_spaces(
         space_id: Space (spaces/X or a bare ID X) whose members to list instead
             of spaces, up to page_size: people, apps and groups with role and
             invite state.
+        page_token: Token for the next page of spaces, taken from a previous
+            response. Keep all other arguments unchanged. Not used with space_id.
 
     Returns:
         str: A formatted list of Google Chat spaces, or of the members of space_id.
+            When more spaces remain, a "Next page token" line is appended.
     """
     space_id = _none_if_blank(space_id)
+    page_token = _none_if_blank(page_token)
     if space_id is not None:
         space_id = _normalize_space_resource_name(space_id)
         logger.info(f"[list_spaces] Members of {space_id}")
@@ -105,13 +110,23 @@ async def list_spaces(
     request_params = {"pageSize": page_size}
     if filter_param:
         request_params["filter"] = filter_param
+    if page_token:
+        request_params["pageToken"] = page_token
 
     response = await asyncio.to_thread(
         chat_service.spaces().list(**request_params).execute
     )
 
     spaces = response.get("spaces", [])
+    next_page_token = response.get("nextPageToken")
     if not spaces:
+        if next_page_token:
+            return (
+                f"No Chat spaces on this page for type '{space_type}', "
+                f"and more pages remain.\nNext page token: {next_page_token}"
+            )
+        if page_token:
+            return f"No more Chat spaces for type '{space_type}'."
         return f"No Chat spaces found for type '{space_type}'."
 
     space_labels = await _name_spaces(
@@ -124,6 +139,8 @@ async def list_spaces(
         space_type_actual = space.get("spaceType", "UNKNOWN")
         output.append(f"- {space_name} (ID: {space_id}, Type: {space_type_actual})")
 
+    if next_page_token:
+        output.append(f"Next page token: {next_page_token}")
     return "\n".join(output)
 
 
@@ -138,7 +155,11 @@ async def list_spaces(
 )
 @require_multiple_services(
     [
-        {"service_type": "chat", "scopes": "chat_read", "param_name": "chat_service"},
+        {
+            "service_type": "chat",
+            "scopes": ["chat_read", "chat_spaces_readonly"],
+            "param_name": "chat_service",
+        },
         {
             "service_type": "people",
             "scopes": "contacts_read",
@@ -322,13 +343,8 @@ async def send_message(
                 "message_name cannot be combined with thread_name or thread_key: "
                 "editing a message cannot move it to another thread."
             )
-        message_match = re.fullmatch(r"spaces/([^/]+)/messages/[^/]+", message_name)
-        if message_match is None:
-            raise UserInputError(
-                f"Invalid message_name '{message_name}'. "
-                "Expected the full resource name, e.g. spaces/X/messages/Y."
-            )
-        if f"spaces/{message_match.group(1)}" != space_id:
+        message_name = _normalize_message_resource_name(message_name, "message_name")
+        if message_name.split("/messages/", 1)[0] != space_id:
             raise UserInputError(
                 f"message_name '{message_name}' does not belong to space '{space_id}'. "
                 "Expected the full resource name, e.g. spaces/X/messages/Y."
@@ -392,7 +408,11 @@ async def send_message(
 )
 @require_multiple_services(
     [
-        {"service_type": "chat", "scopes": "chat_read", "param_name": "chat_service"},
+        {
+            "service_type": "chat",
+            "scopes": ["chat_read", "chat_spaces_readonly"],
+            "param_name": "chat_service",
+        },
         {
             "service_type": "people",
             "scopes": "contacts_read",
@@ -634,6 +654,7 @@ async def create_reaction(
     Returns:
         str: Confirmation message.
     """
+    message_id = _normalize_message_resource_name(message_id)
     logger.info(f"[create_reaction] Message: '{message_id}', Emoji: '{emoji_unicode}'")
 
     reaction = await asyncio.to_thread(
@@ -681,6 +702,7 @@ async def download_chat_attachment(
     Returns:
         str: Attachment metadata with either a local file path or download URL.
     """
+    message_id = _normalize_message_resource_name(message_id)
     logger.info(
         f"[download_chat_attachment] Message: '{message_id}', Index: {attachment_index}"
     )
