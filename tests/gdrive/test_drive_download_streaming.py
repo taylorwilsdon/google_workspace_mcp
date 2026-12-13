@@ -7,21 +7,24 @@ cleaned up, and nothing base64-encodes the payload on the way to storage.
 """
 
 import asyncio
+import base64
 import io
 import os
 import time
 from pathlib import Path
 from threading import Event
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fastmcp.tools import ToolResult
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 
 import core.attachment_storage as attachment_storage
 from core.attachment_storage import AttachmentStorage
 from core.server import serve_attachment
-from gdrive.drive_tools import _download_file_to_temp, get_drive_file_download_url
+from gdrive.drive_helpers import _download_file_to_temp
+from gdrive.drive_tools import get_drive_file_download_url
 
 
 def _unwrap(tool):
@@ -61,7 +64,7 @@ class _FakeDownloader:
 def _patch_downloader(content_bytes):
     _FakeDownloader.data = content_bytes
     _FakeDownloader.handles = []
-    return patch("gdrive.drive_tools.MediaIoBaseDownload", _FakeDownloader)
+    return patch("gdrive.drive_helpers.MediaIoBaseDownload", _FakeDownloader)
 
 
 @pytest.fixture
@@ -114,7 +117,7 @@ async def test_download_to_temp_removes_temp_file_on_failure():
         def next_chunk(self):
             raise RuntimeError("network died")
 
-    with patch("gdrive.drive_tools.MediaIoBaseDownload", _Boom):
+    with patch("gdrive.drive_helpers.MediaIoBaseDownload", _Boom):
         _FakeDownloader.handles = []
         with pytest.raises(RuntimeError):
             await _download_file_to_temp(mock_service, "file123")
@@ -143,6 +146,29 @@ async def test_download_url_moves_payload_into_storage(mock_resolve, storage):
     assert "11 bytes" in result
     # The temp file was moved, not copied, so nothing is left behind.
     assert not Path(_FakeDownloader.handles[0].name).exists()
+
+
+@pytest.mark.asyncio
+async def test_download_url_save_failure_marks_span_as_degraded(
+    mock_resolve, storage, monkeypatch
+):
+    error = OSError(30, "Read-only file system")
+    monkeypatch.setattr(storage, "save_attachment_from_path", Mock(side_effect=error))
+    record = Mock()
+    monkeypatch.setattr("gdrive.drive_tools.record_degraded_failure", record)
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=Mock(),
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+    assert result.startswith("Error: Failed to save file for download.")
+    record.assert_called_once_with(error)
 
 
 @pytest.mark.asyncio
@@ -214,7 +240,40 @@ async def test_worker_save_survives_concurrent_attachment_route_sweep(
 
 
 @pytest.mark.asyncio
-async def test_download_url_stateless_mode_previews_and_cleans_up(mock_resolve):
+async def test_download_url_stateless_mode_returns_whole_file_and_cleans_up(
+    mock_resolve, monkeypatch
+):
+    monkeypatch.delenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", raising=False)
+    monkeypatch.delenv("WORKSPACE_MCP_MAX_FILE_BYTES", raising=False)
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+    payload = bytes(range(256)) * 2  # 512 bytes, binary-safe
+
+    with (
+        _patch_downloader(payload),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=True),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+    assert isinstance(result, ToolResult)
+    text, resource = result.content
+    assert "512 bytes" in text.text
+    assert resource.type == "resource"
+    assert resource.resource.mime_type == "video/mp4"
+    assert base64.b64decode(resource.resource.blob) == payload
+    assert result.structured_content == {"result": text.text}
+    assert not Path(_FakeDownloader.handles[0].name).exists()
+
+
+@pytest.mark.asyncio
+async def test_download_url_stateless_mode_refuses_oversize_and_cleans_up(
+    mock_resolve, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", "100")
     mock_service = Mock()
     mock_service.files().get_media.return_value = "req"
 
@@ -228,6 +287,225 @@ async def test_download_url_stateless_mode_previews_and_cleans_up(mock_resolve):
             file_id="file123",
         )
 
-    assert "Stateless mode" in result
+    assert isinstance(result, str)
     assert "500 bytes" in result
+    assert "exceeds the inline limit" in result
     assert not Path(_FakeDownloader.handles[0].name).exists()
+
+
+@pytest.mark.asyncio
+async def test_download_url_stateless_mode_refuses_declared_oversize_before_download(
+    mock_resolve, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", "100")
+    mock_resolve.return_value[1]["size"] = "500"
+    mock_service = Mock()
+
+    with (
+        _patch_downloader(b"x" * 500),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=True),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+    assert "500 bytes" in result
+    assert "exceeds the inline limit of 100 bytes" in result
+    assert _FakeDownloader.handles == []
+    mock_service.files().get_media.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_url_stateless_mode_zero_limit_skips_download(
+    mock_resolve, monkeypatch
+):
+    """A zero limit disables inlining, even for an empty file."""
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", "0")
+    mock_service = Mock()
+
+    with (
+        _patch_downloader(b""),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=True),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+    assert isinstance(result, str)
+    assert "inline returns are disabled" in result
+    assert _FakeDownloader.handles == []
+    mock_service.files().get_media.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_url_stateless_mode_ignores_declared_size_of_exports(
+    mock_resolve, monkeypatch
+):
+    """A Workspace file's declared size is its storage size, not its export's."""
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", "100")
+    mock_resolve.return_value = (
+        "doc123",
+        {
+            "name": "Notes",
+            "mimeType": "application/vnd.google-apps.document",
+            "webViewLink": "https://docs.google.com/document/d/doc123",
+            "size": "500",
+        },
+    )
+    mock_service = Mock()
+    mock_service.files().export_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"%PDF-1.7"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=True),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="doc123",
+        )
+
+    text, resource = result.content
+    assert "exported to application/pdf" in text.text
+    assert resource.resource.uri == "gdrive://doc123/Notes.pdf"
+    assert base64.b64decode(resource.resource.blob) == b"%PDF-1.7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
+async def test_download_url_return_base64_includes_standard_base64(
+    mock_resolve: Mock, storage: AttachmentStorage, transport: str
+) -> None:
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+    payload = b"\xfb\xff video-bytes"
+
+    with (
+        _patch_downloader(payload),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.get_transport_mode", return_value=transport),
+        patch(
+            "gdrive.drive_tools.get_attachment_url",
+            return_value="http://localhost:8000/attachments/x",
+        ),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+            return_base64=True,
+        )
+
+    encoded = base64.b64encode(payload).decode("ascii")
+    assert "standard base64" in result
+    assert result.rstrip().endswith(encoded)
+    assert base64.b64decode(result.rstrip().splitlines()[-1]) == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, inlined", [("11", True), ("10", False)])
+async def test_download_url_return_base64_respects_inline_limit(
+    mock_resolve: Mock,
+    storage: AttachmentStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+    inlined: bool,
+) -> None:
+    monkeypatch.setenv("WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES", limit)
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.get_transport_mode", return_value="stdio"),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+            return_base64=True,
+        )
+
+    assert "Saved to:" in result
+    assert ("standard base64" in result) is inlined
+    assert (
+        "Base64 content omitted: 11 bytes is over the 10-byte" in result
+    ) is not inlined
+
+
+@pytest.mark.asyncio
+async def test_download_url_omits_base64_by_default(
+    mock_resolve: Mock, storage: AttachmentStorage
+) -> None:
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.get_transport_mode", return_value="stdio"),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+    assert "standard base64" not in result
+
+
+@pytest.mark.asyncio
+async def test_download_url_return_base64_removes_temp_file_on_cancel(
+    mock_resolve: Mock, storage: AttachmentStorage, tmp_path: Path
+) -> None:
+    downloaded = tmp_path / "download.bin"
+    downloaded.write_bytes(b"video-bytes")
+
+    with (
+        patch(
+            "gdrive.drive_tools._download_file_to_temp",
+            new=AsyncMock(return_value=downloaded),
+        ),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=False),
+        patch(
+            "gdrive.drive_tools.base64_block_for_file",
+            side_effect=asyncio.CancelledError,
+        ),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await _unwrap(get_drive_file_download_url)(
+                service=Mock(),
+                user_google_email="user@example.com",
+                file_id="file123",
+                return_base64=True,
+            )
+
+    assert not downloaded.exists()
+
+
+@pytest.mark.asyncio
+async def test_download_url_return_base64_skipped_in_stateless_mode(
+    mock_resolve: Mock,
+) -> None:
+    mock_service = Mock()
+    mock_service.files().get_media.return_value = "req"
+
+    with (
+        _patch_downloader(b"video-bytes"),
+        patch("gdrive.drive_tools.is_stateless_mode", return_value=True),
+    ):
+        result = await _unwrap(get_drive_file_download_url)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+            return_base64=True,
+        )
+
+    text, resource = result.content
+    assert "standard base64" not in text.text
+    assert base64.b64decode(resource.resource.blob) == b"video-bytes"

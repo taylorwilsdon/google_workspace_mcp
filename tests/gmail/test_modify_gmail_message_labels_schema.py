@@ -12,7 +12,7 @@ def _assert_label_id_list_schema(field_schema):
     assert field_schema["type"] == "array"
     assert field_schema["items"] == {"type": "string"}
     assert "anyOf" not in field_schema
-    assert field_schema["default"] is None
+    assert "default" not in field_schema
 
 
 @pytest.mark.asyncio

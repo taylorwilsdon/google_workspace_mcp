@@ -6,7 +6,9 @@ to simplify the implementation of document editing tools.
 """
 
 import logging
+from datetime import datetime, timezone as dt_timezone
 from typing import Dict, Any, Optional, List
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,11 @@ VALID_SUGGESTIONS_VIEW_MODES = (
     "SUGGESTIONS_INLINE",
     "PREVIEW_SUGGESTIONS_ACCEPTED",
     "PREVIEW_WITHOUT_SUGGESTIONS",
+)
+
+VALID_WRITE_MODES = (
+    "EDIT",
+    "SUGGEST",
 )
 
 VALID_TEXT_BASELINE_OFFSETS = (
@@ -115,6 +122,42 @@ def validate_suggestions_view_mode(suggestions_view_mode: str) -> Optional[str]:
     return (
         "Error: suggestions_view_mode must be one of "
         f"{', '.join(VALID_SUGGESTIONS_VIEW_MODES)}, got '{suggestions_view_mode}'"
+    )
+
+
+def validate_write_mode(write_mode: str) -> Optional[str]:
+    """Return an error message when write_mode is invalid."""
+    if write_mode in VALID_WRITE_MODES:
+        return None
+
+    return (
+        "Error: write_mode must be one of "
+        f"{', '.join(VALID_WRITE_MODES)}, got '{write_mode}'"
+    )
+
+
+def build_batch_update_body(
+    requests: List[Dict[str, Any]], write_mode: str = "EDIT"
+) -> Dict[str, Any]:
+    """Build a documents.batchUpdate body; SUGGEST records requests as suggestions."""
+    body: Dict[str, Any] = {"requests": requests}
+    if write_mode == "SUGGEST":
+        body["writeControl"] = {"writeMode": "SUGGEST"}
+    return body
+
+
+def suggestion_save_error(result: Dict[str, Any], write_mode: str) -> Optional[str]:
+    """Return an error when Docs reports a SUGGEST batch failed to save."""
+    if write_mode != "SUGGEST":
+        return None
+    if result.get("commentUpdateState") != "ALL_FAILED_UNKNOWN_REASON":
+        return None
+
+    return (
+        "Google Docs did not save these changes as suggestions "
+        "(commentUpdateState=ALL_FAILED_UNKNOWN_REASON). The document may have "
+        "been edited directly; check its version history before retrying, since "
+        "retrying could duplicate the change."
     )
 
 
@@ -1283,6 +1326,115 @@ def create_insert_image_request(
     return request
 
 
+def create_insert_person_request(
+    index: Optional[int],
+    email: str,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Create an insertPerson request that adds a person smart chip for ``email``."""
+    return {
+        "insertPerson": {
+            "personProperties": {"email": email},
+            **_build_location(
+                index=index,
+                tab_id=tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            ),
+        }
+    }
+
+
+def create_dropdown_definition_request(
+    title: str,
+    options: list[dict[str, Any]],
+    dropdown_definition_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a tab-scoped native dropdown definition without modifying document text."""
+    choices = []
+    for option in options:
+        choice = {"displayValue": option["display_value"]}
+        if option.get("option_id") is not None:
+            choice["optionId"] = option["option_id"]
+        style = {}
+        for source, target in (
+            ("text_color", "foregroundColor"),
+            ("background_color", "backgroundColor"),
+        ):
+            if option.get(source) is not None:
+                style[target] = _build_optional_color(option[source], source)
+        if style:
+            choice["textStyle"] = style
+        choices.append(choice)
+    definition = {"dropdownDefinitionProperties": {"title": title, "options": choices}}
+    if dropdown_definition_id is not None:
+        definition["dropdownDefinitionId"] = dropdown_definition_id
+    request = {"dropdownDefinition": definition}
+    if tab_id is not None:
+        request["tabId"] = tab_id
+    return {"createDropdownDefinition": request}
+
+
+def create_insert_dropdown_request(
+    index: Optional[int],
+    dropdown_definition_id: str,
+    selected_option_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Insert a native chip referencing a definition in the same tab."""
+    request = {
+        "dropdownDefinitionId": dropdown_definition_id,
+        **_build_location(index, tab_id, segment_id, end_of_segment),
+    }
+    if selected_option_id is not None:
+        request["selectedOptionId"] = selected_option_id
+    return {"insertDropdown": request}
+
+
+def create_insert_date_request(
+    index: Optional[int],
+    date: str,
+    date_format: Optional[str] = None,
+    time_format: Optional[str] = None,
+    timezone: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Create an insertDate request; a date-only value is sent as noon in ``timezone`` or UTC."""
+    moment = datetime.fromisoformat(date.replace("Z", "+00:00"))
+    if "T" not in date:
+        moment = moment.replace(
+            hour=12, tzinfo=ZoneInfo(timezone) if timezone else dt_timezone.utc
+        )
+    props: Dict[str, Any] = {
+        "timestamp": moment.astimezone(dt_timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "dateFormat": date_format or "DATE_FORMAT_MONTH_DAY_YEAR_ABBREVIATED",
+    }
+    if time_format:
+        props["timeFormat"] = time_format
+    if timezone:
+        props["timeZoneId"] = timezone
+    return {
+        "insertDate": {
+            "dateElementProperties": props,
+            **_build_location(
+                index=index,
+                tab_id=tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            ),
+        }
+    }
+
+
 def create_bullet_list_request(
     start_index: int,
     end_index: int,
@@ -1467,6 +1619,7 @@ def create_insert_section_break_request(
     index: Optional[int] = None,
     section_type: str = "NEXT_PAGE",
     end_of_segment: bool = False,
+    tab_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create an insertSectionBreak request."""
     section_type_upper = section_type.upper()
@@ -1476,7 +1629,7 @@ def create_insert_section_break_request(
         )
     request = {"insertSectionBreak": {"sectionType": section_type_upper}}
     request["insertSectionBreak"].update(
-        _build_location(index=index, end_of_segment=end_of_segment)
+        _build_location(index=index, tab_id=tab_id, end_of_segment=end_of_segment)
     )
     return request
 
@@ -1889,6 +2042,10 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "update_section_style": ["start_index", "end_index"],
         "create_header_footer": ["section_type"],
         "insert_image": ["image_uri"],
+        "insert_person": ["email"],
+        "create_dropdown_definition": ["title", "options"],
+        "insert_dropdown": ["dropdown_definition_id"],
+        "insert_date": ["date"],
         "insert_doc_tab": ["title", "index"],
         "delete_doc_tab": ["tab_id"],
         "update_doc_tab": ["tab_id", "title"],
@@ -1928,30 +2085,117 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "insert_page_break",
         "insert_section_break",
         "insert_image",
+        "insert_person",
+        "insert_date",
+        "insert_dropdown",
     }:
-        end_of_segment = operation.get("end_of_segment", False)
-        if end_of_segment and "index" in operation:
+        provided = sum(
+            [operation.get("index") is not None, bool(operation.get("end_of_segment"))]
+            + [
+                operation.get(field) is not None
+                for field in ("after_heading", "before_heading", "anchor_text")
+            ]
+        )
+        if provided != 1:
             return (
                 False,
-                "Cannot specify both 'index' and 'end_of_segment=true'. Use one or the other.",
-            )
-        if (
-            not end_of_segment
-            and "index" not in operation
-            and op_type != "insert_image"
-        ):
-            return (
-                False,
-                "Missing required field: index (or set end_of_segment=true to append)",
-            )
-        if (
-            op_type == "insert_image"
-            and not end_of_segment
-            and "index" not in operation
-        ):
-            return (
-                False,
-                "Missing required field: index (or set end_of_segment=true to append)",
+                "Provide exactly one of 'index', 'end_of_segment=true', "
+                "'after_heading', 'before_heading' or 'anchor_text'.",
             )
 
     return True, ""
+
+
+# Unicode OBJECT REPLACEMENT CHARACTER. Stands in for a paragraph element that
+# occupies a document index but carries no text (inline object, page break,
+# horizontal rule, footnote reference, ...), so extracted text keeps the same
+# length as the document range it came from.
+OBJECT_PLACEHOLDER = "\ufffc"
+
+TAB_HEADER_FORMAT = "\n--- TAB: {tab_name} (ID: {tab_id}) ---\n"
+
+
+def utf16_length(text: str) -> int:
+    """Number of Google Docs index units in Unicode text (two for non-BMP characters)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _paragraph_element_text(element: Dict[str, Any]) -> str:
+    """Text a single paragraph element contributes to index-aligned output.
+
+    A textRun contributes its content verbatim; convert Python search offsets
+    with utf16_length(text[:offset]) before constructing a Docs range. Every
+    other element type is matched by its own index span rather than by name: the Docs API can add
+    element types, and a type this code has not heard of still occupies indices,
+    so deriving the width from startIndex/endIndex keeps alignment correct
+    without a list to maintain.
+    """
+    text_run = element.get("textRun", {})
+    if text_run and "content" in text_run:
+        return text_run["content"]
+
+    span = element.get("endIndex", 0) - element.get("startIndex", 0)
+    return OBJECT_PLACEHOLDER * max(span, 0)
+
+
+def extract_text_from_elements(
+    elements: List[Dict[str, Any]],
+    tab_name: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    depth: int = 0,
+) -> str:
+    """Extract text from Google Docs structural elements, keeping indices aligned.
+
+    Empty paragraphs are preserved: a paragraph whose only content is a newline
+    still occupies an index, so dropping it shifts every subsequent offset and
+    silently corrupts any index computed by searching the result.
+
+    Search offsets are Python code points: use utf16_length(text[:offset])
+    to convert them to Docs UTF-16 units before adding the range start index.
+    A tab header, when requested, must be excluded from that conversion.
+
+    Table cell text is included but is not index-aligned; the table, row and cell
+    structure itself occupies indices that are not represented here.
+    """
+    if depth > 5:
+        return ""
+
+    text_lines = []
+    if tab_name:
+        text_lines.append(TAB_HEADER_FORMAT.format(tab_name=tab_name, tab_id=tab_id))
+
+    for element in elements:
+        if "paragraph" in element:
+            para_elements = element.get("paragraph", {}).get("elements", [])
+            text_lines.append(
+                "".join(_paragraph_element_text(pe) for pe in para_elements)
+            )
+        elif "table" in element:
+            for row in element.get("table", {}).get("tableRows", []):
+                for cell in row.get("tableCells", []):
+                    text_lines.append(
+                        extract_text_from_elements(
+                            cell.get("content", []), depth=depth + 1
+                        )
+                    )
+
+    return "".join(text_lines)
+
+
+def process_tab_hierarchy(tab: Dict[str, Any], level: int = 0) -> str:
+    """Extract text from a tab and its nested child tabs, depth-first."""
+    tab_text = ""
+
+    if "documentTab" in tab:
+        props = tab.get("tabProperties", {})
+        tab_title = props.get("title", "Untitled Tab")
+        tab_id = props.get("tabId", "Unknown ID")
+        if level > 0:
+            tab_title = "    " * level + f"{tab_title}"
+        tab_body = tab.get("documentTab", {}).get("body", {}).get("content", [])
+        tab_text += extract_text_from_elements(tab_body, tab_title, tab_id)
+
+    for child_tab in tab.get("childTabs", []):
+        tab_text += process_tab_hierarchy(child_tab, level + 1)
+
+    return tab_text

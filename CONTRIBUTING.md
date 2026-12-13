@@ -13,8 +13,11 @@ Thanks for your interest in contributing! This guide covers what you need to kno
 uv sync --extra test
 
 # Run the linter and formatter
-uvx ruff check
-uvx ruff format
+# `uv run` uses the pinned ruff from pyproject.toml, which is the version CI
+# runs. A bare `uvx ruff` floats to the latest release instead, and ruff 0.16
+# expands the default rule set -- you would see thousands of errors CI does not.
+uv run ruff check
+uv run ruff format
 
 # Run tests
 uv run pytest
@@ -28,7 +31,7 @@ Every PR must pass these automated checks before review:
 - **Pytest** - the full test suite must pass
 - **Maintainer edits enabled** - fork PRs must have "Allow edits from maintainers" checked
 
-Run `uvx ruff check && uvx ruff format --check && uv run pytest` locally before pushing. If CI fails, your PR will not be reviewed.
+Run `uv run ruff check && uv run ruff format --check && uv run pytest` locally before pushing. If CI fails, your PR will not be reviewed.
 
 ## Code Organization
 
@@ -42,10 +45,13 @@ gmail/
 
 **Keep tool files thin.** A `*_tools.py` file should contain tool function signatures, docstrings, and a call into the corresponding `*_helpers.py`. Helper functions, API interaction logic, response formatting, and anything reusable belongs in the helpers module. PRs that drop utility functions into tool files will be asked to refactor before merge. This is the single most common reason PRs need revision.
 
+**Tool descriptions come from docstrings.** Everything above a tool docstring's first `Args:`, `Returns:`, `Raises:` or `Examples:` section (or a Google-style alias such as `Parameters:`, `Yields:` or `Example:`) is published verbatim as its description, including headed blocks such as `Important:` or `Actions:`. `Args:` entries become parameter descriptions; nothing below them is published. Put what the model needs above `Args:` and keep it short, since every published word is sent with the tool list.
+
 ## Pull Request Guidelines
 
 - Keep changes focused. One bug fix or one improvement per PR.
 - Include tests for new behavior. Look at the existing `tests/` directory for patterns.
+- Adding, renaming, or removing a tool or parameter means updating the bundled skill in the same PR: a routing row in `skills/managing-google-workspace/SKILL.md` and the parameter table in its `references/` file. `tests/test_skill_sync.py` fails until they match.
 - Follow PEP 8. Imports go at the top of the file in the standard order (stdlib, third-party, local), never nested inside functions or classes.
 - Don't introduce new dependencies without discussion in an issue first.
 - Enable "Allow edits from maintainers" on your PR (required by CI for forks).
