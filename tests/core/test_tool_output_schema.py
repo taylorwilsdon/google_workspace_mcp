@@ -35,6 +35,14 @@ def probe_server() -> SecureFastMCP:
 
     app.tool(direct)
 
+    @app.tool("named")
+    def named_fn() -> str:
+        return "named"
+
+    @app.tool(description="Described.")
+    def described() -> str:
+        return "described"
+
     @app.tool()
     def structured() -> dict:
         return {"count": 2}
@@ -53,7 +61,7 @@ async def test_text_tools_publish_no_output_schema():
     async with Client(probe_server()) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
 
-    for name in ("bare", "called", "direct", "structured"):
+    for name in ("bare", "called", "direct", "named", "described", "structured"):
         assert tools[name].output_schema is None, name
     assert tools["declared"].output_schema is not None
 
