@@ -63,7 +63,6 @@ from auth.scopes import (
     has_required_scopes,
 )
 from gmail.gmail_helpers import (
-    search_gmail_threads_page,
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
     GMAIL_METADATA_HEADERS,
     PRIORITY_DESCRIPTION,
@@ -114,6 +113,7 @@ from gmail.gmail_helpers import (
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
     read_gmail_message_page,
+    search_gmail_threads_page,
     send_message_once,
     thread_message_status,
     update_gmail_filter,
@@ -1791,12 +1791,10 @@ async def search_gmail_messages(
             text (Snippet) per result. Costs one metadata get per result, grouped into
             HTTP batches of up to 10, plus retries for transient failures.
             Defaults to False (output unchanged from prior versions).
-        group_by_thread (bool): If True, search conversations (users.threads.list)
-            instead of messages: one result per thread with its Thread ID, snippet and
-            link. With include_headers=True, each thread also reports its message
-            count, subject, last sender, last date, last message ID and labels (one
-            metadata read per thread). page_size and page_token then count threads.
-            Defaults to False.
+        group_by_thread (bool): If True, return one result per conversation (Thread ID,
+            snippet, link); page_size and page_token then count threads. With
+            include_headers, also its message count, subject, last sender, date and
+            message ID (drafts and trash skipped) and labels. Defaults to False.
 
     Returns:
         str: LLM-friendly structured results with Message IDs, Thread IDs, and clickable Gmail web interface URLs for each found message.

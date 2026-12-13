@@ -2439,39 +2439,49 @@ async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
         raise
 
 
-THREAD_SEARCH_HEADERS = ("Subject", "From", "Date")
+_THREAD_SEARCH_HEADERS = ["Subject", "From", "Date"]
+_UNDELIVERED_LABELS = frozenset({"DRAFT", "TRASH"})
 
 
-def _thread_message_headers(message: Mapping[str, Any]) -> Dict[str, str]:
-    """Return the first Subject, From and Date headers of a thread message."""
-    wanted = {name.lower(): name for name in THREAD_SEARCH_HEADERS}
-    found: Dict[str, str] = {}
-    for header in (message.get("payload") or {}).get("headers") or []:
-        name = wanted.get((header.get("name") or "").lower())
-        if name and name not in found:
-            found[name] = header.get("value", "")
-    return found
+def _thread_summary_lines(messages: List[Dict[str, Any]]) -> List[str]:
+    """Summarise a thread from its sent and received messages."""
+    delivered = [
+        msg
+        for msg in messages
+        if not _UNDELIVERED_LABELS.intersection(msg.get("labelIds") or ())
+    ] or messages
+    first = _extract_headers(delivered[0].get("payload") or {}, _THREAD_SEARCH_HEADERS)
+    last = _extract_headers(delivered[-1].get("payload") or {}, _THREAD_SEARCH_HEADERS)
+    labels = sorted({label for msg in messages for label in msg.get("labelIds") or ()})
+    lines = [
+        f"     Messages: {len(delivered)}",
+        f"     Subject: {first.get('Subject', '(no subject)')}",
+        f"     Last From: {last.get('From', 'unknown')}",
+        f"     Last Date: {last.get('Date', 'unknown')}",
+        f"     Last Message ID: {delivered[-1].get('id')}",
+    ]
+    if labels:
+        lines.append(f"     Labels: {', '.join(labels)}")
+    return lines
 
 
 async def search_gmail_threads_page(
-    service,
+    service: Any,
     query: str,
     page_size: int,
     page_token: Optional[str],
     include_headers: bool,
     user_google_email: Optional[str],
 ) -> str:
-    """Search Gmail conversations (users.threads.list) and format one page.
-
-    With include_headers, each thread is read once in metadata format to add
-    its message count, subject, last sender, last date and labels.
-    """
+    """Search Gmail conversations (users.threads.list) and format one page."""
     params: Dict[str, Any] = {"userId": "me", "q": query, "maxResults": page_size}
     if page_token:
         params["pageToken"] = page_token
-    response = await asyncio.to_thread(service.users().threads().list(**params).execute)
-    threads = (response or {}).get("threads") or []
-    next_page_token = (response or {}).get("nextPageToken")
+    response = (
+        await asyncio.to_thread(service.users().threads().list(**params).execute) or {}
+    )
+    threads = response.get("threads") or []
+    next_page_token = response.get("nextPageToken")
     if not threads:
         lines = [f"No threads found for query: '{query}'"]
         if next_page_token:
@@ -2479,48 +2489,38 @@ async def search_gmail_threads_page(
         return "\n".join(lines)
 
     lines = [f"Found {len(threads)} threads matching '{query}':", "", "THREADS:"]
+    throttled = False
     for index, thread in enumerate(threads, 1):
-        thread_id = thread.get("id") or "unknown"
+        thread_id = thread["id"]
         lines.append(f"  {index}. Thread ID: {thread_id}")
-        if include_headers and thread_id != "unknown":
-            _, detail, error = await _fetch_with_retry(
-                lambda thread_id=thread_id: (
-                    service.users()
-                    .threads()
-                    .get(
-                        userId="me",
-                        id=thread_id,
-                        format="metadata",
-                        metadataHeaders=list(THREAD_SEARCH_HEADERS),
-                    )
-                ),
-                thread_id,
-                "thread",
-                "search_gmail_messages",
-            )
-            messages = (detail or {}).get("messages") or []
-            if error is not None or not messages:
-                lines.append("     Headers: unavailable (metadata fetch failed)")
-            else:
-                first = _thread_message_headers(messages[0])
-                last = _thread_message_headers(messages[-1])
-                labels = sorted(
-                    {label for msg in messages for label in msg.get("labelIds") or []}
+        if include_headers:
+            messages: List[Dict[str, Any]] = []
+            if not throttled:
+                _, detail, error = await _fetch_with_retry(
+                    lambda: (
+                        service.users()
+                        .threads()
+                        .get(
+                            userId="me",
+                            id=thread_id,
+                            format="metadata",
+                            metadataHeaders=_THREAD_SEARCH_HEADERS,
+                        )
+                    ),
+                    thread_id,
+                    "thread",
+                    "search_gmail_messages",
                 )
-                lines.append(f"     Messages: {len(messages)}")
-                lines.append(f"     Subject: {first.get('Subject', '(no subject)')}")
-                lines.append(f"     Last From: {last.get('From', 'unknown')}")
-                lines.append(f"     Last Date: {last.get('Date', 'unknown')}")
-                lines.append(f"     Last Message ID: {messages[-1].get('id')}")
-                if labels:
-                    lines.append(f"     Labels: {', '.join(labels)}")
-        if thread.get("snippet"):
-            lines.append(f"     Snippet: {html.unescape(thread['snippet'])}")
-        if thread_id != "unknown":
-            url = _generate_gmail_web_url(
-                thread_id, user_google_email=user_google_email
-            )
-            lines.append(f"     Thread Link: {url}")
+                messages = (detail or {}).get("messages") or []
+                throttled = _is_retryable_error(error)
+            if messages:
+                lines.extend(_thread_summary_lines(messages))
+            else:
+                lines.append("     Headers: unavailable (metadata fetch failed)")
+        if snippet := _clean_gmail_snippet(thread.get("snippet")):
+            lines.append(f"     Snippet: {snippet}")
+        url = _generate_gmail_web_url(thread_id, user_google_email=user_google_email)
+        lines.append(f"     Thread Link: {url}")
         lines.append("")
     if next_page_token:
         lines.append(f"Next page token: {next_page_token}")
