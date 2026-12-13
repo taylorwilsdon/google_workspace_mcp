@@ -1,8 +1,4 @@
-"""A1 ranges written end-first describe the same cells as start-first ones.
-
-Google Sheets reads "C5:A1" as "A1:C5". A GridRange whose start index is past
-its end index is refused by the API, so _parse_a1_range orders the bounds.
-"""
+"""Tests for _parse_a1_range with A1 ranges written end-first."""
 
 from gsheets.sheets_helpers import _parse_a1_range
 

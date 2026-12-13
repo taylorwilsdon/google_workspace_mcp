@@ -230,7 +230,6 @@ def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
     start_col, start_row = _parse_a1_part(start)
     end_col, end_row = _parse_a1_part(end)
 
-    # Sheets reads "C5:A1" as "A1:C5", but a GridRange must start before it ends.
     if start_row is not None and end_row is not None and start_row > end_row:
         start_row, end_row = end_row, start_row
     if start_col is not None and end_col is not None and start_col > end_col:
