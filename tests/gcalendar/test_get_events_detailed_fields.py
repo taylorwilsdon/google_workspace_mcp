@@ -14,6 +14,8 @@ fails here.
 
 import os
 import sys
+from collections.abc import Awaitable, Callable
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -96,6 +98,8 @@ async def _single_basic(item):
         detailed=False,
     )
 
+
+DetailReader = Callable[[dict[str, Any]], Awaitable[str]]
 
 # Every test runs through both formatters. Their disagreement was the bug.
 both_branches = pytest.mark.parametrize(
@@ -239,6 +243,150 @@ async def test_default_event_type_and_confirmed_status_are_omitted(detail):
     assert "Event Type:" not in result
     assert "Status:" not in result
     assert "Recurring Event ID:" not in result
+
+
+PRIVATE_EVENT_WITH_REMINDER = {
+    **ORDINARY_MEETING,
+    "reminders": {
+        "useDefault": False,
+        "overrides": [{"method": "popup", "minutes": 6600}],
+    },
+    "visibility": "private",
+    "transparency": "transparent",
+}
+
+
+@pytest.mark.asyncio
+@both_branches
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Reminders: popup 6600 min before",
+        "Visibility: private",
+        "Transparency: transparent",
+    ],
+)
+async def test_detailed_output_emits_reminders_visibility_transparency(detail, line):
+    """manage_event sets these three, so get_events must be able to confirm them."""
+    assert line in await detail(PRIVATE_EVENT_WITH_REMINDER)
+
+
+@pytest.mark.asyncio
+@both_branches
+@pytest.mark.parametrize(
+    ("reminders", "expected"),
+    [
+        ({"useDefault": False}, "none"),
+        ({"useDefault": False, "overrides": []}, "none"),
+        (
+            {
+                "useDefault": False,
+                "overrides": [
+                    {"method": "popup", "minutes": 10},
+                    {"method": "email", "minutes": 30},
+                ],
+            },
+            "popup 10 min before, email 30 min before",
+        ),
+        (
+            {"useDefault": False, "overrides": [{"method": "popup", "minutes": 0}]},
+            "popup 0 min before",
+        ),
+        (
+            {
+                "useDefault": False,
+                "overrides": [
+                    {"method": "popup", "minutes": True},
+                    {"method": "popup"},
+                    {"method": " ", "minutes": 5},
+                    "popup",
+                    {"method": " email ", "minutes": 30, "extra": {"nested": True}},
+                ],
+            },
+            "email 30 min before",
+        ),
+        (
+            {
+                "useDefault": False,
+                "overrides": [{"minutes": "10"}, {"method": "popup", "minutes": 1.5}],
+            },
+            "none",
+        ),
+    ],
+    ids=[
+        "no-overrides",
+        "empty",
+        "multiple",
+        "zero-minutes",
+        "skips-unusable",
+        "all-unusable",
+    ],
+)
+async def test_custom_reminders_render_as_prose(
+    detail: DetailReader, reminders: dict[str, Any], expected: str
+) -> None:
+    """useDefault=False renders usable overrides in API order, or none."""
+    result = await detail({**ORDINARY_MEETING, "reminders": reminders})
+
+    assert f"Reminders: {expected}\n" in result
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_default_reminders_with_overrides_are_omitted(
+    detail: DetailReader,
+) -> None:
+    """useDefault=True ignores overrides, so the Reminders line stays omitted."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {
+                "useDefault": True,
+                "overrides": [{"method": "popup", "minutes": 10}],
+            },
+        }
+    )
+
+    assert "Reminders:" not in result
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_missing_reminders_key_omits_the_line(detail: DetailReader) -> None:
+    """No reminders object means the calendar default, which is not printed."""
+    assert "reminders" not in ORDINARY_MEETING
+    result = await detail(ORDINARY_MEETING)
+
+    assert "Reminders:" not in result
+
+
+@pytest.mark.asyncio
+@both_branches
+async def test_default_reminders_visibility_transparency_are_omitted(detail):
+    """Calendar-default reminders and API-default values keep output compact."""
+    result = await detail(
+        {
+            **ORDINARY_MEETING,
+            "reminders": {"useDefault": True},
+            "visibility": "default",
+            "transparency": "opaque",
+        }
+    )
+
+    assert "Reminders:" not in result
+    assert "Visibility:" not in result
+    assert "Transparency:" not in result
+
+
+@pytest.mark.asyncio
+@basic_branches
+async def test_basic_output_omits_reminders_visibility_transparency(read):
+    """detailed=False output stays compact even when the fields are set."""
+    result = await read(PRIVATE_EVENT_WITH_REMINDER)
+
+    assert "Reminders:" not in result
+    assert "Visibility:" not in result
+    assert "Transparency:" not in result
 
 
 @pytest.mark.asyncio

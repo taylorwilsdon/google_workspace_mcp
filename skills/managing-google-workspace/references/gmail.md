@@ -22,7 +22,7 @@ Search messages by query. Returns message IDs, thread IDs, and Gmail web links.
 | user_google_email | string | yes | | |
 | page_size | integer | no | 10 | Max results per page |
 | page_token | any | no | | Pagination token |
-| include_headers | boolean | no | false | Also return Subject, From, Date and label IDs per result; costs one metadata read per result |
+| include_headers | boolean | no | false | Also return Subject, From, Date, label IDs and Gmail's preview text (Snippet) per result; costs one metadata read per result |
 
 ### get_gmail_message_content
 Get full content of a single message (subject, sender, recipients, date, Message-ID, body).
@@ -36,6 +36,18 @@ Get full content of a single message (subject, sender, recipients, date, Message
 | full | boolean | no | false | Return the complete untruncated message as a file path (stdio) or download URL (HTTP) instead of the inline body, which is truncated at 20,000 chars. body_format picks the export type ("raw" gives a byte-exact .eml). Stateless mode without GCS staging returns it inline. Requires format="full" |
 | include_headers | boolean | no | true | false omits the Subject/From/To/Date summary (attached messages' too) and, with full=true, names the export after the message ID. Requires format="full"; body_format="raw" only when exported to a file |
 | include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text" |
+| page_offset | integer | no | null | Start at 0 to return JSON body pages; follow next_offset until complete=true. Character offsets, not bytes. Requires format="full", full=false, body_format="text" or "html" |
+| page_size | integer | no | 20000 | Body characters per page, 1 to 20,000; requires page_offset |
+| expected_sha256 | string | no | null | Previous body_sha256; rejects a changed representation. Requires page_offset |
+
+Keep body_format and include_links unchanged while paging. The JSON includes body,
+page_offset, next_offset, total_chars, complete, and body_sha256, plus a headers object
+when include_headers=true. Attachments and attached messages are excluded; use the
+attachment tools or full=true for exports. Every page checks current Gmail access, then
+reuses a process-local body cache (five minutes, at most 128 entries and 64 MiB) keyed by
+account, message, body_format, and include_links. A cache miss re-fetches the message, and
+expected_sha256 detects a changed representation. Raw and rendered messages are capped at
+64 MiB, or WORKSPACE_MCP_MAX_FILE_BYTES when smaller.
 
 ### get_gmail_messages_content_batch
 Get content of multiple messages in one request. Auto-batches in chunks of 25.
@@ -105,21 +117,29 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit to reply to the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
-| quote_original | boolean | no | false | Include the message being replied to as a quoted original (requires thread_id) |
+| quote_original | boolean | no | false | Quote the message being replied to, as Gmail web does (requires thread_id); if the quote cannot be built the result says why |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | attachments | array | no | | See attachment format below |
+| priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
+| draft_id | string | no | | Send an existing draft as-is; pass no other content arguments. Needs the gmail.compose scope |
 
 **Attachment format** (each item is an object):
 - **File path**: `{"path": "path/to/file.pdf"}` -- optionally add `"filename"` and `"mime_type"`. Use forward slashes on all platforms
 - **Base64 content**: `{"content": "base64data", "filename": "doc.pdf"}` -- optionally add `"mime_type"` (must be standard base64, not urlsafe)
 
 ### draft_gmail_message
-Create a draft. Same capabilities as send (including forwards and reply_all).
+Create, update, delete, or list drafts. Creating has the same capabilities as send (including forwards and reply_all).
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
-| subject | string | conditional | | Required for a new draft. Optional when replying with thread_id (inherited) or forwarding (defaults to "Fwd: <original subject>") |
-| body | string | conditional | | Required unless forwarding, where it is an optional note prepended above the original |
+| action | string | no | "create" | "create", "update", "delete", or "list" |
+| draft_id | string | for update/delete | | Stable across updates; find it with action="list" |
+| clear_fields | array | no | | update only: any of "to", "cc", "bcc", "subject", "attachments" to empty |
+| page_size | integer | no | 25 | list only, max 100 |
+| page_token | string | no | | list only |
+| query | string | no | | list only: Gmail search query, e.g. `older_than:14d` |
+| subject | string | conditional | | Required for a new draft. Optional when replying with thread_id (inherited) or forwarding (defaults to "Fwd: <original subject>"). Omit on update to keep the stored value |
+| body | string | conditional | | Required for a new draft unless forwarding, where it is an optional note prepended above the original. On update, passing a body rebuilds the message with the new body |
 | body_format | string | no | "plain" | "plain" or "html" |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
 | forward_message_id | string | no | | Gmail message ID to save a forward of as a draft; reply and signature options do not apply |
@@ -136,7 +156,10 @@ Create a draft. Same capabilities as send (including forwards and reply_all).
 | attachments | array | no | | Same format as send |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
-| quote_original | boolean | no | false | Include original message as quoted reply (requires thread_id) |
+| quote_original | boolean | no | false | Quote the message being replied to, as Gmail web does (requires thread_id); if the quote cannot be built the result says why |
+| priority | string | no | | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them. Omitted means `normal`, or the draft's own priority on update |
+
+On `action="update"`, omitted or blank to/cc/bcc/subject/From/attachments/priority are kept; passing `attachments` replaces the stored ones. An update that changes only to/cc/bcc/subject patches the stored message in place; any other update needs `body` and rebuilds the message around it, so pass `quote_original` again to keep a quoted reply. `forward_message_id` and `reply_all` apply to create only. `action="delete"` is permanent (no Trash).
 
 Operational Gmail settings errors such as rate limits abort draft creation instead of silently falling back to a potentially unintended sender.
 
@@ -257,7 +280,8 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 
 ### Drafts vs Send
 - Use `draft_gmail_message` when you want the user to review before sending. It supports `include_signature` (auto-appends Gmail signature) and `quote_original` (includes quoted reply text).
-- Use `send_gmail_message` for immediate delivery.
+- Use `send_gmail_message` for immediate delivery, or `send_gmail_message(draft_id=...)` to send a reviewed draft exactly as it stands.
+- To revise a draft, use `draft_gmail_message(action="update", draft_id=...)` instead of creating a second draft.
 - To forward, pass `forward_message_id` to either tool; the original subject, quoted body and (by default) attachments are carried over, and `body` becomes an optional note.
 
 ### Attachments

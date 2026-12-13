@@ -12,15 +12,19 @@ import weakref
 from functools import wraps
 from typing import Any, Dict, List, Optional
 
+from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from auth.service_decorator import require_google_service
 from core.server import server
 from core.utils import ObjectList, UserInputError, handle_http_errors
+from gappsscript.apps_script_helpers import format_script_error
+from gdrive.drive_helpers import flag_incomplete_search
 
 logger = logging.getLogger(__name__)
 
 _VALID_SCRIPT_FILE_TYPES = frozenset({"SERVER_JS", "HTML", "JSON"})
+_SCRIPT_MIME_TYPE = "application/vnd.google-apps.script"
 
 # These locks serialize updates only within this process. Other worker
 # processes or service instances can still race while merging the same script_id.
@@ -116,12 +120,15 @@ async def _list_script_projects_impl(
     )
 
     # Search for Apps Script files using Drive API
-    query = "mimeType='application/vnd.google-apps.script' and trashed=false"
+    query = f"mimeType='{_SCRIPT_MIME_TYPE}' and trashed=false"
     request_params = {
         "q": query,
         "pageSize": page_size,
-        "fields": "nextPageToken, files(id, name, createdTime, modifiedTime)",
+        "fields": "nextPageToken, incompleteSearch, files(id, name, createdTime, modifiedTime)",
         "orderBy": "modifiedTime desc",
+        "supportsAllDrives": True,
+        "includeItemsFromAllDrives": True,
+        "corpora": "allDrives",
     }
     if page_token:
         request_params["pageToken"] = page_token
@@ -130,8 +137,8 @@ async def _list_script_projects_impl(
 
     files = response.get("files", [])
 
-    if not files:
-        return "No Apps Script projects found."
+    if not files and "nextPageToken" not in response:
+        return flag_incomplete_search("No Apps Script projects found.", response)
 
     output = [f"Found {len(files)} Apps Script projects:"]
     for file in files:
@@ -150,7 +157,7 @@ async def _list_script_projects_impl(
     logger.info(
         f"[list_script_projects] Found {len(files)} projects for {user_google_email}"
     )
-    return "\n".join(output)
+    return flag_incomplete_search("\n".join(output), response)
 
 
 def _require_project_action_service(action_services):
@@ -525,8 +532,7 @@ async def _run_script_function_impl(
     )
 
     if "error" in response:
-        error_details = response["error"]
-        error_message = error_details.get("message", "Unknown error")
+        error_message = format_script_error(response["error"])
         return f"Execution failed\nFunction: {function_name}\nError: {error_message}"
 
     result = response.get("response", {}).get("result")
@@ -912,28 +918,30 @@ async def _list_script_processes_impl(
     user_google_email: str,
     page_size: int = 50,
     script_id: Optional[str] = None,
+    page_token: Optional[str] = None,
 ) -> str:
     """Internal implementation for list_script_processes."""
     logger.info(
         f"[list_script_processes] Email: {user_google_email}, PageSize: {page_size}"
     )
 
+    params: Dict[str, Any] = {"pageSize": page_size}
+    if page_token:
+        params["pageToken"] = page_token
     if script_id:
         # processes.list() has no top-level scriptId parameter; the
         # script-scoped endpoint takes it directly.
         response = await asyncio.to_thread(
             service.processes()
-            .listScriptProcesses(scriptId=script_id, pageSize=page_size)
+            .listScriptProcesses(scriptId=script_id, **params)
             .execute
         )
     else:
-        response = await asyncio.to_thread(
-            service.processes().list(pageSize=page_size).execute
-        )
+        response = await asyncio.to_thread(service.processes().list(**params).execute)
 
     processes = response.get("processes", [])
 
-    if not processes:
+    if not processes and "nextPageToken" not in response:
         return "No recent script executions found."
 
     output = ["Recent script executions:", ""]
@@ -949,6 +957,9 @@ async def _list_script_processes_impl(
         output.append(f"   Started: {start_time}")
         output.append(f"   Duration: {duration}")
         output.append("")
+
+    if "nextPageToken" in response:
+        output.append(f"Next page token: {response['nextPageToken']}")
 
     logger.info(f"[list_script_processes] Found {len(processes)} processes")
     return "\n".join(output)
@@ -970,7 +981,18 @@ async def _delete_script_project_impl(
     )
 
     # Apps Script projects are stored as Drive files
-    await asyncio.to_thread(service.files().delete(fileId=script_id).execute)
+    file_info = await asyncio.to_thread(
+        service.files()
+        .get(fileId=script_id, fields="mimeType", supportsAllDrives=True)
+        .execute
+    )
+    if file_info.get("mimeType") != _SCRIPT_MIME_TYPE:
+        raise UserInputError(
+            f"{script_id} is not an Apps Script project, so it was not deleted."
+        )
+    await asyncio.to_thread(
+        service.files().delete(fileId=script_id, supportsAllDrives=True).execute
+    )
 
     logger.info(f"[delete_script_project] Deleted script {script_id}")
     return f"Deleted Apps Script project: {script_id}"
@@ -1298,6 +1320,7 @@ async def get_script_activity(
     script_id: Optional[str] = None,
     page_size: int = 50,
     metrics_granularity: str = "DAILY",
+    page_token: Optional[str] = None,
 ) -> str:
     """
     Read execution activity for scripts: recent processes or aggregate metrics.
@@ -1306,7 +1329,7 @@ async def get_script_activity(
         - "processes": List recent execution processes. Without script_id, lists
           the user's own recent runs; with script_id, lists all processes for
           that script visible to the user (including runs by others). Optional
-          page_size.
+          page_size and page_token.
         - "metrics": Get aggregate execution metrics (active users, total and
           failed executions) for one script. Requires script_id; optional
           metrics_granularity ("DAILY" or "WEEKLY").
@@ -1319,6 +1342,8 @@ async def get_script_activity(
             processes).
         page_size: Number of results for processes (default: 50).
         metrics_granularity: Granularity for metrics - "DAILY" or "WEEKLY".
+        page_token: Token from a previous processes call for the next page.
+            Keep script_id and page_size unchanged between pages.
 
     Returns:
         str: Formatted process list or metrics data.
@@ -1326,7 +1351,7 @@ async def get_script_activity(
     action = action.lower().strip()
     if action == "processes":
         return await _list_script_processes_impl(
-            service, user_google_email, page_size, script_id
+            service, user_google_email, page_size, script_id, page_token=page_token
         )
     elif action == "metrics":
         if not script_id:
@@ -1765,8 +1790,8 @@ async def _run_trigger_admin(
     )
 
     if "error" in response:
-        message = response["error"].get("message", "Unknown error")
-        raise RuntimeError(f"{function_name} execution failed: {message}")
+        message = format_script_error(response["error"])
+        raise ToolError(f"{function_name} execution failed: {message}")
 
     result = response.get("response", {}).get("result")
     return json.loads(result) if result else []

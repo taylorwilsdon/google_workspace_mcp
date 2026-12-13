@@ -27,6 +27,7 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest, MediaIoBaseDownload, MediaIoBaseUpload
 
 from auth.service_decorator import require_google_service
+from core.attachment_storage import resolve_local_attachment
 from core.file_limits import download_media_bytes
 from core.http_utils import (
     PrivateHostError,
@@ -35,9 +36,11 @@ from core.http_utils import (
 )
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
+    NotARegularFileError,
     UserInputError,
+    is_rate_limit_or_quota_error,
     local_file_access_enabled,
-    validate_file_path,
+    open_validated_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,6 +96,21 @@ def list_all_permissions(service, file_id: str) -> List[Dict[str, Any]]:
         if not page_token:
             break
     return permissions
+
+
+async def visible_permissions(
+    service: Any, file_id: str, file_metadata: Dict[str, Any]
+) -> Optional[List[Dict[str, Any]]]:
+    """Return the file's permissions, or None when Drive hides them from the caller."""
+    if not file_metadata.get("driveId"):
+        return file_metadata.get("permissions")
+    try:
+        return await asyncio.to_thread(list_all_permissions, service, file_id)
+    except HttpError as e:
+        if e.resp.status != 403 or is_rate_limit_or_quota_error(e):
+            raise
+        logger.info(f"Could not list permissions for {file_id}: HTTP 403")
+        return None
 
 
 def derive_shared_state(
@@ -683,6 +701,42 @@ async def _create_drive_folder_impl(
     )
 
 
+async def _create_drive_shortcut_impl(
+    service,
+    user_google_email: str,
+    shortcut_name: str,
+    target_id: str,
+    parent_folder_id: str = "root",
+) -> str:
+    """Create a metadata-only shortcut to target_id inside parent_folder_id."""
+    resolved_folder_id = await resolve_folder_id(service, parent_folder_id)
+    file_metadata = {
+        "name": shortcut_name,
+        "parents": [resolved_folder_id],
+        "mimeType": SHORTCUT_MIME_TYPE,
+        "shortcutDetails": {"targetId": target_id},
+    }
+    created_file = await asyncio.to_thread(
+        service.files()
+        .create(
+            body=file_metadata,
+            fields="id, name, webViewLink, shortcutDetails(targetId, targetMimeType)",
+            supportsAllDrives=True,
+        )
+        .execute
+    )
+    link = created_file.get("webViewLink", "No link available")
+    target = created_file.get("shortcutDetails") or {}
+    target_mime_type = target.get("targetMimeType")
+    target_note = f" ({target_mime_type})" if target_mime_type else ""
+    return (
+        f"Successfully created shortcut '{created_file.get('name', shortcut_name)}' "
+        f"(ID: {created_file.get('id', 'N/A')}) to '{target.get('targetId', target_id)}'"
+        f"{target_note} in folder '{parent_folder_id}' for {user_google_email}. "
+        f"Link: {link}"
+    )
+
+
 DOWNLOAD_CHUNK_SIZE_BYTES = 256 * 1024  # 256 KB
 UPLOAD_CHUNK_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB (Google recommended minimum)
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB safety limit for URL downloads
@@ -885,6 +939,27 @@ def reject_sources_with_upload_url(verb: str, **sources: Any) -> None:
         )
 
 
+def validate_shortcut_request(
+    target_id: str, mime_type: Optional[str], **sources: Any
+) -> None:
+    """Refuse a shortcut create that also carries content or a non-shortcut type."""
+    if not target_id.strip():
+        raise ValueError("shortcut_target_id must be a non-empty Drive file ID.")
+    given = [
+        f"'{name}'" for name, value in sources.items() if value not in (None, False)
+    ]
+    if given:
+        raise ValueError(
+            "A shortcut has no content of its own; do not pass "
+            f"{', '.join(given)} with shortcut_target_id."
+        )
+    if mime_type is not None and mime_type != SHORTCUT_MIME_TYPE:
+        raise ValueError(
+            f"shortcut_target_id creates a '{SHORTCUT_MIME_TYPE}' file; omit "
+            f"mime_type or set it to that value, not '{mime_type}'."
+        )
+
+
 def upload_url_not_offered_error(routes: tuple[str, ...]) -> UserInputError:
     """Refuse ``return_upload_url`` while local file access is enabled.
 
@@ -927,13 +1002,39 @@ async def _stream_url_with_validation(
     *,
     upload_type_param: str,
 ) -> Tuple[int, Optional[str]]:
-    """Stream a remote file, hinting at the upload URL on a private-host refusal."""
+    """Stream a URL, hinting at the upload URL on a private-host refusal.
+
+    This server's own /attachments/{id} links are read from attachment storage.
+    """
+    local = resolve_local_attachment(url)
+    if local is not None:
+        file_path, metadata = local
+        return await _stream_file(file_path, write_chunk), metadata.get("mime_type")
     try:
         return await _stream_url(url, write_chunk)
     except PrivateHostError as exc:
         if local_file_access_enabled():
             raise
         raise ValueError(f"{exc}. {upload_url_hint(upload_type_param)}") from exc
+
+
+async def _stream_file(
+    path: Path, write_chunk: Optional[Callable[[bytes], Awaitable[None]]]
+) -> int:
+    """Stream a local file in download-sized chunks and return its size."""
+    size_bytes = path.stat().st_size
+    if size_bytes > MAX_DOWNLOAD_BYTES:
+        raise ValueError(
+            f"Attachment {path.name} exceeds the {MAX_DOWNLOAD_BYTES} byte limit "
+            f"({size_bytes} bytes)"
+        )
+    total_bytes = 0
+    with path.open("rb") as source:
+        while chunk := await asyncio.to_thread(source.read, DOWNLOAD_CHUNK_SIZE_BYTES):
+            total_bytes += len(chunk)
+            if write_chunk is not None:
+                await write_chunk(chunk)
+    return total_bytes
 
 
 async def _stream_url(
@@ -1077,6 +1178,27 @@ GOOGLE_SHEETS_IMPORT_FORMATS = {
 GOOGLE_DOCS_MIME_TYPE = "application/vnd.google-apps.document"
 GOOGLE_SLIDES_MIME_TYPE = "application/vnd.google-apps.presentation"
 GOOGLE_SHEETS_MIME_TYPE = "application/vnd.google-apps.spreadsheet"
+GOOGLE_DRAWINGS_MIME_TYPE = "application/vnd.google-apps.drawing"
+
+# Export targets for Google Drawings, keyed by export_format; PNG is the default.
+DRAWING_EXPORT_FORMATS = {
+    "png": ("png", "image/png"),
+    "pdf": ("pdf", "application/pdf"),
+    "jpg": ("jpg", "image/jpeg"),
+    "jpeg": ("jpg", "image/jpeg"),
+    "svg": ("svg", "image/svg+xml"),
+}
+
+
+def drawing_export_target(export_format: Optional[str]) -> Tuple[str, str]:
+    """(file extension, export MIME type) for a Google Drawing.
+
+    PNG unless export_format names another supported format.
+    """
+    return DRAWING_EXPORT_FORMATS.get(
+        (export_format or "").lower(), DRAWING_EXPORT_FORMATS["png"]
+    )
+
 
 IMPORT_FORMATS_BY_GOOGLE_MIME_TYPE = {
     GOOGLE_DOCS_MIME_TYPE: GOOGLE_DOCS_IMPORT_FORMATS,
@@ -1257,13 +1379,11 @@ async def _resolve_import_media(
                 f"file_path should be a local path or file:// URL, got: {file_path}"
             )
 
-        path_obj = validate_file_path(actual_path)
-        if not path_obj.exists():
-            raise FileNotFoundError(f"File not found: {actual_path}")
-        if not path_obj.is_file():
-            raise ValueError(f"Path is not a file: {actual_path}")
-
-        file_data = await asyncio.to_thread(path_obj.read_bytes)
+        try:
+            with open_validated_file(actual_path) as handle:
+                file_data = await asyncio.to_thread(handle.read)
+        except NotARegularFileError:
+            raise ValueError(f"Path is not a file: {actual_path}") from None
         logger.info(f"[{tool_name}] Read local file: {len(file_data)} bytes")
 
         # Re-detect from the real file extension when no explicit hint was given.
@@ -1476,6 +1596,14 @@ async def _list_shared_drives_impl(
     return "\n".join(parts)
 
 
+def _import_title(file_name: str) -> str:
+    """Drop a trailing file extension; keep other dots and any slashes."""
+    base, _, ext = file_name.rpartition(".")
+    if base and ext.isalnum() and not ext.isdigit():
+        return base
+    return file_name
+
+
 async def _import_with_conversion(
     service,
     *,
@@ -1544,7 +1672,7 @@ async def _import_with_conversion(
             raise ValueError(
                 f"Unsupported source_format: '{source_format}'. Supported: {supported}."
             )
-        doc_name = Path(file_name).stem if Path(file_name).suffix else file_name
+        doc_name = _import_title(file_name)
         # body.mimeType is the Google Apps target; the PUT carries the source type,
         # so Drive converts exactly as it does for an inline import.
         upload_url = await initiate_resumable_upload_session(
@@ -1579,7 +1707,7 @@ async def _import_with_conversion(
     )
 
     # Clean up file name (remove extension since it becomes a Google Apps file)
-    doc_name = Path(file_name).stem if Path(file_name).suffix else file_name
+    doc_name = _import_title(file_name)
 
     # Resolve folder
     resolved_folder_id = await resolve_folder_id(service, folder_id)
@@ -1632,3 +1760,16 @@ async def _import_with_conversion(
 
     logger.info(f"[{tool_name}] Success. Link: {link}")
     return confirmation
+
+
+def base64_block_for_file(path: Path, max_bytes: int) -> List[str]:
+    """The file as standard base64 result lines, or a note if over max_bytes."""
+    size = path.stat().st_size
+    if size > max_bytes:
+        return [
+            f"\n⚠️ Base64 content omitted: {size} bytes is over the "
+            f"{max_bytes}-byte inline limit (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, "
+            "or WORKSPACE_MCP_MAX_FILE_BYTES if lower)."
+        ]
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return [f"\n📦 Base64 content ({len(encoded)} chars, standard base64):", encoded]

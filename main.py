@@ -1,5 +1,6 @@
 import io
 import argparse
+import errno
 import json
 import logging
 import os
@@ -35,7 +36,12 @@ def _load_startup_dependencies():
         install_noisy_log_filters,
     )
     from core.utils import check_credentials_directory_permissions
-    from core.server import server, set_transport_mode, configure_server_for_http
+    from core.server import (
+        server,
+        set_transport_mode,
+        configure_server_for_http,
+        get_stateless_http,
+    )
     from core.tool_tier_loader import resolve_tools_from_tier
     from core.tool_registry import (
         set_enabled_tools as set_enabled_tool_names,
@@ -43,6 +49,7 @@ def _load_startup_dependencies():
         set_disabled_tools,
         wrap_server_tool_method,
         filter_server_tools,
+        mark_always_load_tools,
     )
 
     return (
@@ -59,12 +66,14 @@ def _load_startup_dependencies():
         server,
         set_transport_mode,
         configure_server_for_http,
+        get_stateless_http,
         resolve_tools_from_tier,
         set_enabled_tool_names,
         resolve_disabled_tools,
         set_disabled_tools,
         wrap_server_tool_method,
         filter_server_tools,
+        mark_always_load_tools,
     )
 
 
@@ -85,12 +94,14 @@ load_dotenv(dotenv_path=dotenv_path)
     server,
     set_transport_mode,
     configure_server_for_http,
+    get_stateless_http,
     resolve_tools_from_tier,
     set_enabled_tool_names,
     resolve_disabled_tools,
     set_disabled_tools,
     wrap_server_tool_method,
     filter_server_tools,
+    mark_always_load_tools,
 ) = _load_startup_dependencies()
 
 # Suppress googleapiclient discovery cache warning
@@ -324,27 +335,52 @@ def _local_ipv4_addresses() -> list[str]:
     return list(dict.fromkeys(["127.0.0.1", *(info[4][0] for info in infos)]))
 
 
+def _format_address(host: str, port: int) -> str:
+    """Format a host and port, with brackets around IPv6 literals."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _http_port_conflict(host: str, port: int) -> str | None:
     """Return why uvicorn could not serve host:port, or None if it can."""
+    host = host or "0.0.0.0"
     # macOS SO_REUSEADDR wildcard binds coexist with specific-address listeners.
-    connect_hosts = _local_ipv4_addresses() if host in ("", "0.0.0.0") else [host]
+    connect_hosts = [host]
+    if host == "0.0.0.0":
+        connect_hosts = _local_ipv4_addresses()
+    elif host == "::":
+        connect_hosts = ["::1"]
     for connect_host in connect_hosts:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.5)
-                if s.connect_ex((connect_host, port)) == 0:
-                    return f"a server is already listening on {connect_host}:{port}"
-        except OSError:
-            pass
+            socket.create_connection((connect_host, port), timeout=0.5).close()
+        except (OSError, UnicodeError):
+            continue
+        return f"a server is already listening on {_format_address(connect_host, port)}"
 
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if os.name != "nt":  # matches asyncio's reuse_address default
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((host, port))
-    except OSError as e:
+        addresses = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except (OSError, UnicodeError) as e:
         return str(e)
-    return None
+
+    bound = False
+    unavailable = None
+    for family, kind, protocol, _, address in addresses:
+        try:
+            with socket.socket(family, kind, protocol) as s:
+                if os.name != "nt":  # matches asyncio's reuse_address default
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:  # asyncio binds IPv6-only sockets
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind(address)
+        except OSError as e:
+            if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                return str(e)
+            unavailable = str(e)
+        else:
+            bound = True
+
+    return None if bound else unavailable
 
 
 def configure_safe_logging():
@@ -482,6 +518,11 @@ def describe_mode_config(
         _mode_field("OAuth 2.1", "MCP_ENABLE_OAUTH21", config.is_oauth21_enabled()),
         _mode_field("Stateless", "WORKSPACE_MCP_STATELESS_MODE", config.stateless_mode),
         _mode_field(
+            "Sessionless HTTP",
+            "WORKSPACE_MCP_STATELESS_HTTP",
+            config.stateless_mode or get_stateless_http(),
+        ),
+        _mode_field(
             "Single-user",
             "MCP_SINGLE_USER_MODE",
             single_user or os.getenv("MCP_SINGLE_USER_MODE") == "1",
@@ -597,6 +638,11 @@ def main():
 
     try:
         validate_file_limit_settings()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    try:
+        stateless_http = get_stateless_http()
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -853,6 +899,7 @@ def main():
 
     # Filter tools based on tier configuration (if tier-based loading is enabled)
     tools_removed = filter_server_tools(server)
+    mark_always_load_tools(server)
 
     ui.section("Services")
     ui.grid([(SERVICE_ICONS.get(t, "🔧"), t.title()) for t in loaded])
@@ -1049,7 +1096,7 @@ def main():
             if conflict is not None:
                 fatal(
                     ui,
-                    f"Port {port} is already in use. Cannot start HTTP server.",
+                    f"Cannot start HTTP server on {_format_address(host, port)}",
                     conflict,
                 )
 
@@ -1057,7 +1104,7 @@ def main():
                 transport="streamable-http",
                 host=host,
                 port=port,
-                stateless_http=is_stateless_mode(),
+                stateless_http=is_stateless_mode() or stateless_http,
                 show_banner=False,
             )
         else:
@@ -1073,10 +1120,12 @@ def main():
                 async def _run_dual() -> None:
                     """Run stdio and HTTP transports concurrently."""
                     http_available = True
-                    if _http_port_conflict(http_host, http_port) is not None:
+                    conflict = _http_port_conflict(http_host, http_port)
+                    if conflict is not None:
                         logger.warning(
-                            "Port %d in use, workspace-cli HTTP endpoint unavailable",
+                            "workspace-cli HTTP endpoint unavailable on port %d: %s",
                             http_port,
+                            conflict,
                         )
                         http_available = False
 
