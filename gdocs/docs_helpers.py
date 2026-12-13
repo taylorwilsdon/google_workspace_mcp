@@ -31,6 +31,11 @@ VALID_SUGGESTIONS_VIEW_MODES = (
     "PREVIEW_WITHOUT_SUGGESTIONS",
 )
 
+VALID_WRITE_MODES = (
+    "EDIT",
+    "SUGGEST",
+)
+
 VALID_TEXT_BASELINE_OFFSETS = (
     "NONE",
     "SUPERSCRIPT",
@@ -117,6 +122,42 @@ def validate_suggestions_view_mode(suggestions_view_mode: str) -> Optional[str]:
     return (
         "Error: suggestions_view_mode must be one of "
         f"{', '.join(VALID_SUGGESTIONS_VIEW_MODES)}, got '{suggestions_view_mode}'"
+    )
+
+
+def validate_write_mode(write_mode: str) -> Optional[str]:
+    """Return an error message when write_mode is invalid."""
+    if write_mode in VALID_WRITE_MODES:
+        return None
+
+    return (
+        "Error: write_mode must be one of "
+        f"{', '.join(VALID_WRITE_MODES)}, got '{write_mode}'"
+    )
+
+
+def build_batch_update_body(
+    requests: List[Dict[str, Any]], write_mode: str = "EDIT"
+) -> Dict[str, Any]:
+    """Build a documents.batchUpdate body; SUGGEST records requests as suggestions."""
+    body: Dict[str, Any] = {"requests": requests}
+    if write_mode == "SUGGEST":
+        body["writeControl"] = {"writeMode": "SUGGEST"}
+    return body
+
+
+def suggestion_save_error(result: Dict[str, Any], write_mode: str) -> Optional[str]:
+    """Return an error when Docs reports a SUGGEST batch failed to save."""
+    if write_mode != "SUGGEST":
+        return None
+    if result.get("commentUpdateState") != "ALL_FAILED_UNKNOWN_REASON":
+        return None
+
+    return (
+        "Google Docs did not save these changes as suggestions "
+        "(commentUpdateState=ALL_FAILED_UNKNOWN_REASON). The document may have "
+        "been edited directly; check its version history before retrying, since "
+        "retrying could duplicate the change."
     )
 
 
@@ -1306,6 +1347,55 @@ def create_insert_person_request(
     }
 
 
+def create_dropdown_definition_request(
+    title: str,
+    options: list[dict[str, Any]],
+    dropdown_definition_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a tab-scoped native dropdown definition without modifying document text."""
+    choices = []
+    for option in options:
+        choice = {"displayValue": option["display_value"]}
+        if option.get("option_id") is not None:
+            choice["optionId"] = option["option_id"]
+        style = {}
+        for source, target in (
+            ("text_color", "foregroundColor"),
+            ("background_color", "backgroundColor"),
+        ):
+            if option.get(source) is not None:
+                style[target] = _build_optional_color(option[source], source)
+        if style:
+            choice["textStyle"] = style
+        choices.append(choice)
+    definition = {"dropdownDefinitionProperties": {"title": title, "options": choices}}
+    if dropdown_definition_id is not None:
+        definition["dropdownDefinitionId"] = dropdown_definition_id
+    request = {"dropdownDefinition": definition}
+    if tab_id is not None:
+        request["tabId"] = tab_id
+    return {"createDropdownDefinition": request}
+
+
+def create_insert_dropdown_request(
+    index: Optional[int],
+    dropdown_definition_id: str,
+    selected_option_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Insert a native chip referencing a definition in the same tab."""
+    request = {
+        "dropdownDefinitionId": dropdown_definition_id,
+        **_build_location(index, tab_id, segment_id, end_of_segment),
+    }
+    if selected_option_id is not None:
+        request["selectedOptionId"] = selected_option_id
+    return {"insertDropdown": request}
+
+
 def create_insert_date_request(
     index: Optional[int],
     date: str,
@@ -1953,6 +2043,8 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "create_header_footer": ["section_type"],
         "insert_image": ["image_uri"],
         "insert_person": ["email"],
+        "create_dropdown_definition": ["title", "options"],
+        "insert_dropdown": ["dropdown_definition_id"],
         "insert_date": ["date"],
         "insert_doc_tab": ["title", "index"],
         "delete_doc_tab": ["tab_id"],
@@ -1995,6 +2087,7 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "insert_image",
         "insert_person",
         "insert_date",
+        "insert_dropdown",
     }:
         provided = sum(
             [operation.get("index") is not None, bool(operation.get("end_of_segment"))]

@@ -17,7 +17,7 @@ from core.warning_filters import install_startup_warning_filters
 install_startup_warning_filters()
 
 from auth.auth_info_middleware import AuthInfoMiddleware
-from core.camel_case_middleware import CamelCaseArgumentsMiddleware
+from core.camel_case_middleware import CamelCaseArgumentsMiddleware, to_snake_case
 from core.portable_schema_middleware import PortableSchemaMiddleware
 from core.tool_descriptions import docstring_description
 from core.toolset_header_middleware import ToolsetHeaderMiddleware
@@ -119,6 +119,8 @@ _SESSION_IDLE_TIMEOUT_ENV = "WORKSPACE_MCP_SESSION_IDLE_TIMEOUT"
 _DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 60 * 60 + 60
 _GOOGLE_API_WORKERS_ENV = "WORKSPACE_MCP_GOOGLE_API_WORKERS"
 _ALLOWED_HOSTS_ENV = "WORKSPACE_MCP_ALLOWED_HOSTS"
+_STATELESS_HTTP_ENV = "WORKSPACE_MCP_STATELESS_HTTP"
+_SERVER_INSTRUCTIONS_ENV = "WORKSPACE_MCP_SERVER_INSTRUCTIONS"
 
 
 def _parse_bool_env(value: str) -> bool:
@@ -312,6 +314,14 @@ class WellKnownCacheControlMiddleware:
 
 
 well_known_cache_control_middleware = Middleware(WellKnownCacheControlMiddleware)
+
+
+def get_stateless_http() -> bool:
+    """Parse WORKSPACE_MCP_STATELESS_HTTP; ValueError unless unset, true or false."""
+    raw = os.getenv(_STATELESS_HTTP_ENV, "").strip().lower()
+    if raw not in ("", "true", "false"):
+        raise ValueError(f"{_STATELESS_HTTP_ENV} must be true or false, got {raw!r}")
+    return raw == "true"
 
 
 def get_session_idle_timeout() -> Optional[int]:
@@ -522,6 +532,9 @@ class SecureFastMCP(FastMCP):
                 props = {k: dict(v) for k, v in schema.get("properties", {}).items()}
                 if "user_google_email" in props:
                     props["user_google_email"]["default"] = USER_GOOGLE_EMAIL
+                    props["user_google_email"]["description"] = (
+                        f"Optional. Defaults to {USER_GOOGLE_EMAIL}; omit it."
+                    )
                 schema = dict(schema, required=required, properties=props)
                 patched.append(tool.model_copy(update={"parameters": schema}))
             else:
@@ -550,21 +563,29 @@ class SecureFastMCP(FastMCP):
         elif (
             not is_oauth21_enabled()
             and USER_GOOGLE_EMAIL
-            and "user_google_email" not in arguments
+            and not any(to_snake_case(key) == "user_google_email" for key in arguments)
         ):
-            arguments = {**arguments, "user_google_email": USER_GOOGLE_EMAIL}
+            tool = await self.get_tool(name)
+            if tool and "user_google_email" in tool.parameters.get("properties", {}):
+                arguments = {**arguments, "user_google_email": USER_GOOGLE_EMAIL}
         return await super().call_tool(name, arguments, *args, **kwargs)
 
 
-# Build server instructions with user email context for single-user mode.
-# Skipped in trusted-gateway mode: the verified principal supersedes the configured
-# default, and user_google_email is no longer a tool parameter clients can pass.
-_server_instructions = None
-if USER_GOOGLE_EMAIL and not is_trust_gateway_identity():
-    _server_instructions = f"""Connected Google account: {USER_GOOGLE_EMAIL}
+def get_server_instructions() -> Optional[str]:
+    """Return WORKSPACE_MCP_SERVER_INSTRUCTIONS, then the single-user account context."""
+    sections = [os.getenv(_SERVER_INSTRUCTIONS_ENV, "").strip()]
+    # Skipped in trusted-gateway mode: the verified principal supersedes the configured
+    # default, and user_google_email is no longer a tool parameter clients can pass.
+    if USER_GOOGLE_EMAIL and not is_trust_gateway_identity():
+        sections.append(
+            f"Connected Google account: {USER_GOOGLE_EMAIL}\n\n"
+            f"When using Google Workspace tools, always use `{USER_GOOGLE_EMAIL}` "
+            "as the `user_google_email` parameter. Do not ask the user for their "
+            "email address."
+        )
+        logger.info(f"Server instructions configured for user: {USER_GOOGLE_EMAIL}")
+    return "\n\n".join(filter(None, sections)) or None
 
-When using Google Workspace tools, always use `{USER_GOOGLE_EMAIL}` as the `user_google_email` parameter. Do not ask the user for their email address."""
-    logger.info(f"Server instructions configured for user: {USER_GOOGLE_EMAIL}")
 
 # Branding for the OAuth consent page: FastMCP's OAuth proxy renders the server's
 # name / icon / website on the consent screen (auth/oauth_config reads the env vars).
@@ -576,7 +597,7 @@ _brand_icons = (
 server = SecureFastMCP(
     name=_brand_config.brand_name or "google_workspace",
     auth=None,
-    instructions=_server_instructions,
+    instructions=get_server_instructions(),
     website_url=_brand_config.brand_website_url,
     icons=_brand_icons,
     lifespan=_freeze_startup_heap | _google_api_executor,

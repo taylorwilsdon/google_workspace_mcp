@@ -13,20 +13,22 @@ import subprocess
 import sys
 import threading
 import time
-from typing import get_type_hints
+from typing import Any, Dict, List, Optional, get_type_hints
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
+from fastmcp.exceptions import ToolError
 from googleapiclient.discovery import build_from_document
 from googleapiclient.http import HttpMock
 from pydantic import TypeAdapter
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
-from core.utils import UserInputError
+from core.utils import UserInputError, handle_http_errors
 import auth.google_auth as google_auth
 import auth.service_decorator as service_decorator
+from gappsscript.apps_script_helpers import format_script_error
 
 # Import the internal implementation functions (not the decorated ones)
 from gappsscript.apps_script_tools import (
@@ -494,6 +496,70 @@ async def test_run_script_function():
         scriptId="deploy123",
         body={"function": "myFunction", "devMode": True},
     )
+
+
+_SCRIPT_EXCEPTION_ERROR: Dict[str, Any] = {
+    "code": 3,
+    "message": "ScriptError",
+    "details": [
+        {
+            "@type": "type.googleapis.com/google.apps.script.v1.ExecutionError",
+            "errorMessage": "Cannot read properties of null (reading 'getRange')",
+            "errorType": "TypeError",
+            "scriptStackTraceElements": [
+                {"function": "readSheet", "lineNumber": 12},
+                {"function": "myFunction", "lineNumber": 3},
+            ],
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        ({}, "Unknown error"),
+        ({"message": None}, "Unknown error"),
+        ({"message": "Not found", "details": None}, "Not found"),
+        (
+            {
+                "message": "ScriptError",
+                "details": [
+                    {"errorMessage": "boom", "scriptStackTraceElements": [{}]},
+                    {"@type": "type.googleapis.com/google.rpc.Help"},
+                ],
+            },
+            "ScriptError\nboom\n  at unknown (line ?)",
+        ),
+    ],
+)
+def test_format_script_error_optional_fields(
+    error: Dict[str, Any], expected: str
+) -> None:
+    assert format_script_error(error) == expected
+
+
+@pytest.mark.asyncio
+async def test_run_script_function_reports_script_exception() -> None:
+    """A script exception shows the ExecutionError message and stack trace."""
+    mock_service = Mock()
+    mock_service.scripts().run.return_value.execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+
+    result = await _run_script_function_impl(
+        service=mock_service,
+        user_google_email="test@example.com",
+        script_id="test123",
+        function_name="myFunction",
+        deployment_id="deploy123",
+    )
+
+    assert "Execution failed" in result
+    assert "TypeError: Cannot read properties of null (reading 'getRange')" in result
+    assert "at readSheet (line 12)" in result
+    assert "at myFunction (line 3)" in result
 
 
 @pytest.mark.asyncio
@@ -1054,19 +1120,53 @@ async def test_list_script_processes():
 
     assert "myFunction" in result
     assert "COMPLETED" in result
+    assert "Next page token" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("processes", [[{"functionName": "myFunction"}], []])
+async def test_list_script_processes_shows_the_next_page_token(
+    processes: List[Dict[str, Any]],
+) -> None:
+    mock_service = Mock()
+    mock_service.processes().list().execute.return_value = {
+        "processes": processes,
+        "nextPageToken": "page2",
+    }
+
+    result = await _list_script_processes_impl(
+        service=mock_service, user_google_email="test@example.com"
+    )
+
+    assert "Next page token: page2" in result
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("script_id", "expected_path", "expected_query"),
+    ("script_id", "page_token", "expected_path", "expected_query"),
     [
-        (None, "/v1/processes?", "pageSize=25"),
-        ("abc123", "/v1/processes:listScriptProcesses?", "scriptId=abc123&pageSize=25"),
+        (None, None, "/v1/processes?", "pageSize=25"),
+        (
+            "abc123",
+            None,
+            "/v1/processes:listScriptProcesses?",
+            "scriptId=abc123&pageSize=25",
+        ),
+        (None, "tok", "/v1/processes?", "pageSize=25&pageToken=tok"),
+        (
+            "abc123",
+            "tok",
+            "/v1/processes:listScriptProcesses?",
+            "scriptId=abc123&pageSize=25&pageToken=tok",
+        ),
     ],
 )
 async def test_list_script_processes_against_discovery_schema(
-    script_id, expected_path, expected_query
-):
+    script_id: Optional[str],
+    page_token: Optional[str],
+    expected_path: str,
+    expected_query: str,
+) -> None:
     """Build the service from the real Script API v1 discovery document so an
     invalid kwarg raises TypeError here, which a Mock service would accept."""
     fixture_path = os.path.join(
@@ -1083,6 +1183,7 @@ async def test_list_script_processes_against_discovery_schema(
         user_google_email="test@example.com",
         page_size=25,
         script_id=script_id,
+        page_token=page_token,
     )
 
     assert expected_path in http.uri
@@ -1094,6 +1195,9 @@ async def test_list_script_processes_against_discovery_schema(
 async def test_delete_script_project():
     """Test deleting a script project"""
     mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "mimeType": "application/vnd.google-apps.script"
+    }
     mock_service.files().delete().execute.return_value = {}
 
     result = await _delete_script_project_impl(
@@ -1101,6 +1205,53 @@ async def test_delete_script_project():
     )
 
     assert "Deleted Apps Script project: test123" in result
+
+
+@pytest.mark.asyncio
+async def test_delete_script_project_reaches_shared_drives() -> None:
+    """Projects in shared drives are listed, so they must be deletable too."""
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "mimeType": "application/vnd.google-apps.script"
+    }
+
+    await _delete_script_project_impl(
+        service=mock_service, user_google_email="test@example.com", script_id="test123"
+    )
+
+    assert mock_service.files().get.call_args.kwargs == {
+        "fileId": "test123",
+        "fields": "mimeType",
+        "supportsAllDrives": True,
+    }
+    assert mock_service.files().delete.call_args.kwargs == {
+        "fileId": "test123",
+        "supportsAllDrives": True,
+    }
+    mock_service.files().delete.return_value.execute.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_script_project_refuses_other_files() -> None:
+    """A Doc or Sheet ID is refused instead of being deleted past the trash."""
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "mimeType": "application/vnd.google-apps.document"
+    }
+
+    with pytest.raises(UserInputError, match="not an Apps Script project"):
+        await _delete_script_project_impl(
+            service=mock_service,
+            user_google_email="test@example.com",
+            script_id="doc123",
+        )
+
+    assert mock_service.files().get.call_args.kwargs == {
+        "fileId": "doc123",
+        "fields": "mimeType",
+        "supportsAllDrives": True,
+    }
+    mock_service.files().delete.return_value.execute.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1637,13 +1788,59 @@ async def test_list_script_triggers_execution_error():
         "error": {"message": "Script function not found: __mcpListTriggers"}
     }
 
-    with pytest.raises(RuntimeError, match="Script function not found"):
+    with pytest.raises(ToolError, match="Script function not found"):
         await _list_script_triggers_impl(
             service=mock_service,
             user_google_email="test@example.com",
             script_id="script123",
             deployment_id="deployment123",
         )
+
+
+@pytest.mark.asyncio
+async def test_list_script_triggers_reports_script_exception() -> None:
+    """A trigger helper exception carries the ExecutionError message."""
+    mock_service = Mock()
+    mock_service.projects().getContent().execute.return_value = {"files": []}
+    mock_service.scripts().run().execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+
+    with pytest.raises(ToolError, match=r"TypeError: Cannot read properties"):
+        await _list_script_triggers_impl(
+            service=mock_service,
+            user_google_email="test@example.com",
+            script_id="script123",
+            deployment_id="deployment123",
+        )
+
+
+@pytest.mark.asyncio
+async def test_manage_script_trigger_keeps_script_exception_out_of_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The caller sees the ExecutionError message; the error log does not."""
+    mock_service = Mock()
+    mock_service.projects().getContent().execute.return_value = {"files": []}
+    mock_service.scripts().run().execute.return_value = {
+        "done": True,
+        "error": _SCRIPT_EXCEPTION_ERROR,
+    }
+    tool = handle_http_errors("manage_script_trigger", service_type="script")(
+        _undecorated(manage_script_trigger)
+    )
+
+    with pytest.raises(ToolError, match=r"TypeError: Cannot read properties"):
+        await tool(
+            mock_service,
+            "test@example.com",
+            "list",
+            "script123",
+            deployment_id="deployment123",
+        )
+
+    assert "Cannot read properties" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1992,8 +2189,10 @@ async def test_get_script_activity_processes_allows_missing_script_id():
         new=AsyncMock(return_value="ok"),
     ) as processes_impl:
         assert await fn(Mock(), "u@e.com", "processes") == "ok"
+        await fn(Mock(), "u@e.com", "processes", page_token="page2")
     # script_id defaults to None and is forwarded to the impl.
-    assert processes_impl.call_args.args[3] is None
+    assert processes_impl.call_args_list[0].args[3] is None
+    assert processes_impl.call_args_list[1].kwargs["page_token"] == "page2"
 
 
 @pytest.mark.asyncio

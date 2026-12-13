@@ -6,13 +6,16 @@ conditional formatting helpers.
 """
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import math
 import re
+from pathlib import Path
 from typing import Any, List, Optional, Union
 
-from core.utils import UserInputError
+from core.utils import NotARegularFileError, UserInputError, open_validated_file
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,7 @@ A1_PART_REGEX = re.compile(r"^([A-Za-z]*)(\d*)$")
 SHEET_TITLE_SAFE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 COLUMN_LETTER_REGEX = re.compile(r"^[A-Za-z]+$")
 QUOTED_SHEET_ONLY_REGEX = re.compile(r"^'(?:[^']|'')+'$")
+QUOTED_SHEET_PREFIX_REGEX = re.compile(r"'((?:[^']|'')*)'!")
 MERGE_TYPES = ("MERGE_ALL", "MERGE_COLUMNS", "MERGE_ROWS")
 PASTE_TYPES = (
     "PASTE_NORMAL",
@@ -79,7 +83,8 @@ def _split_sheet_and_range(range_name: str) -> tuple[Optional[str], str]:
         return None, range_name
 
     if range_name.startswith("'"):
-        closing = range_name.find("'!")
+        match = QUOTED_SHEET_PREFIX_REGEX.match(range_name)
+        closing = match.end(1) if match else range_name.find("'!")
         if closing != -1:
             sheet_name = range_name[1:closing].replace("''", "'")
             a1_range = range_name[closing + 2 :]
@@ -224,6 +229,11 @@ def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
 
     start_col, start_row = _parse_a1_part(start)
     end_col, end_row = _parse_a1_part(end)
+
+    if start_row is not None and end_row is not None and start_row > end_row:
+        start_row, end_row = end_row, start_row
+    if start_col is not None and end_col is not None and start_col > end_col:
+        start_col, end_col = end_col, start_col
 
     grid_range = {"sheetId": sheet_id}
     if start_row is not None:
@@ -930,7 +940,9 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     sheet_id = grid_range.get("sheetId")
     if sheet_id is None and 0 in sheet_titles:
         sheet_id = 0
-    sheet_title = sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    sheet_title = _quote_sheet_title_for_a1(
+        sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    )
 
     start_row = grid_range.get("startRowIndex")
     end_row = grid_range.get("endRowIndex")
@@ -940,6 +952,11 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     # If nothing is specified, treat as the whole sheet.
     if start_row is None and end_row is None and start_col is None and end_col is None:
         return sheet_title
+
+    if end_row is not None and start_row is None:
+        start_row = 0
+    if end_col is not None and start_col is None:
+        start_col = 0
 
     def row_label(idx: Optional[int]) -> str:
         return str(idx + 1) if idx is not None else ""
@@ -961,14 +978,10 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
             if start_label == end_label and is_single_cell
             else f"{start_label}:{end_label}"
         )
-    elif start_label:
-        range_ref = start_label
-    elif end_label:
-        range_ref = end_label
     else:
-        range_ref = ""
+        range_ref = start_label
 
-    return f"{sheet_title}!{range_ref}" if range_ref else sheet_title
+    return f"{sheet_title}!{range_ref}"
 
 
 def _summarize_conditional_rule(
@@ -1162,6 +1175,35 @@ async def _copy_paste_range(
         .execute
     )
     return normalized
+
+
+DELIMITED_FILE_DELIMITERS = {".csv": ",", ".tsv": "\t"}
+
+
+def _read_delimited_file_values(file_path: str) -> List[List[str]]:
+    """Read a local .csv or .tsv file into rows of cell strings."""
+    try:
+        binary = open_validated_file(file_path)
+    except NotARegularFileError as exc:
+        raise UserInputError(f"file_path is not a file: {file_path}") from exc
+    with io.TextIOWrapper(binary, encoding="utf-8-sig", newline="") as handle:
+        delimiter = DELIMITED_FILE_DELIMITERS.get(Path(handle.name).suffix.lower())
+        if delimiter is None:
+            raise UserInputError(
+                "file_path must be a .csv or .tsv file; convert other formats with "
+                "import_to_google_sheets."
+            )
+        try:
+            rows = list(csv.reader(handle, delimiter=delimiter, strict=True))
+        except UnicodeDecodeError as exc:
+            raise UserInputError(f"file_path must be UTF-8 text: {exc}") from exc
+        except csv.Error as exc:
+            raise UserInputError(
+                f"Could not parse file_path as delimited text: {exc}"
+            ) from exc
+    if not any(rows):
+        raise UserInputError(f"file_path has no rows to write: {file_path}")
+    return rows
 
 
 async def _copy_sheet_to_spreadsheet(
@@ -1454,6 +1496,138 @@ def _format_sheet_notes_section(
         else ""
     )
     return f"\n\nCell notes in range '{range_label}':\n" + "\n".join(lines) + suffix
+
+
+def _describe_data_validation(rule: dict[str, Any]) -> str:
+    """Describe a DataValidationRule as e.g. 'ONE_OF_LIST: "Yes", "No" (strict)'."""
+    condition = rule.get("condition") or {}
+    text = condition.get("type") or "UNKNOWN"
+    values = [
+        json.dumps(
+            str(value.get("userEnteredValue") or value.get("relativeDate") or ""),
+            ensure_ascii=False,
+        )
+        for value in condition.get("values") or []
+    ]
+    if values:
+        text += ": " + ", ".join(values)
+    if rule.get("strict"):
+        text += " (strict)"
+    if rule.get("inputMessage"):
+        text += f" (help: {json.dumps(rule['inputMessage'], ensure_ascii=False)})"
+    return text
+
+
+def _extract_cell_validation_from_grid(
+    spreadsheet: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Return {"range", "rule"} entries, merging a rule's consecutive rows in a column."""
+    runs: list[dict[str, Any]] = []
+    open_runs: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for sheet in spreadsheet.get("sheets", []) or []:
+        sheet_title = sheet.get("properties", {}).get("title") or "Unknown"
+        for grid in sheet.get("data", []) or []:
+            start_row = _coerce_int(grid.get("startRow"), default=0)
+            start_col = _coerce_int(grid.get("startColumn"), default=0)
+            for row_offset, row_data in enumerate(grid.get("rowData", []) or []):
+                for col_offset, cell_data in enumerate(
+                    (row_data or {}).get("values", []) or []
+                ):
+                    rule = (cell_data or {}).get("dataValidation")
+                    if not rule:
+                        continue
+                    row = start_row + row_offset
+                    col = start_col + col_offset
+                    key = (sheet_title, col, json.dumps(rule, sort_keys=True))
+                    run = open_runs.get(key)
+                    if run and run["end_row"] == row - 1:
+                        run["end_row"] = row
+                        continue
+                    run = {
+                        "sheet": sheet_title,
+                        "col": col,
+                        "rule": _describe_data_validation(rule),
+                        "start_row": row,
+                        "end_row": row,
+                    }
+                    open_runs[key] = run
+                    runs.append(run)
+
+    rules: list[dict[str, str]] = []
+    for run in runs:
+        cell_range = _format_a1_cell(run["sheet"], run["start_row"], run["col"])
+        if run["end_row"] != run["start_row"]:
+            cell_range += f":{_index_to_column(run['col'])}{run['end_row'] + 1}"
+        rules.append({"range": cell_range, "rule": run["rule"]})
+    return rules
+
+
+def _format_sheet_validation_section(
+    *, rules: list[dict[str, str]], range_label: str, max_details: int = 25
+) -> str:
+    """Format data validation rules into a human-readable section."""
+    if not rules:
+        return ""
+
+    lines = [f"- {item['range']}: {item['rule']}" for item in rules[:max_details]]
+    suffix = (
+        f"\n... and {len(rules) - max_details} more validation ranges"
+        if len(rules) > max_details
+        else ""
+    )
+    return (
+        f"\n\nData validation in range '{range_label}':\n" + "\n".join(lines) + suffix
+    )
+
+
+async def _fetch_validation_section(
+    service: Any,
+    spreadsheet_id: str,
+    requested_range: str,
+    values: List[List[object]],
+) -> str:
+    """Fetch data validation rules as a formatted section.
+
+    Reads the requested range, since validation often sits on blank cells that
+    ``values.get`` leaves out, and falls back to the populated range when the
+    requested one is open-ended or over the cell cap.
+    """
+    target = requested_range
+    cell_count = _a1_range_cell_count(target)
+    if cell_count is None or cell_count > MAX_GRID_METADATA_CELLS:
+        target = _a1_range_for_values(requested_range, values)
+        cell_count = _a1_range_cell_count(target) if target else None
+    if cell_count is None or cell_count > MAX_GRID_METADATA_CELLS:
+        return (
+            f"\n\nData validation was not read for range '{requested_range}': "
+            f"pass a range of at most {MAX_GRID_METADATA_CELLS} cells."
+        )
+
+    try:
+        response = await asyncio.to_thread(
+            service.spreadsheets()
+            .get(
+                spreadsheetId=spreadsheet_id,
+                ranges=[target],
+                includeGridData=True,
+                fields=(
+                    "sheets(properties(title),data(startRow,startColumn,"
+                    "rowData(values(dataValidation))))"
+                ),
+            )
+            .execute
+        )
+    except Exception as exc:
+        logger.warning(
+            "[read_sheet_values] Failed fetching data validation for range '%s': %s",
+            target,
+            exc,
+        )
+        return f"\n\nData validation could not be read for range '{target}'."
+
+    return _format_sheet_validation_section(
+        rules=_extract_cell_validation_from_grid(response), range_label=target
+    )
 
 
 async def _fetch_cell_formulas(
