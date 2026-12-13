@@ -4,17 +4,21 @@ PDF export of one Docs tab or Sheets sheet via the undocumented docs.google.com 
 
 import asyncio
 import io
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import quote, urlencode
 
 import httpx
 from googleapiclient.http import MediaIoBaseUpload
-from pydantic import ConfigDict, with_config
+from pydantic import BeforeValidator, ConfigDict, with_config
 from typing_extensions import TypedDict
 
 from auth.google_auth import build_google_service
 from core.file_limits import download_http_url_bytes
-from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
+from core.utils import (
+    GOOGLE_API_WRITE_RETRIES,
+    UserInputError,
+    _coerce_json_str_to_dict,
+)
 from gdocs.docs_structure import _iter_tabs
 
 DOC_MIME_TYPE = "application/vnd.google-apps.document"
@@ -47,6 +51,9 @@ class SheetPageSetup(TypedDict, total=False):
     range: str
     margins: PageMargins
     repeat_frozen_rows: bool
+
+
+PageSetupArg = Annotated[SheetPageSetup, BeforeValidator(_coerce_json_str_to_dict)]
 
 
 def _bool(value: bool) -> str:

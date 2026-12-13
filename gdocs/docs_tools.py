@@ -82,7 +82,7 @@ from gdocs.docs_markdown_writer import (
 from gdocs.docs_pdf_export import (
     DOC_MIME_TYPE,
     SHEET_MIME_TYPE,
-    SheetPageSetup,
+    PageSetupArg,
     fetch_pdf,
     resolve_export_url,
     save_pdf,
@@ -2401,7 +2401,7 @@ async def export_doc_to_pdf(
     tab_id: Optional[str] = None,
     sheet_name: Optional[str] = None,
     gid: Optional[int] = None,
-    page_setup: Optional[SheetPageSetup] = None,
+    page_setup: Optional[PageSetupArg] = None,
 ) -> str:
     """
     Exports a Google Doc or Google Sheet, or one Doc tab or sheet, to PDF and saves it to Google Drive.

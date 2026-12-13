@@ -111,9 +111,12 @@ def test_sheet_url_sends_only_given_options() -> None:
         ({"orientation": "landscape"}, "page_setup.orientation"),
         ({"fit": "stretch"}, "page_setup.fit"),
         ({"margins": {"inner": 1}}, "page_setup.margins.inner"),
+        ('{"orientation": "landscape"}', "page_setup.orientation"),
     ],
 )
-async def test_tool_rejects_bad_page_setup(setup: dict[str, Any], message: str) -> None:
+async def test_tool_rejects_bad_page_setup(
+    setup: dict[str, Any] | str, message: str
+) -> None:
     tool = await server.get_tool("export_doc_to_pdf")
     with pytest.raises(ValidationError, match=message):
         await tool.run(
