@@ -5,6 +5,7 @@ This module provides a standardized interface for credential storage and retriev
 supporting multiple backends configurable via environment variables.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -231,10 +232,6 @@ class LocalDirectoryCredentialStore(CredentialStore):
             "expiry": credentials.expiry.isoformat() if credentials.expiry else None,
         }
 
-        # Write to a temp file and swap it in, so a failed or interrupted save never
-        # truncates the existing file and loses its refresh token. The ".tmp" suffix,
-        # and the absence of "@" in mkstemp names, keep a leftover temp file out of
-        # list_users().
         tmp_path = None
         try:
             fd, tmp_path = tempfile.mkstemp(
@@ -255,10 +252,8 @@ class LocalDirectoryCredentialStore(CredentialStore):
             return False
         finally:
             if tmp_path is not None:
-                try:
+                with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
-                except OSError:
-                    pass
 
     def delete_credential(self, user_email: str) -> bool:
         """Delete credential file for a user."""

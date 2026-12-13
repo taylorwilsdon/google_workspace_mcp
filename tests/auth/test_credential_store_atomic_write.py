@@ -1,8 +1,4 @@
-"""Tests for atomic credential writes in LocalDirectoryCredentialStore.
-
-A failed or interrupted save must never empty or corrupt the existing
-credential file, and must never leave a temp file that looks like an account.
-"""
+"""Tests for atomic credential writes in LocalDirectoryCredentialStore."""
 
 import json
 import os
@@ -199,7 +195,6 @@ def test_leftover_temp_file_is_not_an_account(
     """A temp file left behind (as by a killed process) is not listed or loaded."""
     assert cred_store.store_credential(EMAIL, _mock_creds("old_tok", "old_rtok"))
 
-    # Fail the swap and skip the cleanup, which is what a kill at that point leaves.
     monkeypatch.setattr(credential_store_module.os, "replace", _raise_oserror)
     monkeypatch.setattr(credential_store_module.os, "unlink", lambda path: None)
     assert not cred_store.store_credential(EMAIL, _mock_creds("new_tok", "new_rtok"))
@@ -211,15 +206,38 @@ def test_leftover_temp_file_is_not_an_account(
     assert cred_store.get_credential(EMAIL).token == "old_tok"
 
 
-# The tests below pin the behaviour changes that come from replacing the file
-# instead of rewriting it.
-
-
 def _store_old(cred_store: LocalDirectoryCredentialStore) -> tuple[str, bytes]:
     assert cred_store.store_credential(EMAIL, _mock_creds("old_tok", "old_rtok"))
     cred_path = os.path.join(cred_store.base_dir, FILENAME)
     with open(cred_path, "rb") as f:
         return cred_path, f.read()
+
+
+def test_successful_save_skips_cleanup(
+    cred_store: LocalDirectoryCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A save that published the temp file never unlinks a path afterwards."""
+    unlinked: list[str] = []
+    monkeypatch.setattr(credential_store_module.os, "unlink", unlinked.append)
+
+    assert cred_store.store_credential(EMAIL, _mock_creds("tok", "rtok"))
+
+    assert unlinked == []
+
+
+def test_failed_cleanup_still_returns_false(
+    cred_store: LocalDirectoryCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup error after a failed save does not replace the False result."""
+    cred_path, before = _store_old(cred_store)
+    monkeypatch.setattr(credential_store_module.os, "replace", _raise_oserror)
+    monkeypatch.setattr(credential_store_module.os, "unlink", _raise_oserror)
+
+    assert not cred_store.store_credential(EMAIL, _mock_creds("new_tok", "new_rtok"))
+    monkeypatch.undo()
+
+    with open(cred_path, "rb") as f:
+        assert f.read() == before
 
 
 @posix_only
