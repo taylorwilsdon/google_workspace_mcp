@@ -21,13 +21,10 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_option_values(options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Extract valid option objects from Forms choice option objects.
-
-    Returns the full option dicts (preserving fields like ``isOther``,
-    ``image``, ``goToAction``, and ``goToSectionId``) while filtering
-    out entries that lack a truthy ``value``.
-    """
-    return [option for option in options if option.get("value")]
+    """Return the option dicts that have a ``value`` or are the ``isOther`` choice."""
+    return [
+        option for option in options if option.get("value") or option.get("isOther")
+    ]
 
 
 def _get_question_type(question: Dict[str, Any]) -> str:
@@ -37,7 +34,7 @@ def _get_question_type(question: Dict[str, Any]) -> str:
         return choice_question.get("type", "CHOICE")
 
     text_question = question.get("textQuestion")
-    if text_question:
+    if text_question is not None:
         return "PARAGRAPH" if text_question.get("paragraph") else "TEXT"
 
     if "rowQuestion" in question:
@@ -210,7 +207,7 @@ async def create_form(
     ),
 )
 @handle_http_errors("get_form", is_read_only=True, service_type="forms")
-@require_google_service("forms", "forms")
+@require_google_service("forms", "forms_read")
 async def get_form(service, user_google_email: str, form_id: str) -> str:
     """
     Get a form.
@@ -327,6 +324,16 @@ async def set_publish_settings(
     return confirmation_message
 
 
+def _total_score(response: Dict[str, Any]) -> Optional[float]:
+    """Return a quiz response's total score, or None for an ungraded response."""
+    if "totalScore" in response:
+        return response["totalScore"]
+    # The API leaves out a zero total, but graded answers still carry `grade`.
+    if any("grade" in answer for answer in response.get("answers", {}).values()):
+        return 0
+    return None
+
+
 @server.tool(
     title="Get Form Response",
     annotations=ToolAnnotations(
@@ -337,7 +344,7 @@ async def set_publish_settings(
     ),
 )
 @handle_http_errors("get_form_response", is_read_only=True, service_type="forms")
-@require_google_service("forms", "forms")
+@require_google_service("forms", "forms_responses_read")
 async def get_form_response(
     service, user_google_email: str, form_id: str, response_id: str
 ) -> str:
@@ -350,7 +357,7 @@ async def get_form_response(
         response_id (str): The ID of the response to retrieve.
 
     Returns:
-        str: Response details including answers and metadata.
+        str: Response details with answers, respondent email and quiz grades.
     """
     logger.info(
         f"[get_form_response] Invoked. Email: '{user_google_email}', Form ID: {form_id}, Response ID: {response_id}"
@@ -378,16 +385,33 @@ async def get_form_response(
             )
         else:
             answer_text = "No answer provided"
+        grade = answer_data.get("grade")
+        if grade is not None:
+            # The API leaves out a zero score; a missing `correct` is not a verdict.
+            details = f"score {grade.get('score', 0)}"
+            if grade.get("correct"):
+                details += ", correct"
+            feedback = grade.get("feedback", {}).get("text")
+            if feedback:
+                details += f", feedback: {feedback}"
+            answer_text += f" ({details})"
         answer_details.append(f"  Question ID {question_id}: {answer_text}")
 
     answers_text = "\n".join(answer_details) if answer_details else "  No answers found"
+
+    respondent_lines = ""
+    if response.get("respondentEmail"):
+        respondent_lines += f"- Respondent: {response['respondentEmail']}\n"
+    total_score = _total_score(response)
+    if total_score is not None:
+        respondent_lines += f"- Total Score: {total_score}\n"
 
     result = f"""Form Response Details for {user_google_email}:
 - Form ID: {form_id}
 - Response ID: {response_id}
 - Created: {create_time}
 - Last Submitted: {last_submitted_time}
-- Answers:
+{respondent_lines}- Answers:
 {answers_text}"""
 
     logger.info(
@@ -406,7 +430,7 @@ async def get_form_response(
     ),
 )
 @handle_http_errors("list_form_responses", is_read_only=True, service_type="forms")
-@require_google_service("forms", "forms")
+@require_google_service("forms", "forms_responses_read")
 async def list_form_responses(
     service,
     user_google_email: str,
@@ -424,7 +448,7 @@ async def list_form_responses(
         page_token (Optional[str]): Token for retrieving next page of results.
 
     Returns:
-        str: List of responses with basic details and pagination info.
+        str: Responses with respondent email, quiz score and pagination info.
     """
     logger.info(
         f"[list_form_responses] Invoked. Email: '{user_google_email}', Form ID: {form_id}"
@@ -451,9 +475,13 @@ async def list_form_responses(
         last_submitted_time = response.get("lastSubmittedTime", "Unknown")
 
         answers_count = len(response.get("answers", {}))
-        response_details.append(
-            f"  {i}. Response ID: {response_id} | Created: {create_time} | Last Submitted: {last_submitted_time} | Answers: {answers_count}"
-        )
+        line = f"  {i}. Response ID: {response_id} | Created: {create_time} | Last Submitted: {last_submitted_time} | Answers: {answers_count}"
+        if response.get("respondentEmail"):
+            line += f" | Respondent: {response['respondentEmail']}"
+        total_score = _total_score(response)
+        if total_score is not None:
+            line += f" | Score: {total_score}"
+        response_details.append(line)
 
     pagination_info = (
         f"\nNext page token: {next_page_token}"

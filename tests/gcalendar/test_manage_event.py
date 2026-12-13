@@ -8,9 +8,11 @@ import inspect
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from googleapiclient.errors import HttpError
 from pydantic import TypeAdapter
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
@@ -319,6 +321,136 @@ async def test_manage_event_rejects_invalid_send_updates(action):
             event_id="evt123",
             response="accepted",
             send_updates="invalid",
+        )
+
+
+def _guarded_delete_service(event: dict) -> Mock:
+    mock_service = Mock()
+    mock_service.events().get().execute = Mock(return_value=event)
+    delete_request = mock_service.events().delete.return_value
+    delete_request.headers = {}
+    return mock_service
+
+
+async def _guarded_delete(mock_service: Mock, **kwargs) -> str:
+    return await _unwrap(manage_event)(
+        service=mock_service,
+        user_google_email="owner@example.com",
+        action="delete",
+        event_id="evt123",
+        calendar_id="team@example.com",
+        send_updates="none",
+        **kwargs,
+    )
+
+
+def _assert_targeted_event(mock_service: Mock) -> None:
+    target = {"calendarId": "team@example.com", "eventId": "evt123"}
+    mock_service.events().get.assert_called_with(**target)
+    mock_service.events().delete.assert_called_once_with(**target, sendUpdates="none")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attendees",
+    [
+        [],
+        [{"email": "owner@example.com", "self": True}],
+        [{"displayName": "Owner", "self": True}],
+    ],
+)
+async def test_guarded_delete_proceeds_without_other_attendees(attendees: list):
+    mock_service = _guarded_delete_service(
+        {"id": "evt123", "etag": '"v1"', "attendees": attendees}
+    )
+
+    await _guarded_delete(mock_service, only_if_no_attendees=True)
+
+    _assert_targeted_event(mock_service)
+    delete_request = mock_service.events().delete.return_value
+    delete_request.execute.assert_called_once()
+    assert delete_request.headers == {"If-Match": '"v1"'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event", "match"),
+    [
+        (
+            {
+                "etag": '"v1"',
+                "attendees": [
+                    {"email": "owner@example.com", "self": True},
+                    {"email": "guest@example.com"},
+                ],
+            },
+            "1 attendee",
+        ),
+        (
+            {"etag": '"v1"', "attendees": [{"email": "owner@example.com"}]},
+            "1 attendee",
+        ),
+        (
+            {
+                "etag": '"v1"',
+                "attendees": [
+                    {"email": "owner@example.com", "self": True, "additionalGuests": 2}
+                ],
+            },
+            "2 attendee",
+        ),
+        (
+            {"etag": '"v1"', "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=4"]},
+            "recurring series",
+        ),
+    ],
+)
+async def test_guarded_delete_refuses(event: dict, match: str):
+    mock_service = _guarded_delete_service(event)
+
+    with pytest.raises(UserInputError, match=match):
+        await _guarded_delete(mock_service, only_if_no_attendees=True)
+
+    _assert_targeted_event(mock_service)
+    mock_service.events().delete.return_value.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_guarded_delete_refuses_when_event_cannot_be_read():
+    mock_service = Mock()
+    mock_service.events().get().execute = Mock(
+        side_effect=HttpError(SimpleNamespace(status=500, reason="Backend"), b"{}")
+    )
+
+    with pytest.raises(HttpError):
+        await _guarded_delete(mock_service, only_if_no_attendees=True)
+
+    mock_service.events().delete.return_value.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unguarded_delete_skips_attendee_check_and_etag():
+    mock_service = _guarded_delete_service(
+        {"etag": '"v1"', "attendees": [{"email": "guest@example.com"}]}
+    )
+
+    await _guarded_delete(mock_service)
+
+    _assert_targeted_event(mock_service)
+    delete_request = mock_service.events().delete.return_value
+    delete_request.execute.assert_called_once()
+    assert delete_request.headers == {}
+
+
+@pytest.mark.asyncio
+async def test_only_if_no_attendees_rejected_outside_delete():
+    with pytest.raises(UserInputError, match="only to the delete action"):
+        await _unwrap(manage_event)(
+            service=Mock(),
+            user_google_email="owner@example.com",
+            action="update",
+            event_id="evt123",
+            only_if_no_attendees=True,
         )
 
 
