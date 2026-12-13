@@ -69,6 +69,7 @@ from gmail.gmail_helpers import (
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
     MessagePriority,
+    _HIDDEN_FROM_CONVERSATION_LABELS,
     _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
     _build_forward_content,
@@ -94,11 +95,13 @@ from gmail.gmail_helpers import (
     _priority_headers,
     _reject_entity_escaped_html_body,
     _reply_subject,
+    _require_visible_reply_target,
     _resolve_reply_quote,
     _retryable_result_ids,
     _send_as_display_name,
     _send_existing_draft,
     _signature_html_to_text,
+    _skipped_hidden_note,
     _update_draft_addressing,
     _update_rebuild_reasons,
     _wrap_signature_html,
@@ -996,10 +999,6 @@ def _find_attachment_metadata(payload: dict, attachment_id: str) -> Optional[dic
     return None
 
 
-# Gmail web hides these from a conversation, so Reply never targets them.
-_HIDDEN_FROM_CONVERSATION_LABELS = frozenset({"TRASH", "SPAM"})
-
-
 async def _fetch_thread_reply_context(
     service,
     thread_id: str,
@@ -1064,12 +1063,8 @@ async def _fetch_thread_reply_context(
             "date": headers.get("Date", ""),
         }
         message_contexts.append(context)
-        # Automatic selection only considers actual sent or received messages
-        # that Gmail web shows in the conversation: it hides Trash and Spam
-        # (behind "N deleted messages") and renders a reaction as a chip on its
-        # parent, so Reply there answers the latest message outside those. Keep
-        # every context above so an explicit In-Reply-To can still resolve to
-        # the exact message the caller selected.
+        # Automatic selection skips what Gmail web hides from the conversation;
+        # every context stays above so an explicit In-Reply-To can target any.
         if not context["message_id"] or "DRAFT" in labels:
             continue
         if _HIDDEN_FROM_CONVERSATION_LABELS & set(labels):
@@ -1108,39 +1103,6 @@ async def _fetch_thread_reply_context(
         # Trash/Spam messages newer than an automatically chosen target.
         "skipped_hidden": 0 if in_reply_to else hidden_since_last_eligible,
     }
-
-
-def _skipped_hidden_note(reply_context: Optional[Dict[str, Any]]) -> str:
-    """Say when newer Trash or Spam messages were passed over for the reply target."""
-    skipped = (reply_context or {}).get("skipped_hidden", 0)
-    if not skipped:
-        return ""
-    return (
-        f" Note: {skipped} newer message(s) in this thread are in Trash or Spam, "
-        "so this replies to the latest message outside them, as Gmail web does. "
-        "To reply to one of them, pass its Message-ID as in_reply_to."
-    )
-
-
-def _require_visible_reply_target(
-    thread_id: str, reply_context: Optional[Dict[str, Any]]
-) -> None:
-    """Refuse an automatic reply when every message in the thread is hidden.
-
-    Gmail web lists such a conversation only under Trash or Spam, so outside
-    them there is nothing to reply to. Replying from there anyway is a
-    deliberate pick, which here is an explicit in_reply_to. Falling back to
-    the newest hidden message could answer a spammer or quote a deleted
-    message, and sending with no target loses the thread headers.
-    """
-    if not reply_context or reply_context.get("target"):
-        return
-    if reply_context.get("skipped_hidden", 0):
-        raise UserInputError(
-            f"Every message in thread '{thread_id}' is in Trash or Spam, so there "
-            "is nothing to reply to, as in Gmail web. Restore a message, or pass "
-            "in_reply_to with its Message-ID."
-        )
 
 
 async def _fetch_thread_message_ids(service, thread_id: str) -> List[str]:
@@ -2838,8 +2800,8 @@ async def send_gmail_message(
         user_google_email (str): The user's Google email address. Required for authentication.
         thread_id (Optional[str]): Optional Gmail thread ID to reply within. When
             in_reply_to is omitted, replies to the latest non-draft message outside
-            Trash and Spam with an RFC Message-ID; when every message is in Trash or
-            Spam this fails, as there is nothing to reply to in Gmail web.
+            Trash and Spam with an RFC Message-ID, and fails when the only such messages
+            are in Trash or Spam.
         in_reply_to (Optional[str]): Optional RFC Message-ID to explicitly reply to
             a specific message. Omit to reply to the latest eligible message.
         references (Optional[str]): Optional RFC Message-ID ancestry chain. Normally
@@ -3650,8 +3612,8 @@ async def draft_gmail_message(
             returns no usable entry or settings access is not authorized.
         thread_id (Optional[str]): Optional Gmail thread ID to reply within. When
             in_reply_to is omitted, replies to the latest non-draft message outside
-            Trash and Spam with an RFC Message-ID; when every message is in Trash or
-            Spam this fails, as there is nothing to reply to in Gmail web.
+            Trash and Spam with an RFC Message-ID, and fails when the only such messages
+            are in Trash or Spam.
         in_reply_to (Optional[str]): Optional RFC Message-ID to explicitly reply to
             a specific message. Omit to reply to the latest eligible message.
         references (Optional[str]): Optional RFC Message-ID ancestry chain. Normally
@@ -4154,7 +4116,7 @@ async def draft_gmail_message(
         )
         return (
             f"Draft updated{attachment_info}! Draft ID: {draft_id}{quote_note}"
-            + _STALE_GMAIL_TAB_WARNING
+            f"{skipped_note}{_STALE_GMAIL_TAB_WARNING}"
         )
 
     # Create the draft

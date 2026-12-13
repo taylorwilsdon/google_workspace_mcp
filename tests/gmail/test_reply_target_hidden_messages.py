@@ -1,17 +1,16 @@
 """Automatic reply-target selection skips Trash and Spam, as Gmail web does.
 
-The fixture reproduces the header shapes of a real thread (anonymized: the
-addresses, names and IDs are synthetic) in which the four newest messages had
-been moved to Trash, so the reply went to an older message. Two clients are
-mixed in: desktop and mobile Outlook (different host prefixes), Spark, and
-Gmail itself, which spells the header ``Message-Id``.
+The fixture replays the header shapes of an anonymized real thread whose four
+newest messages were in Trash, mixing Outlook, Spark and Gmail clients.
 """
 
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
-from gmail.gmail_tools import _fetch_thread_reply_context, _skipped_hidden_note
+from gmail.gmail_helpers import _skipped_hidden_note
+from gmail.gmail_tools import _fetch_thread_reply_context
 
 OUTLOOK_MOBILE = "DB8P000MB0000.EURP000.PROD.OUTLOOK.COM"
 OUTLOOK_DESKTOP = "PR3P000MB0000.EURP000.PROD.OUTLOOK.COM"
@@ -19,7 +18,15 @@ SENDER = "Parent Sender <parent@example.com>"
 OWNER = "Account Owner <owner@example.com>"
 
 
-def _msg(gmail_id, message_id, date, labels, *, from_value, id_header="Message-ID"):
+def _msg(
+    gmail_id: str,
+    message_id: str,
+    date: str,
+    labels: list[str],
+    *,
+    from_value: str,
+    id_header: str = "Message-ID",
+) -> dict[str, Any]:
     return {
         "id": gmail_id,
         "labelIds": labels,
@@ -35,7 +42,7 @@ def _msg(gmail_id, message_id, date, labels, *, from_value, id_header="Message-I
     }
 
 
-def _incident_thread():
+def _incident_thread() -> list[dict[str, Any]]:
     """The thread as it stood when the mis-targeted reply was sent."""
     inbox = ["IMPORTANT", "CATEGORY_PERSONAL"]
     return [
@@ -127,7 +134,7 @@ def _incident_thread():
     ]
 
 
-def _service(messages):
+def _service(messages: list[dict[str, Any]]) -> Mock:
     service = Mock()
     service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
         "messages": messages
@@ -135,26 +142,26 @@ def _service(messages):
     return service
 
 
-def _untrashed(messages):
+def _untrashed(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for message in messages:
         message["labelIds"] = [x for x in message["labelIds"] if x != "TRASH"]
     return messages
 
 
 @pytest.mark.asyncio
-async def test_newer_trashed_messages_are_skipped_and_counted():
+async def test_newer_trashed_messages_are_skipped_and_counted() -> None:
     context = await _fetch_thread_reply_context(_service(_incident_thread()), "t1")
 
     assert context["target"]["message_id"] == f"<B7@{OUTLOOK_DESKTOP}>"
     # m03/m04 are older than the target, so only the four after it count.
     assert context["skipped_hidden"] == 4
     note = _skipped_hidden_note(context)
-    assert "4 newer message(s)" in note
+    assert "skipped 4 newer" in note
     assert "in_reply_to" in note
 
 
 @pytest.mark.asyncio
-async def test_restored_thread_targets_latest_message_across_clients():
+async def test_restored_thread_targets_latest_message_across_clients() -> None:
     context = await _fetch_thread_reply_context(
         _service(_untrashed(_incident_thread())), "t1"
     )
@@ -167,7 +174,7 @@ async def test_restored_thread_targets_latest_message_across_clients():
 
 
 @pytest.mark.asyncio
-async def test_spam_is_skipped_like_trash():
+async def test_spam_is_skipped_like_trash() -> None:
     messages = _untrashed(_incident_thread())
     messages[-1]["labelIds"] = ["SPAM"]
 
@@ -178,7 +185,7 @@ async def test_spam_is_skipped_like_trash():
 
 
 @pytest.mark.asyncio
-async def test_explicit_in_reply_to_reports_nothing_skipped():
+async def test_explicit_in_reply_to_reports_nothing_skipped() -> None:
     context = await _fetch_thread_reply_context(
         _service(_incident_thread()), "t1", in_reply_to=f"<C11@{OUTLOOK_MOBILE}>"
     )
@@ -188,7 +195,7 @@ async def test_explicit_in_reply_to_reports_nothing_skipped():
 
 
 @pytest.mark.asyncio
-async def test_drafts_after_target_are_not_counted_as_hidden():
+async def test_drafts_after_target_are_not_counted_as_hidden() -> None:
     messages = _untrashed(_incident_thread())
     messages.append(
         _msg(
