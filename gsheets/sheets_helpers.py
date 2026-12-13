@@ -2245,43 +2245,29 @@ async def _insert_cell_comment(
     return comment_id
 
 
-async def _append_values(
+async def _write_values(
     service,
     spreadsheet_id: str,
     range_name: str,
+    values: List[List[Any]],
     value_input_option: str,
-    body: dict,
+    append: bool,
 ) -> dict:
-    """Append rows after the table found in range_name; return the update summary.
-
-    The returned dict has the same keys as a values.update response
-    (updatedRange, updatedRows, updatedColumns, updatedCells, updatedData).
-    """
+    """Overwrite range_name with values, or append them after its data; return the update summary."""
+    # NOTE: This increases response payload/shape by including `updatedData`, but lets
+    # us detect Sheets error tokens (e.g. "#VALUE!", "#REF!") without an extra read.
+    request = {
+        "spreadsheetId": spreadsheet_id,
+        "range": range_name,
+        "valueInputOption": value_input_option,
+        "includeValuesInResponse": True,
+        "responseValueRenderOption": "FORMATTED_VALUE",
+        "body": {"values": values},
+    }
+    values_api = service.spreadsheets().values()
+    if not append:
+        return await asyncio.to_thread(values_api.update(**request).execute)
     response = await asyncio.to_thread(
-        service.spreadsheets()
-        .values()
-        .append(
-            spreadsheetId=spreadsheet_id,
-            range=range_name,
-            valueInputOption=value_input_option,
-            insertDataOption="INSERT_ROWS",
-            includeValuesInResponse=True,
-            responseValueRenderOption="FORMATTED_VALUE",
-            body=body,
-        )
-        .execute
+        values_api.append(insertDataOption="INSERT_ROWS", **request).execute
     )
-    return response.get("updates") or {}
-
-
-async def _batch_clear_ranges(
-    service, spreadsheet_id: str, ranges: List[str]
-) -> List[str]:
-    """Clear several ranges in one values.batchClear call; return the cleared ranges."""
-    response = await asyncio.to_thread(
-        service.spreadsheets()
-        .values()
-        .batchClear(spreadsheetId=spreadsheet_id, body={"ranges": ranges})
-        .execute
-    )
-    return response.get("clearedRanges") or list(ranges)
+    return response.get("updates", {})

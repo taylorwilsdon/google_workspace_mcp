@@ -25,8 +25,6 @@ from core.utils import (
 from core.comments import create_comment_tools
 from gdrive.drive_helpers import flag_incomplete_search, move_new_file_to_folder
 from gsheets.sheets_helpers import (
-    _append_values,
-    _batch_clear_ranges,
     CONDITION_TYPES,
     MAX_READ_SHEET_ROWS,
     _a1_range_for_values,
@@ -60,6 +58,7 @@ from gsheets.sheets_helpers import (
     _read_delimited_file_values,
     _select_sheet,
     _values_contain_sheets_errors,
+    _write_values,
 )
 
 # Configure module logger
@@ -406,7 +405,6 @@ async def modify_sheet_values(
     paste_type: str = "PASTE_NORMAL",
     file_path: Optional[str] = None,
     append: bool = False,
-    clear_ranges: Optional[StringList] = None,
 ) -> str:
     """
     Modifies values in a specific range of a Google Sheet - can write, update, or clear values,
@@ -438,11 +436,8 @@ async def modify_sheet_values(
         file_path (Optional[str]): Local .csv or .tsv file (UTF-8) whose rows are written instead of values,
             with value_input_option applied. range_name may be just the top-left cell (e.g., "Sheet1!A2"
             to load below a header row). Use instead of values, chips, source_range, or clear_values.
-        append (bool): When writing rows, append them after the last row of data of the
-            table found in range_name (values.append, inserting new rows) instead of overwriting
-            range_name. Works on any range, e.g. "Sheet1!A:D"; no named table needed. Defaults to False.
-        clear_ranges (Optional[List[str]]): With clear_values=True, more A1 ranges to clear in the
-            same call as range_name (values.batchClear), e.g. ["Sheet1!A2:D", "Recap!B5"].
+        append (bool): Insert the rows after the logical table found by searching range_name
+            (e.g. "Sheet1!A:D") instead of overwriting range_name. No named table needed. Defaults to False.
 
     Returns:
         str: Confirmation message of the successful modification operation.
@@ -465,8 +460,6 @@ async def modify_sheet_values(
 
     if append and (clear_values or chips is not None or source_range is not None):
         raise UserInputError("'append' only applies when writing rows.")
-    if clear_ranges and not clear_values:
-        raise UserInputError("'clear_ranges' requires clear_values=True.")
 
     if source_range is not None:
         if values is not None or clear_values or chips is not None:
@@ -528,18 +521,7 @@ async def modify_sheet_values(
             "Provide 'values', 'chips', or 'source_range', or set 'clear_values' to True."
         )
 
-    if clear_values and clear_ranges:
-        cleared = await _batch_clear_ranges(
-            service, spreadsheet_id, [range_name, *clear_ranges]
-        )
-        text_output = (
-            f"Successfully cleared {len(cleared)} ranges ({', '.join(cleared)}) "
-            f"in spreadsheet {spreadsheet_id} for {user_google_email}."
-        )
-        logger.info(
-            f"Successfully cleared {len(cleared)} ranges for {user_google_email}."
-        )
-    elif clear_values:
+    if clear_values:
         result = await asyncio.to_thread(
             service.spreadsheets()
             .values()
@@ -553,29 +535,9 @@ async def modify_sheet_values(
             f"Successfully cleared range '{cleared_range}' for {user_google_email}."
         )
     else:
-        body = {"values": values}
-
-        # NOTE: includeValuesInResponse increases the response payload by including
-        # `updatedData`, but lets us detect Sheets error tokens (e.g. "#VALUE!",
-        # "#REF!") without an extra read.
-        if append:
-            result = await _append_values(
-                service, spreadsheet_id, range_name, value_input_option, body
-            )
-        else:
-            result = await asyncio.to_thread(
-                service.spreadsheets()
-                .values()
-                .update(
-                    spreadsheetId=spreadsheet_id,
-                    range=range_name,
-                    valueInputOption=value_input_option,
-                    includeValuesInResponse=True,
-                    responseValueRenderOption="FORMATTED_VALUE",
-                    body=body,
-                )
-                .execute
-            )
+        result = await _write_values(
+            service, spreadsheet_id, range_name, values, value_input_option, append
+        )
 
         updated_cells = result.get("updatedCells", 0)
         updated_rows = result.get("updatedRows", 0)
@@ -604,15 +566,13 @@ async def modify_sheet_values(
                 )
 
         if append:
-            text_output = (
-                f"Successfully appended to '{result.get('updatedRange', range_name)}' in spreadsheet {spreadsheet_id} for {user_google_email}. "
-                f"Updated: {updated_cells} cells, {updated_rows} rows, {updated_columns} columns."
-            )
+            outcome = f"appended to '{result.get('updatedRange', range_name)}'"
         else:
-            text_output = (
-                f"Successfully updated range '{range_name}' in spreadsheet {spreadsheet_id} for {user_google_email}. "
-                f"Updated: {updated_cells} cells, {updated_rows} rows, {updated_columns} columns."
-            )
+            outcome = f"updated range '{range_name}'"
+        text_output = (
+            f"Successfully {outcome} in spreadsheet {spreadsheet_id} for {user_google_email}. "
+            f"Updated: {updated_cells} cells, {updated_rows} rows, {updated_columns} columns."
+        )
         text_output += detailed_errors_section
         logger.info(
             f"Successfully updated {updated_cells} cells for {user_google_email}."
