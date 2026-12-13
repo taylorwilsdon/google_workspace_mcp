@@ -30,6 +30,7 @@ A1_PART_REGEX = re.compile(r"^([A-Za-z]*)(\d*)$")
 SHEET_TITLE_SAFE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 COLUMN_LETTER_REGEX = re.compile(r"^[A-Za-z]+$")
 QUOTED_SHEET_ONLY_REGEX = re.compile(r"^'(?:[^']|'')+'$")
+QUOTED_SHEET_PREFIX_REGEX = re.compile(r"'((?:[^']|'')*)'!")
 MERGE_TYPES = ("MERGE_ALL", "MERGE_COLUMNS", "MERGE_ROWS")
 PASTE_TYPES = (
     "PASTE_NORMAL",
@@ -82,7 +83,8 @@ def _split_sheet_and_range(range_name: str) -> tuple[Optional[str], str]:
         return None, range_name
 
     if range_name.startswith("'"):
-        closing = range_name.find("'!")
+        match = QUOTED_SHEET_PREFIX_REGEX.match(range_name)
+        closing = match.end(1) if match else range_name.find("'!")
         if closing != -1:
             sheet_name = range_name[1:closing].replace("''", "'")
             a1_range = range_name[closing + 2 :]
@@ -227,6 +229,11 @@ def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
 
     start_col, start_row = _parse_a1_part(start)
     end_col, end_row = _parse_a1_part(end)
+
+    if start_row is not None and end_row is not None and start_row > end_row:
+        start_row, end_row = end_row, start_row
+    if start_col is not None and end_col is not None and start_col > end_col:
+        start_col, end_col = end_col, start_col
 
     grid_range = {"sheetId": sheet_id}
     if start_row is not None:
@@ -933,7 +940,9 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     sheet_id = grid_range.get("sheetId")
     if sheet_id is None and 0 in sheet_titles:
         sheet_id = 0
-    sheet_title = sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    sheet_title = _quote_sheet_title_for_a1(
+        sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    )
 
     start_row = grid_range.get("startRowIndex")
     end_row = grid_range.get("endRowIndex")
