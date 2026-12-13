@@ -856,7 +856,8 @@ async def manage_task(
         title (Optional[str]): The title of the task. Required for "create", optional for "update".
         notes (Optional[str]): Notes/description for the task. Used by "create" and "update" actions.
         status (Optional[str]): Task status ("needsAction" or "completed"). Used by "update" action.
-        due (Optional[str]): Due date in RFC 3339 format (e.g., "2024-12-31T00:00:00Z"). Only the date is stored; the time is dropped. Used by "create" and "update" actions.
+        due (Optional[str]): Due date in RFC 3339 format (e.g., "2024-12-31T00:00:00Z").
+            Only the date is stored; the time is dropped. Used by "create" and "update" actions.
         parent (Optional[str]): Parent task ID (for subtasks). Used by "create" and "move" actions.
         previous (Optional[str]): Previous sibling task ID (for positioning). Used by "create" and "move" actions.
         destination_task_list (Optional[str]): Destination task list ID (for moving between lists). Used by "move" action.
