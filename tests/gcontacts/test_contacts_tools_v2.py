@@ -606,6 +606,21 @@ class TestMergePhones:
         result = _merge_phones(existing, remove, "remove")
         assert result == []
 
+    def test_merge_deduplicates_within_new_phones(self) -> None:
+        new = [{"value": "+15551234567"}, {"value": "+1 555-123-4567"}]
+        result = _merge_phones([], new, "merge")
+        assert result == [{"value": "+15551234567"}]
+
+    def test_merge_deduplicates_value_without_digits(self) -> None:
+        new = [{"value": "ABC"}, {"value": "xyz"}]
+        result = _merge_phones([{"value": "abc"}], new, "merge")
+        assert result == [{"value": "abc"}, {"value": "xyz"}]
+
+    def test_remove_matches_value_without_digits(self) -> None:
+        existing = [{"value": "abc"}, {"value": "xyz"}]
+        result = _merge_phones(existing, [{"value": "abc"}], "remove")
+        assert result == [{"value": "xyz"}]
+
 
 # =============================================================================
 # _merge_emails
