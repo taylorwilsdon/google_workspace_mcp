@@ -305,6 +305,14 @@ def _format_person(person: Optional[Dict[str, Any]]) -> Optional[str]:
     return None
 
 
+def _format_freebusy_errors(errors: List[Dict[str, Any]]) -> List[str]:
+    """Format freebusy calendar or group errors as indented output lines."""
+    return ["  Errors:"] + [
+        f"    - {error.get('domain', 'unknown')}: {error.get('reason', 'unknown')}"
+        for error in errors
+    ]
+
+
 def _format_event_detail_lines(
     item: Dict[str, Any],
     prefix: str,
@@ -661,20 +669,21 @@ def _correct_time_format_for_api(
         )
         return formatted
 
-    # Handle offset-free date-time format (YYYY-MM-DDTHH:MM:SS)
+    # Handle offset-free date-time formats
     if (
-        len(time_str) == 19
+        len(time_str) >= 16
         and time_str[10] == "T"
-        and time_str.count(":") == 2
         and not (
-            time_str.endswith("Z") or ("+" in time_str[10:]) or ("-" in time_str[10:])
+            time_str.upper().endswith("Z")
+            or ("+" in time_str[10:])
+            or ("-" in time_str[10:])
         )
     ):
         try:
-            naive = datetime.datetime.strptime(time_str, "%Y-%m-%dT%H:%M:%S")
+            naive = datetime.datetime.fromisoformat(time_str)
         except ValueError:
             logger.warning(
-                f"{param_name} '{time_str}' looks like it needs 'Z' but is not valid YYYY-MM-DDTHH:MM:SS. Using as is."
+                f"{param_name} '{time_str}' looks like it needs 'Z' but is not a valid ISO 8601 date-time. Using as is."
             )
             return time_str
         formatted = _naive_to_utc_rfc3339(naive, param_name, timezone)
