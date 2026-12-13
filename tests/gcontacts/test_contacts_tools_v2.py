@@ -11,17 +11,14 @@ Covers:
 - Internal PBX type
 """
 
-import json
 import os
-from difflib import unified_diff
 from pathlib import Path
 import sys
 import warnings
 
-import pytest
-
 from core.server import server
 from core.tool_registry import get_tool_components
+from tests.golden_utils import assert_matches_golden
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
@@ -568,6 +565,62 @@ class TestMergePhones:
         result = _merge_phones(existing, [], "replace")
         assert result == []
 
+    def test_merge_deduplicates_displayed_value_when_canonical_form_differs(
+        self,
+    ) -> None:
+        existing = [
+            {
+                "value": "(555) 123-4567",
+                "canonicalForm": "+15551234567",
+                "type": "mobile",
+            }
+        ]
+        new = [{"value": "(555) 123-4567", "type": "mobile"}]
+        result = _merge_phones(existing, new, "merge")
+        assert result == existing
+
+    def test_remove_matches_canonical_form(self) -> None:
+        existing = [
+            {
+                "value": "(555) 123-4567",
+                "canonicalForm": "+15551234567",
+                "type": "mobile",
+            },
+            {"value": "+78482123456", "type": "work"},
+        ]
+        remove = [{"value": "+15551234567"}]
+        result = _merge_phones(existing, remove, "remove")
+        assert result == [{"value": "+78482123456", "type": "work"}]
+
+    def test_remove_matches_displayed_value_when_canonical_form_differs(
+        self,
+    ) -> None:
+        existing = [
+            {
+                "value": "(555) 123-4567",
+                "canonicalForm": "+15551234567",
+                "type": "mobile",
+            }
+        ]
+        remove = [{"value": "555-123-4567"}]
+        result = _merge_phones(existing, remove, "remove")
+        assert result == []
+
+    def test_merge_deduplicates_within_new_phones(self) -> None:
+        new = [{"value": "+15551234567"}, {"value": "+1 555-123-4567"}]
+        result = _merge_phones([], new, "merge")
+        assert result == [{"value": "+15551234567"}]
+
+    def test_merge_deduplicates_value_without_digits(self) -> None:
+        new = [{"value": "ABC"}, {"value": "xyz"}]
+        result = _merge_phones([{"value": "abc"}], new, "merge")
+        assert result == [{"value": "abc"}, {"value": "xyz"}]
+
+    def test_remove_matches_value_without_digits(self) -> None:
+        existing = [{"value": "abc"}, {"value": "xyz"}]
+        result = _merge_phones(existing, [{"value": "abc"}], "remove")
+        assert result == [{"value": "xyz"}]
+
 
 # =============================================================================
 # _merge_emails
@@ -746,7 +799,6 @@ class TestBuildPersonBodyBatch:
 class TestContactsToolSchemaGolden:
     def test_contacts_tool_schema_matches_golden(self):
         generated = _schema_subset()
-        golden = json.loads(SCHEMA_GOLDEN_PATH.read_text())
 
         manage_contact_props = generated["manage_contact"]["properties"]
         manage_contact_defs = generated["manage_contact"]["$defs"]
@@ -778,16 +830,4 @@ class TestContactsToolSchemaGolden:
             "$ref": "#/$defs/PhoneInput"
         }
 
-        if generated != golden:
-            expected = json.dumps(golden, indent=2, sort_keys=True).splitlines()
-            actual = json.dumps(generated, indent=2, sort_keys=True).splitlines()
-            diff = "\n".join(
-                unified_diff(
-                    expected,
-                    actual,
-                    fromfile=str(SCHEMA_GOLDEN_PATH),
-                    tofile="generated",
-                    lineterm="",
-                )
-            )
-            pytest.fail(f"Contacts tool schema drifted from golden:\n{diff}")
+        assert_matches_golden(generated, SCHEMA_GOLDEN_PATH, "Contacts")
