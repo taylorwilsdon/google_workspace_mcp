@@ -1,11 +1,14 @@
-"""export_doc_to_pdf: single Doc tab, single sheet, page setup, replace_existing."""
+"""export_doc_to_pdf: single Doc tab, single sheet, page setup."""
 
+from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from fastmcp.exceptions import ValidationError
 
+from core.server import server
 from core.utils import UserInputError
 from gdocs import docs_pdf_export
 from gdocs.docs_pdf_export import (
@@ -20,18 +23,25 @@ from gdocs.docs_tools import export_doc_to_pdf
 PDF = b"%PDF-1.4\n%fake\n"
 
 
-def _unwrap(tool):
+def _status_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "https://x")
+    return httpx.HTTPStatusError(
+        "boom", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+def _unwrap(tool: Any) -> Callable[..., Any]:
     fn = tool.fn if hasattr(tool, "fn") else tool
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
     return fn
 
 
-def _query(url):
+def _query(url: str) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
 
 
-def _drive(mime_type, name="Report"):
+def _drive(mime_type: str, name: str = "Report") -> MagicMock:
     service = MagicMock()
     service._http.credentials.token = "tok"
     service.files().get().execute.return_value = {
@@ -40,24 +50,19 @@ def _drive(mime_type, name="Report"):
         "mimeType": mime_type,
         "webViewLink": "https://docs.google.com/x",
     }
-    service.files().list().execute.return_value = {"files": []}
     service.files().create().execute.return_value = {
         "id": "NEW",
         "webViewLink": "https://drive/new",
     }
-    service.files().update().execute.return_value = {
-        "id": "OLD",
-        "webViewLink": "https://drive/old",
-    }
     return service
 
 
-def test_doc_tab_url():
+def test_doc_tab_url() -> None:
     q = _query(build_doc_tab_export_url("D", "t.abc"))
     assert q == {"format": "pdf", "tab": "t.abc"}
 
 
-def test_sheet_url_maps_page_setup():
+def test_sheet_url_maps_page_setup() -> None:
     url = build_sheet_export_url(
         "S",
         261485773,
@@ -92,32 +97,40 @@ def test_sheet_url_maps_page_setup():
     }
 
 
-def test_sheet_url_sends_only_given_options():
+def test_sheet_url_sends_only_given_options() -> None:
     assert _query(build_sheet_export_url("S", 0, None)) == {
         "format": "pdf",
         "gid": "0",
     }
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "setup, message",
     [
-        ({"orientation": "landscape"}, "Unknown page_setup keys"),
+        ({"orientation": "landscape"}, "page_setup.orientation"),
         ({"fit": "stretch"}, "page_setup.fit"),
-        ({"margins": {"inner": 1}}, "page_setup.margins"),
+        ({"margins": {"inner": 1}}, "page_setup.margins.inner"),
     ],
 )
-def test_sheet_url_rejects_bad_setup(setup, message):
-    with pytest.raises(UserInputError, match=message):
-        build_sheet_export_url("S", 0, setup)
+async def test_tool_rejects_bad_page_setup(setup: dict[str, Any], message: str) -> None:
+    tool = await server.get_tool("export_doc_to_pdf")
+    with pytest.raises(ValidationError, match=message):
+        await tool.run(
+            {
+                "user_google_email": "u@example.com",
+                "document_id": "S",
+                "page_setup": setup,
+            }
+        )
 
 
-def test_range_needs_a_sheet():
+def test_range_needs_a_sheet() -> None:
     with pytest.raises(UserInputError, match="range needs"):
         build_sheet_export_url("S", None, {"range": "A1:B2"})
 
 
-def _api(result):
+def _api(result: dict[str, Any]) -> MagicMock:
     api = MagicMock()
     api.documents().get().execute.return_value = result
     api.spreadsheets().get().execute.return_value = result
@@ -125,7 +138,7 @@ def _api(result):
 
 
 @pytest.mark.asyncio
-async def test_unknown_tab_lists_tabs():
+async def test_unknown_tab_lists_tabs() -> None:
     doc = {
         "tabs": [
             {"tabProperties": {"tabId": "t.1", "title": "2026-10"}},
@@ -143,7 +156,7 @@ async def test_unknown_tab_lists_tabs():
 
 
 @pytest.mark.asyncio
-async def test_resolve_sheet_by_name_or_gid():
+async def test_resolve_sheet_by_name_or_gid() -> None:
     meta = {
         "sheets": [
             {"properties": {"sheetId": 1, "title": "2026-10"}},
@@ -165,7 +178,7 @@ async def test_resolve_sheet_by_name_or_gid():
 
 
 @pytest.mark.asyncio
-async def test_fetch_pdf_rejects_sign_in_page():
+async def test_fetch_pdf_rejects_sign_in_page() -> None:
     html = b"<!DOCTYPE html><html>Sign in</html>"
     with patch.object(
         docs_pdf_export, "download_http_url_bytes", AsyncMock(return_value=html)
@@ -176,12 +189,8 @@ async def test_fetch_pdf_rejects_sign_in_page():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [429, 501, 503])
-async def test_fetch_pdf_retries_once_on_429_and_5xx(status):
-    request = httpx.Request("GET", "https://x")
-    error = httpx.HTTPStatusError(
-        "boom", request=request, response=httpx.Response(status, request=request)
-    )
-    download = AsyncMock(side_effect=[error, PDF])
+async def test_fetch_pdf_retries_once_on_429_and_5xx(status: int) -> None:
+    download = AsyncMock(side_effect=[_status_error(status), PDF])
     with (
         patch.object(docs_pdf_export, "download_http_url_bytes", download),
         patch.object(docs_pdf_export, "_RETRY_DELAY_SECONDS", 0),
@@ -192,12 +201,26 @@ async def test_fetch_pdf_retries_once_on_429_and_5xx(status):
 
 
 @pytest.mark.asyncio
-async def test_doc_tab_export_names_and_creates_pdf():
+@pytest.mark.parametrize("statuses", [[403], [503, 503]])
+async def test_fetch_pdf_gives_up(statuses: list[int]) -> None:
+    download = AsyncMock(side_effect=[_status_error(s) for s in statuses])
+    with (
+        patch.object(docs_pdf_export, "download_http_url_bytes", download),
+        patch.object(docs_pdf_export, "_RETRY_DELAY_SECONDS", 0),
+    ):
+        with pytest.raises(UserInputError, match=f"HTTP {statuses[-1]}"):
+            await fetch_pdf(_drive(""), "https://x", "f")
+    assert download.await_count == len(statuses)
+
+
+@pytest.mark.asyncio
+async def test_doc_tab_export_names_and_creates_pdf() -> None:
     drive = _drive(docs_pdf_export.DOC_MIME_TYPE, name="Status Report")
     with (
-        patch("gdocs.docs_tools.resolve_doc_tab", AsyncMock(return_value="2026-11")),
+        patch.object(
+            docs_pdf_export, "resolve_doc_tab", AsyncMock(return_value="2026-11")
+        ),
         patch("gdocs.docs_tools.fetch_pdf", AsyncMock(return_value=PDF)) as fetch,
-        patch("gdocs.docs_tools.count_pdf_pages", return_value=1),
     ):
         result = await _unwrap(export_doc_to_pdf)(
             service=drive,
@@ -213,16 +236,17 @@ async def test_doc_tab_export_names_and_creates_pdf():
         "mimeType": "application/pdf",
         "parents": ["FOLDER"],
     }
+    assert "exported 'Status Report' (2026-11) to PDF" in result
     assert "saved to Drive as 'Status Report - 2026-11.pdf'" in result
-    assert "1 page)" in result
 
 
 @pytest.mark.asyncio
-async def test_replace_existing_updates_same_file():
+async def test_sheet_name_with_page_setup_exports_one_sheet() -> None:
     drive = _drive(docs_pdf_export.SHEET_MIME_TYPE, name="Timecard")
-    drive.files().list().execute.return_value = {"files": [{"id": "OLD"}]}
     with (
-        patch("gdocs.docs_tools.resolve_sheet", AsyncMock(return_value=(7, "2026-11"))),
+        patch.object(
+            docs_pdf_export, "resolve_sheet", AsyncMock(return_value=(7, "2026-11"))
+        ),
         patch("gdocs.docs_tools.fetch_pdf", AsyncMock(return_value=PDF)) as fetch,
     ):
         result = await _unwrap(export_doc_to_pdf)(
@@ -232,20 +256,18 @@ async def test_replace_existing_updates_same_file():
             sheet_name="2026-11",
             page_setup={"size": "letter", "portrait": False},
             pdf_filename="Timecard 2026-11",
-            replace_existing=True,
         )
     q = _query(fetch.await_args.args[1])
     assert (q["gid"], q["size"], q["portrait"]) == ("7", "letter", "false")
-    assert drive.files().update.call_args.kwargs["fileId"] == "OLD"
-    list_query = drive.files().list.call_args.kwargs["q"]
-    assert "name = 'Timecard 2026-11.pdf'" in list_query
-    assert "'root' in parents" in list_query
-    assert "replaced the content of 'Timecard 2026-11.pdf' (ID: OLD" in result
+    assert "saved to Drive as 'Timecard 2026-11.pdf'" in result
 
 
 @pytest.mark.asyncio
-async def test_whole_file_export_still_uses_drive_api():
-    drive = _drive(docs_pdf_export.DOC_MIME_TYPE, name="Doc")
+@pytest.mark.parametrize(
+    "mime", [docs_pdf_export.DOC_MIME_TYPE, docs_pdf_export.SHEET_MIME_TYPE]
+)
+async def test_whole_file_export_still_uses_drive_api(mime: str) -> None:
+    drive = _drive(mime, name="Doc")
     with (
         patch("gdocs.docs_tools.download_media_bytes", AsyncMock(return_value=PDF)),
         patch("gdocs.docs_tools.fetch_pdf", AsyncMock()) as fetch,
@@ -254,7 +276,29 @@ async def test_whole_file_export_still_uses_drive_api():
             service=drive, user_google_email="u@example.com", document_id="D"
         )
     fetch.assert_not_awaited()
-    assert "saved to Drive as 'Doc_PDF.pdf'" in result
+    assert result == (
+        f"Successfully exported 'Doc' to PDF and saved to Drive as 'Doc_PDF.pdf' "
+        f"(ID: NEW, {len(PDF)} bytes). PDF: https://drive/new | "
+        "Original: https://docs.google.com/x"
+    )
+
+
+@pytest.mark.asyncio
+async def test_page_setup_without_sheet_exports_every_sheet() -> None:
+    drive = _drive(docs_pdf_export.SHEET_MIME_TYPE, name="Book")
+    with (
+        patch("gdocs.docs_tools.fetch_pdf", AsyncMock(return_value=PDF)) as fetch,
+        patch.object(docs_pdf_export, "resolve_sheet", AsyncMock()) as resolve,
+    ):
+        result = await _unwrap(export_doc_to_pdf)(
+            service=drive,
+            user_google_email="u@example.com",
+            document_id="S",
+            page_setup={"portrait": False},
+        )
+    resolve.assert_not_awaited()
+    assert _query(fetch.await_args.args[1]) == {"format": "pdf", "portrait": "false"}
+    assert "saved to Drive as 'Book_PDF.pdf'" in result
 
 
 @pytest.mark.asyncio
@@ -270,7 +314,9 @@ async def test_whole_file_export_still_uses_drive_api():
         ),
     ],
 )
-async def test_parameters_checked_against_file_type(mime, kwargs, message):
+async def test_parameters_checked_against_file_type(
+    mime: str, kwargs: dict[str, Any], message: str
+) -> None:
     with pytest.raises(UserInputError, match=message):
         await _unwrap(export_doc_to_pdf)(
             service=_drive(mime),
@@ -278,23 +324,3 @@ async def test_parameters_checked_against_file_type(mime, kwargs, message):
             document_id="X",
             **kwargs,
         )
-
-
-@pytest.mark.asyncio
-async def test_find_existing_pdf_follows_pages():
-    from gdocs.docs_pdf_export import find_existing_pdf
-
-    drive = MagicMock()
-    drive.files().list().execute.side_effect = [
-        {"files": [], "nextPageToken": "p2"},
-        {"files": [{"id": "A"}], "nextPageToken": "p3"},
-        {"files": [{"id": "B"}]},
-    ]
-    with pytest.raises(UserInputError, match="More than one"):
-        await find_existing_pdf(drive, "x.pdf", "F")
-
-    drive.files().list().execute.side_effect = [
-        {"files": [], "nextPageToken": "p2"},
-        {"files": [{"id": "A"}]},
-    ]
-    assert await find_existing_pdf(drive, "x.pdf", "F") == "A"

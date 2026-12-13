@@ -83,13 +83,8 @@ from gdocs.docs_pdf_export import (
     DOC_MIME_TYPE,
     SHEET_MIME_TYPE,
     SheetPageSetup,
-    build_doc_tab_export_url,
-    build_sheet_export_url,
-    count_pdf_pages,
     fetch_pdf,
-    find_existing_pdf,
-    resolve_doc_tab,
-    resolve_sheet,
+    resolve_export_url,
     save_pdf,
 )
 from gdocs.docs_plain_text import render_doc_to_plain_text
@@ -2390,8 +2385,7 @@ async def debug_table_structure(
     title="Export Doc to PDF",
     annotations=ToolAnnotations(
         readOnlyHint=False,
-        # replace_existing overwrites the content of an existing PDF.
-        destructiveHint=True,
+        destructiveHint=False,
         idempotentHint=False,
         openWorldHint=True,
     ),
@@ -2408,15 +2402,9 @@ async def export_doc_to_pdf(
     sheet_name: Optional[str] = None,
     gid: Optional[int] = None,
     page_setup: Optional[SheetPageSetup] = None,
-    replace_existing: bool = False,
 ) -> str:
     """
-    Exports a Google Doc or Google Sheet to PDF and saves it to Google Drive.
-
-    Exports the whole file by default. tab_id exports one Doc tab; sheet_name or
-    gid exports one sheet; page_setup sets Sheets paper size, orientation,
-    scaling, gridlines, range and margins. Tab, sheet and page-setup exports use
-    Google's export URLs rather than the Drive API.
+    Exports a Google Doc or Google Sheet, or one Doc tab or sheet, to PDF and saves it to Google Drive.
 
     Args:
         user_google_email: User's Google email address
@@ -2427,13 +2415,12 @@ async def export_doc_to_pdf(
         sheet_name: Sheets only. Export just the sheet with this name
         gid: Sheets only. Export just the sheet with this ID, instead of sheet_name
         page_setup: Sheets only. Any of size ("letter", "a4", ...), portrait (bool), fit ("width", "height", "page", "none"), gridlines, sheet_names, print_title, page_numbers (bools), range (A1, needs a sheet), margins ({"top", "bottom", "left", "right"} in inches), repeat_frozen_rows (bool). Omitted keys keep Google's defaults
-        replace_existing: If a PDF named pdf_filename already exists in the folder, overwrite its content instead of creating a duplicate
 
     Returns:
         str: Confirmation message with PDF file details and links
     """
     logger.info(
-        f"[export_doc_to_pdf] Email={user_google_email}, Doc={document_id}, pdf_filename={pdf_filename}, folder_id={folder_id}, tab_id={tab_id}, sheet_name={sheet_name}, gid={gid}, replace_existing={replace_existing}"
+        f"[export_doc_to_pdf] Email={user_google_email}, Doc={document_id}, pdf_filename={pdf_filename}, folder_id={folder_id}, tab_id={tab_id}, sheet_name={sheet_name}, gid={gid}"
     )
 
     # Get file metadata first to validate the file type
@@ -2457,26 +2444,15 @@ async def export_doc_to_pdf(
     if mime_type not in (DOC_MIME_TYPE, SHEET_MIME_TYPE):
         return f"Error: File '{original_name}' is not a Google Doc or Google Sheet (MIME type: {mime_type}). Only native Google Docs and Sheets can be exported to PDF."
 
-    is_sheet = mime_type == SHEET_MIME_TYPE
-    if is_sheet and tab_id:
-        raise UserInputError(
-            "tab_id is for Google Docs; use sheet_name or gid for a sheet."
-        )
-    if not is_sheet and (sheet_name is not None or gid is not None or page_setup):
-        raise UserInputError("sheet_name, gid and page_setup are for Google Sheets.")
-    if sheet_name is not None and gid is not None:
-        raise UserInputError("Pass sheet_name or gid, not both.")
-
-    part_title = None
-    export_url = None
-    if tab_id:
-        part_title = await resolve_doc_tab(service, document_id, tab_id)
-        export_url = build_doc_tab_export_url(document_id, tab_id)
-    elif is_sheet:
-        if sheet_name is not None or gid is not None:
-            gid, part_title = await resolve_sheet(service, document_id, sheet_name, gid)
-        if gid is not None or page_setup:
-            export_url = build_sheet_export_url(document_id, gid, page_setup)
+    export_url, part_title = await resolve_export_url(
+        service,
+        document_id,
+        mime_type == SHEET_MIME_TYPE,
+        tab_id,
+        sheet_name,
+        gid,
+        page_setup,
+    )
 
     logger.info(f"[export_doc_to_pdf] Exporting {document_id} to PDF")
 
@@ -2503,7 +2479,6 @@ async def export_doc_to_pdf(
             return f"Error: Failed to export document to PDF: {str(e)}"
 
     pdf_size = len(pdf_content)
-    page_count = count_pdf_pages(pdf_content)
 
     # Determine PDF filename
     if not pdf_filename:
@@ -2515,22 +2490,15 @@ async def export_doc_to_pdf(
     elif not pdf_filename.endswith(".pdf"):
         pdf_filename += ".pdf"
 
-    existing_id = None
-    if replace_existing:
-        existing_id = await find_existing_pdf(service, pdf_filename, folder_id)
-
-    # Upload (or replace) the PDF in Drive
     try:
-        uploaded_file = await save_pdf(
-            service, pdf_content, pdf_filename, folder_id, existing_id
-        )
+        uploaded_file = await save_pdf(service, pdf_content, pdf_filename, folder_id)
 
         pdf_file_id = uploaded_file.get("id")
         pdf_web_link = uploaded_file.get("webViewLink", "#")
         pdf_parents = uploaded_file.get("parents", [])
 
         logger.info(
-            f"[export_doc_to_pdf] Successfully {'replaced' if existing_id else 'uploaded'} PDF in Drive: {pdf_file_id}"
+            f"[export_doc_to_pdf] Successfully uploaded PDF to Drive: {pdf_file_id}"
         )
 
         folder_info = ""
@@ -2540,11 +2508,7 @@ async def export_doc_to_pdf(
             folder_info = f" in folder {pdf_parents[0]}"
 
         source = f"'{original_name}'" + (f" ({part_title})" if part_title else "")
-        action = "replaced the content of" if existing_id else "saved to Drive as"
-        pages = (
-            f", {page_count} page{'s' if page_count != 1 else ''}" if page_count else ""
-        )
-        return f"Successfully exported {source} to PDF and {action} '{pdf_filename}' (ID: {pdf_file_id}, {pdf_size:,} bytes{pages}){folder_info}. PDF: {pdf_web_link} | Original: {web_view_link}"
+        return f"Successfully exported {source} to PDF and saved to Drive as '{pdf_filename}' (ID: {pdf_file_id}, {pdf_size:,} bytes){folder_info}. PDF: {pdf_web_link} | Original: {web_view_link}"
 
     except Exception as e:
         return f"Error: Failed to upload PDF to Drive: {str(e)}. PDF was generated successfully ({pdf_size:,} bytes) but could not be saved to Drive."
