@@ -2852,7 +2852,10 @@ _PDF_ATTACHMENT = {
 
 @pytest.mark.asyncio
 @_REPLY_TOOLS
-async def test_reply_with_attachment_uses_web_quote_trail(tool: _ReplyTool) -> None:
+async def test_reply_with_attachment_uses_web_quote_trail(
+    tool: _ReplyTool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("WORKSPACE_MCP_GMAIL_TIMEZONE", raising=False)
     service = _reply_quote_service(
         {
             "messages": [
