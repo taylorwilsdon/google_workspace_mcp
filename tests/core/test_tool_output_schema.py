@@ -44,20 +44,20 @@ def probe_server() -> SecureFastMCP:
         return "described"
 
     @app.tool()
-    def structured() -> dict:
+    def structured() -> dict[str, int]:
         return {"count": 2}
 
     @app.tool(
         output_schema={"type": "object", "properties": {"n": {"type": "integer"}}}
     )
-    def declared() -> dict:
+    def declared() -> dict[str, int]:
         return {"n": 1}
 
     return app
 
 
 @pytest.mark.asyncio
-async def test_text_tools_publish_no_output_schema():
+async def test_text_tools_publish_no_output_schema() -> None:
     async with Client(probe_server()) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
 
@@ -67,7 +67,7 @@ async def test_text_tools_publish_no_output_schema():
 
 
 @pytest.mark.asyncio
-async def test_text_result_is_sent_once_as_plain_text():
+async def test_text_result_is_sent_once_as_plain_text() -> None:
     async with Client(probe_server()) as client:
         result = await client.call_tool("bare", {})
 
@@ -78,7 +78,7 @@ async def test_text_result_is_sent_once_as_plain_text():
 
 
 @pytest.mark.asyncio
-async def test_dict_result_is_still_structured_without_a_wrapper():
+async def test_dict_result_is_still_structured_without_a_wrapper() -> None:
     async with Client(probe_server()) as client:
         result = await client.call_tool("structured", {})
 
@@ -86,7 +86,7 @@ async def test_dict_result_is_still_structured_without_a_wrapper():
 
 
 @pytest.mark.asyncio
-async def test_no_registered_tool_declares_an_output_schema():
+async def test_no_registered_tool_declares_an_output_schema() -> None:
     tools = await server.list_tools(run_middleware=False)
     assert tools
     assert [tool.name for tool in tools if tool.output_schema is not None] == []
