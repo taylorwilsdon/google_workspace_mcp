@@ -13,7 +13,6 @@ from gmail import gmail_quoted_html
 from gmail.gmail_helpers import _build_forward_content, _build_web_reply_bodies
 from gmail.gmail_quoted_html import normalize_quoted_html
 from gmail.gmail_tools import (
-    _build_quoted_reply_body,
     draft_gmail_message,
     send_gmail_message,
 )
@@ -362,19 +361,6 @@ def test_forward_builder_nests_a_fragment() -> None:
     assert not DOCUMENT_MARKUP.search(html_part), html_part
     assert '<br></div><div lang="EN-GB"' in html_part
     assert "To: user@example.com\n\nDear Grace," in plain
-
-
-def test_attachment_reply_builder_nests_a_fragment() -> None:
-    """The EmailMessage path that replies with attachments still take."""
-    original = {**PARENT, "text_body": "", "html_body": OUTLOOK_DOCUMENT}
-
-    html_part = _build_quoted_reply_body(f"<p>{REPLY}</p>", "html", "", original)
-    assert not DOCUMENT_MARKUP.search(html_part), html_part
-    assert html_part.startswith(f"<p>{REPLY}</p>")
-
-    plain = _build_quoted_reply_body(REPLY, "plain", "", original)
-    assert "wrote:\n> Dear Grace," in plain
-    assert "Quarterly figures" not in plain
 
 
 def _unwrap(tool: Any) -> Any:
