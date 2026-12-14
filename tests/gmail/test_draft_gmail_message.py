@@ -842,7 +842,7 @@ async def test_draft_gmail_message_builds_html_attachments_with_mixed_top_level(
 
     assert parsed.get_content_type() == "multipart/mixed"
     assert parsed.get_body(preferencelist=("html",)).get_content().strip() == (
-        "<p>Please see attached.</p>"
+        '<div dir="ltr"><p>Please see attached.</p></div>'
     )
     assert parsed.get_body(preferencelist=("plain",)).get_content().strip() == (
         "Please see attached."
@@ -2568,8 +2568,8 @@ def _reply_quote_service(thread: _ThreadFetch) -> Mock:
     return service
 
 
-def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
-    """The HTML body of the message ``tool`` sent or drafted."""
+def _reply_message(service: Mock, tool: _ReplyTool) -> Any:
+    """The parsed message ``tool`` sent or drafted."""
     users = service.users.return_value
     if tool is send_gmail_message:
         raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
@@ -2577,7 +2577,13 @@ def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
         raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
             "raw"
         ]
-    return _parse_raw_message(raw).get_body(preferencelist=("html",)).get_content()
+    return _parse_raw_message(raw)
+
+
+def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
+    """The HTML body of the message ``tool`` sent or drafted."""
+    message = _reply_message(service, tool)
+    return message.get_body(preferencelist=("html",)).get_content()
 
 
 _QUOTABLE_THREAD: dict[str, Any] = {
@@ -2793,12 +2799,16 @@ async def test_reply_quotes_parent_when_only_one_body_part_is_unfetchable(
             {
                 "messages": [
                     _thread_message(
-                        "<parent@example.com>", date="not a date", text="Original line"
+                        "<parent@example.com>",
+                        from_value="Ada Lovelace <ada@example.com>",
+                        date="",
+                        text="Original line",
                     )
                 ]
             },
-            True,
-            "",
+            False,
+            " Note: the original message was not quoted because it has no parseable"
+            " From address or Date header.",
         ),
         (
             RuntimeError("fetch failed"),
@@ -2807,7 +2817,7 @@ async def test_reply_quotes_parent_when_only_one_body_part_is_unfetchable(
             " replied to could not be loaded from the thread.",
         ),
     ],
-    ids=["unparseable-date", "fetch-failed"],
+    ids=["no-date", "fetch-failed"],
 )
 async def test_reply_with_attachment_quotes_or_reports(
     tool: _ReplyTool,
@@ -2837,6 +2847,72 @@ async def test_reply_with_attachment_quotes_or_reports(
 
     assert ("Original line" in _reply_quote_html(service, tool)) is quoted
     assert result.endswith(f"with 1 attachment(s)! {_RESULT_ID[tool]}{note}")
+
+
+_PDF_ATTACHMENT = {
+    "filename": "a.pdf",
+    "content": "cGRmMQ==",
+    "mime_type": "application/pdf",
+}
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_with_attachment_uses_web_quote_trail(tool: _ReplyTool) -> None:
+    service = _reply_quote_service(
+        {
+            "messages": [
+                _thread_message(
+                    "<parent@example.com>",
+                    from_value="Alice Example <alice@example.com>",
+                    text="Original plain text",
+                    html="<p>Original html</p>",
+                )
+            ]
+        }
+    )
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="alice@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+        attachments=[_PDF_ATTACHMENT],
+    )
+
+    message = _reply_message(service, tool)
+    plain_body = message.get_body(preferencelist=("plain",)).get_content()
+    assert 'class="gmail_quote' in _reply_quote_html(service, tool)
+    assert (
+        "On Sat, 28 Mar 2026 at 10:00, Alice Example <alice@example.com> wrote:"
+        in plain_body
+    )
+    assert "> Original plain text" in plain_body
+    assert [part.get_filename() for part in message.iter_attachments()] == ["a.pdf"]
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_html_body_with_attachment_honors_direction(tool: _ReplyTool) -> None:
+    service = _reply_quote_service({"messages": []})
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="alice@example.com",
+        subject="Hello",
+        body="<p>Hello</p>",
+        body_format="html",
+        direction="rtl",
+        include_signature=False,
+        attachments=[_PDF_ATTACHMENT],
+    )
+
+    assert _reply_quote_html(service, tool).startswith('<div dir="rtl"><p>Hello</p>')
 
 
 def _sent_or_drafted_from(service: Mock, tool: Any) -> str:
