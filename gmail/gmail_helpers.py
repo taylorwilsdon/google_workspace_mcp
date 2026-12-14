@@ -40,6 +40,7 @@ import httplib2
 from fastmcp.exceptions import ToolError as ToolExecutionError
 from googleapiclient.errors import HttpError
 
+from core.config import get_gmail_timezone
 from core.file_limits import (
     FileTooLargeError,
     ensure_within_file_size_limit,
@@ -1434,14 +1435,25 @@ def _derive_web_bodies(
 
 
 def _parse_message_date(value: str) -> Optional[datetime]:
-    """Parse a Date header in the sender's own offset, or return None.
+    """Parse a Date header for display, or return None.
 
-    Gmail shows the sender's wall-clock time, not UTC.
+    Like Gmail web, the time is shown in the reader's zone, ``get_gmail_timezone()``;
+    unset, or when converting leaves datetime's range, the sender's offset is kept.
     """
     try:
-        return parsedate_to_datetime(value)
+        parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return None
+    display_tz = get_gmail_timezone()
+    if display_tz is None:
+        return parsed
+    if parsed.tzinfo is None:
+        # RFC 5322 "-0000" parses naive and means UTC.
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone(display_tz)
+    except OverflowError:
+        return parsed
 
 
 def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
