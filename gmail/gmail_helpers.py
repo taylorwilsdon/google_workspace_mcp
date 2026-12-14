@@ -753,7 +753,8 @@ def _derive_reply_headers(
 ) -> tuple[Optional[str], Optional[str]]:
     """Fill reply headers, defaulting to the latest automatically eligible message.
 
-    Automatic targets are non-draft, non-trash messages with an RFC Message-ID.
+    Automatic targets are non-draft messages outside Trash and Spam with an RFC
+    Message-ID.
     """
     derived_in_reply_to = in_reply_to
     derived_references = references
@@ -788,6 +789,35 @@ def _derive_reply_headers(
             derived_references = " ".join(thread_message_ids)
 
     return derived_in_reply_to, derived_references
+
+
+_HIDDEN_FROM_CONVERSATION_LABELS = frozenset({"TRASH", "SPAM"})
+
+
+def _skipped_hidden_note(reply_context: Optional[Mapping[str, Any]]) -> str:
+    """Say when newer Trash or Spam messages were passed over for the reply target."""
+    skipped = (reply_context or {}).get("skipped_hidden", 0)
+    if not skipped:
+        return ""
+    return (
+        f" Note: skipped {skipped} newer Trash/Spam message(s); to reply to one, "
+        "pass its Message-ID as in_reply_to."
+    )
+
+
+def _require_visible_reply_target(
+    thread_id: str, reply_context: Optional[Mapping[str, Any]]
+) -> None:
+    """Refuse an automatic reply when every candidate target is in Trash or Spam."""
+    if (
+        reply_context
+        and not reply_context.get("target")
+        and reply_context.get("skipped_hidden")
+    ):
+        raise UserInputError(
+            f"Thread '{thread_id}' has no message outside Trash and Spam to reply "
+            "to. Restore one, or pass its Message-ID as in_reply_to."
+        )
 
 
 def _derive_reply_all_recipients(
@@ -1477,14 +1507,14 @@ def _web_quote_attribution(
 
 
 def _resolve_reply_quote(
-    target: Optional[Mapping[str, Any]], web_path: bool
+    target: Optional[Mapping[str, Any]],
 ) -> tuple[Optional[Mapping[str, Any]], str]:
     """Return the parent to quote, or None and a tool-result note saying why not."""
     if target is None:
         reason = "the message being replied to could not be loaded from the thread"
     elif target.get("body_error"):
         reason = f"its body could not be fetched ({target['body_error']})"
-    elif web_path and _web_quote_attribution(target) is None:
+    elif _web_quote_attribution(target) is None:
         reason = "it has no parseable From address or Date header"
     else:
         return target, ""
@@ -1695,6 +1725,21 @@ def _prepare_gmail_message_web(
     return encode_raw(message)
 
 
+def _build_web_compose_bodies(
+    body: str,
+    body_format: Literal["plain", "html"],
+    direction: TextDirection,
+    reply_target: Optional[Mapping[str, Any]],
+) -> tuple[str, str]:
+    """Derive the Gmail-web body parts, with ``reply_target``'s quote trail if given."""
+    plain_part, html_part = _derive_web_bodies(body, body_format, direction)
+    if reply_target:
+        plain_part, html_part = _build_web_reply_bodies(
+            plain_part, html_part, reply_target
+        )
+    return plain_part, html_part
+
+
 def _build_web_compose_raw(
     *,
     subject: str,
@@ -1718,11 +1763,9 @@ def _build_web_compose_raw(
     parent from the thread reply context) is given, Gmail's reply trail is
     appended to them.
     """
-    plain_part, html_part = _derive_web_bodies(body, body_format, direction)
-    if reply_target:
-        plain_part, html_part = _build_web_reply_bodies(
-            plain_part, html_part, reply_target
-        )
+    plain_part, html_part = _build_web_compose_bodies(
+        body, body_format, direction, reply_target
+    )
     return _prepare_gmail_message_web(
         subject=subject,
         plain_body=plain_part,
