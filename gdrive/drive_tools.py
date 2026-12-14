@@ -871,7 +871,7 @@ async def list_drive_items(
                                    'presentation'/'slides', 'form', 'drawing', 'pdf', 'shortcut',
                                    'script', 'site', 'jam'/'jamboard') or any raw MIME type
                                    string (e.g. 'application/pdf'). Defaults to None (all types).
-        detailed (bool): Whether to include size, modified time, description and link in results. Defaults to True.
+        detailed (bool): Whether to include size, modified time, description and link in results when resource_type="items". Defaults to True.
         order_by (Optional[str]): Sort order. Comma-separated list of sort keys with optional 'desc' modifier.
                                   Valid keys: 'createdTime', 'folder', 'modifiedByMeTime', 'modifiedTime',
                                   'name', 'name_natural', 'quotaBytesUsed', 'recency', 'sharedWithMeTime',
