@@ -69,6 +69,8 @@ from gdocs.docs_structure import (
     analyze_document_complexity,
     summarize_paragraph_layout,
     truncate_preview,
+    find_text_ranges,
+    validate_find_text,
     find_heading_section,
     heading_section_document,
 )
@@ -1767,6 +1769,7 @@ async def inspect_doc_structure(
     detailed: bool = False,
     tab_id: Optional[str] = None,
     preview_chars: Optional[int] = 100,
+    find_text: Optional[str] = None,
 ) -> str:
     """
     Essential tool for finding safe insertion points and understanding document structure.
@@ -1823,10 +1826,11 @@ async def inspect_doc_structure(
     ranges to format.
 
     SUB-PARAGRAPH FORMATTING:
-    text_preview is truncated to 100 characters by default. To compute the index
-    of a token inside a longer paragraph, pass preview_chars=0 or None for untruncated
-    text, then add the token's UTF-16 offset within that text to the paragraph's
-    start_index (non-BMP characters such as emoji occupy two UTF-16 units).
+    Pass find_text to get text_matches: the start_index and end_index of each
+    occurrence in the inspected tab's body paragraphs and table cells, ready for
+    format_text, update_paragraph_style or delete_text. For delete_text, keep the
+    final newline of a body or table cell and any newline before a table, table of
+    contents or section break.
 
     Args:
         user_google_email: User's Google email address
@@ -1836,13 +1840,20 @@ async def inspect_doc_structure(
         preview_chars: Maximum characters of paragraph, header and footer text
             preview. Pass 0 or None for the full text, needed to locate a token inside a
             paragraph longer than the default 100 characters.
+        find_text: Optional literal text to locate; adds text_matches with an exact
+            count and at most 50 matches.
 
     Returns:
         str: JSON string containing document structure and safe insertion indices
     """
+    find_text = find_text or None
+    find_text_error = validate_find_text(find_text)
+    if find_text_error:
+        return find_text_error
+
     logger.debug(
         f"[inspect_doc_structure] Doc={document_id}, detailed={detailed}, "
-        f"tab_id={tab_id}, preview_chars={preview_chars}"
+        f"tab_id={tab_id}, preview_chars={preview_chars}, find_text={find_text!r}"
     )
 
     # Get the document. The field mask keeps this summary call from paying to
@@ -1999,6 +2010,9 @@ async def inspect_doc_structure(
                         "end_index": table["end_index"],
                     }
                 )
+
+    if find_text is not None:
+        result["text_matches"] = find_text_ranges(analysis_doc, find_text)
 
     if structure["headers"]:
         result["headers"] = _build_segment_inspection_entries(
