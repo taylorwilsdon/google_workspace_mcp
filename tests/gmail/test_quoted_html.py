@@ -156,7 +156,7 @@ def test_outlook_document_becomes_a_fragment() -> None:
         pytest.param(
             '<meta name="x" content="y"><link rel="stylesheet" href="x.css">'
             '<base href="https://example.com/"><a href="page.html">relative</a>',
-            '<a href="https://example.com/page.html">relative</a>',
+            '<base href="https://example.com/"><a href="page.html">relative</a>',
             id="head-only-tags-in-a-fragment",
         ),
     ],
@@ -165,17 +165,41 @@ def test_document_markup_is_dropped(source: str, expected: str) -> None:
     assert normalize_quoted_html(source) == expected
 
 
-def test_relative_urls_resolve_against_the_dropped_base() -> None:
-    out = normalize_quoted_html(
-        '<html><head><base target="_blank"><base href="https://example.com/news/">'
-        "</head><body><a HREF='item.html?a=1&amp;b=2'>x</a><img src=\"/logo.png\">"
-        '<a href="https://other.example/">y</a><img src="cid:logo"></body></html>'
+def test_base_is_kept_and_urls_are_copied_as_written() -> None:
+    bases = '<base target="_blank"><base href="https://example.com/news/">'
+    body = (
+        '<a HREF=\'item.html?a=1&amp;b=2\'>x</a><img src="/logo.png" srcset="a.png 1x">'
     )
-    assert out == (
-        '<a href="https://example.com/news/item.html?a=1&amp;b=2">x</a>'
-        '<img src="https://example.com/logo.png">'
-        '<a href="https://other.example/">y</a><img src="cid:logo">'
+    source = f"<html><head>{bases}<title>T</title></head><body>{body}</body></html>"
+    assert normalize_quoted_html(source) == bases + body
+
+
+def test_output_does_not_outgrow_the_document() -> None:
+    source = (
+        f'<html><head><base href="https://example.com/{"a" * 20000}/"></head><body>'
+        + "<a href=x>" * 2000
+        + "</body></html>"
     )
+    assert len(normalize_quoted_html(source)) <= len(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            '<html dir="rtl"><body><p>x</p></body></html>',
+            '<div dir="rtl"><p>x</p></div>',
+        ),
+        (
+            '<html dir="rtl"><body dir="ltr" style="margin:0"><p>x</p></body></html>',
+            '<div dir="ltr" style="margin:0"><p>x</p></div>',
+        ),
+        ("<html DIR=RTL><p>x</p></html>", "<div DIR=RTL><p>x</p></div>"),
+        ('<html lang="en"><body><p>x</p></body></html>', "<p>x</p>"),
+    ],
+)
+def test_root_direction_is_the_fallback_for_the_div(source: str, expected: str) -> None:
+    assert normalize_quoted_html(source) == expected
 
 
 def test_kept_markup_is_copied_as_written() -> None:

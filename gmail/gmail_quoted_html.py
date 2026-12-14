@@ -6,7 +6,6 @@ import html
 import re
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urljoin, urlsplit
 
 # Input without any of this markup is already a fragment.
 _DOCUMENT_MARKUP_RE = re.compile(
@@ -20,7 +19,6 @@ _LEGACY_COLOUR_RE = re.compile(
     r"#?([0-9a-f]{6}|[0-9a-f]{3})|[a-z]{3,20}", re.IGNORECASE
 )
 _WHITE = frozenset({"#fff", "#ffffff", "white"})
-_URL_ATTRIBUTES = frozenset({"href", "src", "background"})
 
 _TAG_NAME_RE = re.compile(r"<[^\s/>]+")
 _ATTRIBUTE_RE = re.compile(
@@ -85,24 +83,6 @@ def _with_style(raw: str, css: str) -> str:
     return f"{raw[:end]} {_style_attribute(None, css)}{raw[end:]}"
 
 
-def _with_absolute_urls(raw: str, base: str) -> str:
-    """Return a raw start tag with relative URL attributes resolved against ``base``."""
-    scanned = _scan_attributes(raw)
-    if scanned is None or not urlsplit(base).scheme:
-        return raw
-    pieces, position = [], 0
-    for name, start, stop, value in scanned[1]:
-        if name not in _URL_ATTRIBUTES or not value:
-            continue
-        quoted = len(value) > 1 and value[0] in "\"'" and value[-1] == value[0]
-        url = html.unescape(value[1:-1] if quoted else value).strip()
-        absolute = urljoin(base, url)
-        if absolute != url:
-            pieces.append(f'{raw[position:start]}{name}="{html.escape(absolute)}"')
-            position = stop
-    return "".join(pieces) + raw[position:]
-
-
 def _presentational_css(attrs: _Attrs, text_colour_set: bool) -> str:
     """CSS for the ``<body>`` ``bgcolor`` and ``text`` attributes.
 
@@ -123,17 +103,21 @@ def _presentational_css(attrs: _Attrs, text_colour_set: bool) -> str:
     return ";".join(f"{prop}:{colour}" for prop, colour in colours.items())
 
 
-def _body_wrapper(raw: str, css: str) -> str:
-    """Return a ``<div>`` with the body's ``dir``, ``lang`` and style, or ``""``."""
+def _body_wrapper(raw: str, css: str, root: str) -> str:
+    """Return a ``<div>`` with the body's ``dir``, ``lang`` and style, or ``""``.
+
+    ``dir`` falls back to that of the ``<html>`` start tag ``root``.
+    """
     kept: Dict[str, str] = {}
-    scanned = _scan_attributes(raw)
-    for name, start, stop, value in scanned[1] if scanned else []:
-        if name not in ("dir", "lang", "style") or name in kept:
-            continue
-        if value and value.strip("\"' \t\n\r\f"):
-            kept[name] = raw[start:stop]
-            if name == "style" and css:
-                kept[name] = _style_attribute(value, css)
+    for tag_text, names in ((raw, ("dir", "lang", "style")), (root, ("dir",))):
+        scanned = _scan_attributes(tag_text)
+        for name, start, stop, value in scanned[1] if scanned else []:
+            if name not in names or name in kept:
+                continue
+            if value and value.strip("\"' \t\n\r\f"):
+                kept[name] = tag_text[start:stop]
+                if name == "style" and css:
+                    kept[name] = _style_attribute(value, css)
     if css and "style" not in kept:
         kept["style"] = _style_attribute(None, css)
     return f"<div {' '.join(kept.values())}>" if kept else ""
@@ -155,7 +139,7 @@ class _DocumentFlattener(HTMLParser):
         self._events: List[_Event] = []
         self._block: Optional[str] = None
         self._in_head = False
-        self._base: Optional[str] = None
+        self._root = ""
 
     def _record(
         self, kind: int, raw: str = "", tag: str = "", attrs: _Attrs = ()
@@ -177,8 +161,12 @@ class _DocumentFlattener(HTMLParser):
             return
         if tag == "head":
             self._in_head = True
-        if tag == "base" and self._base is None:
-            self._base = next((v for name, v in attrs if name == "href" and v), None)
+        if tag == "base":
+            # Kept where it is: the quoted relative URLs resolve against it.
+            self._record(_TAG, self.get_starttag_text() or "", tag, attrs)
+            return
+        if tag == "html" and not self._root:
+            self._root = self.get_starttag_text() or ""
         if self._in_head or tag == "html" or tag in self._HEAD_ONLY_TAGS:
             self._record(_DROP)
             return
@@ -234,10 +222,10 @@ class _DocumentFlattener(HTMLParser):
                 css = _presentational_css(
                     attrs, bool(_COLOR_DECLARATION_RE.search(own))
                 )
-                wrapper = _body_wrapper(raw, css)
+                wrapper = _body_wrapper(raw, css, self._root)
                 if wrapper:
                     return wrapper, bool(_COLOR_DECLARATION_RE.search(f"{css};{own}"))
-        return "", False
+        return _body_wrapper("", "", self._root), False
 
     def fragment(self) -> str:
         """Return the fragment; call once, after feeding the whole document."""
@@ -253,9 +241,7 @@ class _DocumentFlattener(HTMLParser):
                 if not source.startswith(raw, offset):
                     raise ValueError("start tag is not where the parser reported it")
                 if kind == _TAG:
-                    tag_text = (
-                        _with_absolute_urls(raw, self._base) if self._base else raw
-                    )
+                    tag_text = raw
                     if tag == "table" and body_colour:
                         # In quirks mode a table takes its colour from <body>.
                         tag_text = _with_style(tag_text, "color:inherit")
@@ -268,9 +254,10 @@ class _DocumentFlattener(HTMLParser):
 def normalize_quoted_html(html_text: str) -> str:
     """Return a quoted message's HTML as a fragment that can be nested in a reply.
 
-    A fragment is returned unchanged. A document loses its doctype, head,
-    comments and scripts, its ``<body>`` becomes a ``<div>``, and style
-    sheets are dropped; everything else is copied as written.
+    HTML without document markup is returned unchanged. Otherwise the doctype,
+    head, comments, scripts and style sheets are dropped wherever they are and
+    ``<body>`` becomes a ``<div>``; ``<base>`` and everything else is copied
+    as written.
     """
     if not html_text or not _DOCUMENT_MARKUP_RE.search(html_text):
         return html_text
