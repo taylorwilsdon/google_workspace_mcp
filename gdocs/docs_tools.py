@@ -58,6 +58,8 @@ from gdocs.docs_helpers import (
     create_update_paragraph_style_request,
     extract_text_from_elements,
     process_tab_hierarchy,
+    utf16_length,
+    _normalize_body_start_index,
 )
 
 # Import document structure and table utilities
@@ -67,6 +69,8 @@ from gdocs.docs_structure import (
     analyze_document_complexity,
     summarize_paragraph_layout,
     truncate_preview,
+    find_text_ranges,
+    validate_find_text,
     find_heading_section,
     heading_section_document,
 )
@@ -910,10 +914,11 @@ async def modify_doc_text(
                 requests.append(
                     create_insert_text_request(1, text, tab_id, segment_id=segment_id)
                 )
-                adjusted_end = end_index + len(text)
+                text_utf16_len = utf16_length(text)
+                adjusted_end = end_index + text_utf16_len
                 requests.append(
                     create_delete_range_request(
-                        1 + len(text), adjusted_end, tab_id, segment_id=segment_id
+                        1 + text_utf16_len, adjusted_end, tab_id, segment_id=segment_id
                     )
                 )
                 operations.append(
@@ -962,24 +967,9 @@ async def modify_doc_text(
 
     # Handle formatting
     if any(p is not None for p in formatting_params):
-        # Adjust range for formatting based on text operations
-        format_start = start_index
-        format_end = end_index
-
-        if text is not None:
-            if end_index is not None and end_index > start_index:
-                # Text was replaced - format the new text
-                format_end = start_index + len(text)
-            else:
-                # Text was inserted - format the inserted text
-                actual_index = 1 if start_index == 0 else start_index
-                format_start = actual_index
-                format_end = actual_index + len(text)
-
-        # Handle special case for formatting at index 0
-        if format_start == 0 and segment_id is None and tab_id is None:
-            format_start = 1
-        if format_end is not None and format_end <= format_start:
+        format_start = _normalize_body_start_index(start_index, tab_id, segment_id)
+        format_end = end_index if text is None else format_start + utf16_length(text)
+        if format_end <= format_start:
             format_end = format_start + 1
 
         requests.append(
@@ -1201,11 +1191,9 @@ async def insert_doc_elements(
             text = "List item"
 
         # Insert text first, then create list
+        requests.append(create_insert_text_request(index, text + "\n"))
         requests.extend(
-            [
-                create_insert_text_request(index, text + "\n"),
-                create_bullet_list_request(index, index + len(text), list_type),
-            ]
+            create_bullet_list_request(index, index + utf16_length(text), list_type)
         )
         description = f"{list_type.lower()} list"
 
@@ -1781,6 +1769,7 @@ async def inspect_doc_structure(
     detailed: bool = False,
     tab_id: Optional[str] = None,
     preview_chars: Optional[int] = 100,
+    find_text: Optional[str] = None,
 ) -> str:
     """
     Essential tool for finding safe insertion points and understanding document structure.
@@ -1837,10 +1826,11 @@ async def inspect_doc_structure(
     ranges to format.
 
     SUB-PARAGRAPH FORMATTING:
-    text_preview is truncated to 100 characters by default. To compute the index
-    of a token inside a longer paragraph, pass preview_chars=0 or None for untruncated
-    text, then add the token's UTF-16 offset within that text to the paragraph's
-    start_index (non-BMP characters such as emoji occupy two UTF-16 units).
+    Pass find_text to get text_matches: the start_index and end_index of each
+    occurrence in the inspected tab's body paragraphs and table cells, ready for
+    format_text, update_paragraph_style or delete_text. For delete_text, keep the
+    final newline of a body or table cell and any newline before a table, table of
+    contents or section break.
 
     Args:
         user_google_email: User's Google email address
@@ -1850,13 +1840,20 @@ async def inspect_doc_structure(
         preview_chars: Maximum characters of paragraph, header and footer text
             preview. Pass 0 or None for the full text, needed to locate a token inside a
             paragraph longer than the default 100 characters.
+        find_text: Optional literal text to locate; adds text_matches with an exact
+            count and at most 50 matches.
 
     Returns:
         str: JSON string containing document structure and safe insertion indices
     """
+    find_text = find_text or None
+    find_text_error = validate_find_text(find_text)
+    if find_text_error:
+        return find_text_error
+
     logger.debug(
         f"[inspect_doc_structure] Doc={document_id}, detailed={detailed}, "
-        f"tab_id={tab_id}, preview_chars={preview_chars}"
+        f"tab_id={tab_id}, preview_chars={preview_chars}, find_text={find_text!r}"
     )
 
     # Get the document. The field mask keeps this summary call from paying to
@@ -2013,6 +2010,9 @@ async def inspect_doc_structure(
                         "end_index": table["end_index"],
                     }
                 )
+
+    if find_text is not None:
+        result["text_matches"] = find_text_ranges(analysis_doc, find_text)
 
     if structure["headers"]:
         result["headers"] = _build_segment_inspection_entries(
