@@ -82,6 +82,7 @@ For server options, transport, auth modes, tool filtering, and deployment: [refe
 | Task | Tool |
 |------|------|
 | Search/find emails | `search_gmail_messages` |
+| Search conversations (one result per thread) | `search_gmail_messages` (`group_by_thread`) |
 | Read one email, or page a long body | `get_gmail_message_content` (`page_offset`, `page_size`, `expected_sha256`) |
 | Read multiple emails | `get_gmail_messages_content_batch` |
 | Read a thread | `get_gmail_thread_content` |
@@ -172,6 +173,7 @@ For parameters: [references/docs.md](references/docs.md)
 |------|------|
 | Read cell values | `read_sheet_values` |
 | Write/append/clear values | `modify_sheet_values` |
+| Append rows below existing data | `modify_sheet_values` (`append`) |
 | Insert smart chips | `modify_sheet_values` (`chips`) |
 | Copy/paste a range with formulas and formatting | `modify_sheet_values` (`source_range`) |
 | Load rows from a local CSV/TSV file into an existing sheet | `modify_sheet_values` (`file_path`) |
@@ -254,6 +256,7 @@ For parameters: [references/contacts.md](references/contacts.md)
 | List spaces | `list_spaces` (`page_token`) |
 | List a space's members | `list_spaces` (`space_id`) |
 | Get messages | `get_messages` |
+| Read a message's cards or buttons | `get_messages` (`message_id`) |
 | Search messages | `search_messages` |
 | Send message | `send_message` |
 | Edit a message already sent | `send_message` (`message_name`) |
