@@ -69,6 +69,7 @@ from gmail.gmail_helpers import (
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
     MessagePriority,
+    _HIDDEN_FROM_CONVERSATION_LABELS,
     _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
     _build_forward_content,
@@ -94,11 +95,13 @@ from gmail.gmail_helpers import (
     _priority_headers,
     _reject_entity_escaped_html_body,
     _reply_subject,
+    _require_visible_reply_target,
     _resolve_reply_quote,
     _retryable_result_ids,
     _send_as_display_name,
     _send_existing_draft,
     _signature_html_to_text,
+    _skipped_hidden_note,
     _update_draft_addressing,
     _update_rebuild_reasons,
     _wrap_signature_html,
@@ -1043,6 +1046,7 @@ async def _fetch_thread_reply_context(
 
     message_contexts = []
     eligible_contexts = []
+    hidden_since_last_eligible = 0
     for msg in messages:
         labels = msg.get("labelIds", [])
         payload = msg.get("payload", {})
@@ -1059,18 +1063,15 @@ async def _fetch_thread_reply_context(
             "date": headers.get("Date", ""),
         }
         message_contexts.append(context)
-        # Automatic selection only considers actual sent or received messages.
-        # Gmail web renders a reaction as a chip on its parent, so a reply
-        # parented on one is hidden from the conversation view. Keep every
-        # context above so an explicit In-Reply-To can still resolve to the
-        # exact message the caller selected.
-        if (
-            context["message_id"]
-            and "DRAFT" not in labels
-            and "TRASH" not in labels
-            and not _is_email_reaction(payload)
-        ):
+        # Automatic selection skips what Gmail web hides from the conversation;
+        # every context stays above so an explicit In-Reply-To can target any.
+        if not context["message_id"] or "DRAFT" in labels:
+            continue
+        if _HIDDEN_FROM_CONVERSATION_LABELS & set(labels):
+            hidden_since_last_eligible += 1
+        elif not _is_email_reaction(payload):
             eligible_contexts.append(context)
+            hidden_since_last_eligible = 0
 
     target = None
     if in_reply_to:
@@ -1099,6 +1100,8 @@ async def _fetch_thread_reply_context(
             msg["message_id"] for msg in eligible_contexts if msg.get("message_id")
         ],
         "target": target,
+        # Trash/Spam messages newer than an automatically chosen target.
+        "skipped_hidden": 0 if in_reply_to else hidden_since_last_eligible,
     }
 
 
@@ -2699,7 +2702,7 @@ async def send_gmail_message(
     thread_id: Annotated[
         Optional[str],
         Field(
-            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft, non-trash message with an RFC Message-ID.",
+            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft message outside Trash and Spam with an RFC Message-ID, and fails when every message is in Trash or Spam.",
         ),
     ] = None,
     in_reply_to: Annotated[
@@ -2796,8 +2799,9 @@ async def send_gmail_message(
             the email will be sent from the authenticated user's primary email address.
         user_google_email (str): The user's Google email address. Required for authentication.
         thread_id (Optional[str]): Optional Gmail thread ID to reply within. When
-            in_reply_to is omitted, replies to the latest non-draft, non-trash message
-            with an RFC Message-ID.
+            in_reply_to is omitted, replies to the latest non-draft message outside
+            Trash and Spam with an RFC Message-ID, and fails when the only such messages
+            are in Trash or Spam.
         in_reply_to (Optional[str]): Optional RFC Message-ID to explicitly reply to
             a specific message. Omit to reply to the latest eligible message.
         references (Optional[str]): Optional RFC Message-ID ancestry chain. Normally
@@ -3048,6 +3052,7 @@ async def send_gmail_message(
             in_reply_to=in_reply_to,
             include_bodies=quote_original,
         )
+        _require_visible_reply_target(thread_id, reply_context)
 
     target_reply = reply_context.get("target") if reply_context else None
     if thread_id and (not in_reply_to or not references):
@@ -3087,6 +3092,7 @@ async def send_gmail_message(
         if thread_id and quote_original
         else (None, "")
     )
+    skipped_note = _skipped_hidden_note(reply_context)
     if resolved_attachments:
         if quote_target:
             send_body_content = _build_quoted_reply_body(
@@ -3159,8 +3165,8 @@ async def send_gmail_message(
         attachment_info = _format_attachment_result(
             attached_count, requested_attachment_count
         )
-        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}"
-    return f"Email sent! Message ID: {message_id}{quote_note}"
+        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}{skipped_note}"
+    return f"Email sent! Message ID: {message_id}{quote_note}{skipped_note}"
 
 
 async def _download_message_attachments(
@@ -3484,7 +3490,7 @@ async def draft_gmail_message(
     thread_id: Annotated[
         Optional[str],
         Field(
-            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft, non-trash message with an RFC Message-ID.",
+            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft message outside Trash and Spam with an RFC Message-ID, and fails when every message is in Trash or Spam.",
         ),
     ] = None,
     in_reply_to: Annotated[
@@ -3605,8 +3611,9 @@ async def draft_gmail_message(
             usable Send-As entry, falling back to the authenticated user's email when Gmail
             returns no usable entry or settings access is not authorized.
         thread_id (Optional[str]): Optional Gmail thread ID to reply within. When
-            in_reply_to is omitted, replies to the latest non-draft, non-trash message
-            with an RFC Message-ID.
+            in_reply_to is omitted, replies to the latest non-draft message outside
+            Trash and Spam with an RFC Message-ID, and fails when the only such messages
+            are in Trash or Spam.
         in_reply_to (Optional[str]): Optional RFC Message-ID to explicitly reply to
             a specific message. Omit to reply to the latest eligible message.
         references (Optional[str]): Optional RFC Message-ID ancestry chain. Normally
@@ -3992,6 +3999,7 @@ async def draft_gmail_message(
             in_reply_to=in_reply_to,
             include_bodies=quote_original,
         )
+        _require_visible_reply_target(thread_id, reply_context)
 
     target_reply = reply_context.get("target") if reply_context else None
     if thread_id and (not in_reply_to or not references):
@@ -4025,6 +4033,7 @@ async def draft_gmail_message(
         if thread_id and quote_original
         else (None, "")
     )
+    skipped_note = _skipped_hidden_note(reply_context)
     if resolved_attachments:
         if quote_target:
             draft_body = _build_quoted_reply_body(
@@ -4107,7 +4116,7 @@ async def draft_gmail_message(
         )
         return (
             f"Draft updated{attachment_info}! Draft ID: {draft_id}{quote_note}"
-            + _STALE_GMAIL_TAB_WARNING
+            f"{skipped_note}{_STALE_GMAIL_TAB_WARNING}"
         )
 
     # Create the draft
@@ -4116,7 +4125,7 @@ async def draft_gmail_message(
         num_retries=GOOGLE_API_WRITE_RETRIES,
     )
     draft_id = created_draft.get("id")
-    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}"
+    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}{skipped_note}"
 
 
 def _format_thread_content(
