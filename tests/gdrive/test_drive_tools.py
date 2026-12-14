@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from core import attachment_storage, config
 from gdrive.drive_helpers import (
+    DESCRIPTION_RENDER_LIMIT,
     INCOMPLETE_SEARCH_WARNING,
     SHARED_DRIVE_ORGANIZER_CONCURRENCY_LIMIT,
     _create_drive_folder_impl,
@@ -1103,6 +1104,7 @@ def test_build_params_detailed_true_includes_extra_fields():
     assert "driveId" in params["fields"]
     assert "createdTime" in params["fields"]
     assert "lastModifyingUser" in params["fields"]
+    assert "description" in params["fields"]
     assert "permissions" not in params["fields"]
 
 
@@ -1123,6 +1125,7 @@ def test_build_params_detailed_false_omits_extra_fields():
     assert "driveId" not in params["fields"]
     assert "createdTime" not in params["fields"]
     assert "lastModifyingUser" not in params["fields"]
+    assert "description" not in params["fields"]
     assert "permissions" not in params["fields"]
 
 
@@ -3723,6 +3726,203 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
     assert "PUBLIC ACCESS ENABLED" in result
     assert "Shared: True" in result
+
+
+# ---------------------------------------------------------------------------
+# search_drive_files / list_drive_items - file description in detailed output
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_search_drive_files_includes_description_when_set() -> None:
+    """A non-empty file description is surfaced in detailed output."""
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {
+        "files": [
+            {
+                "id": "f1",
+                "name": "Budget.xlsx",
+                "mimeType": "application/vnd.google-apps.spreadsheet",
+                "description": "FY25 approved budget",
+                "webViewLink": "https://drive.google.com/file/f1",
+                "modifiedTime": "2024-01-01T00:00:00Z",
+            }
+        ]
+    }
+
+    result = await _unwrap(search_drive_files)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        query="budget",
+    )
+
+    assert "Description: FY25 approved budget" in result
+
+
+@pytest.mark.asyncio
+async def test_search_drive_files_omits_description_when_absent() -> None:
+    """Files without a description gain no empty Description segment."""
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {
+        "files": [
+            {
+                "id": "f1",
+                "name": "Budget.xlsx",
+                "mimeType": "application/vnd.google-apps.spreadsheet",
+                "description": "",
+                "webViewLink": "https://drive.google.com/file/f1",
+                "modifiedTime": "2024-01-01T00:00:00Z",
+            },
+            {
+                "id": "f2",
+                "name": "Notes.txt",
+                "mimeType": "text/plain",
+                "webViewLink": "https://drive.google.com/file/f2",
+                "modifiedTime": "2024-01-02T00:00:00Z",
+            },
+        ]
+    }
+
+    result = await _unwrap(search_drive_files)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        query="budget",
+    )
+
+    assert "Description:" not in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
+async def test_list_drive_items_includes_description_when_set(
+    mock_resolve_folder: AsyncMock,
+) -> None:
+    """A non-empty file description is surfaced in detailed folder listings."""
+    mock_resolve_folder.return_value = "root"
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {
+        "files": [
+            {
+                "id": "f1",
+                "name": "Contract.pdf",
+                "mimeType": "application/pdf",
+                "description": "Signed 2024-03-01",
+                "webViewLink": "https://drive.google.com/file/f1",
+                "modifiedTime": "2024-03-01T00:00:00Z",
+            }
+        ]
+    }
+
+    result = await _unwrap(list_drive_items)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        folder_id="root",
+    )
+
+    assert "Description: Signed 2024-03-01" in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
+async def test_list_drive_items_omits_description_when_absent(
+    mock_resolve_folder: AsyncMock,
+) -> None:
+    """Items without a description gain no empty Description segment."""
+    mock_resolve_folder.return_value = "root"
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {
+        "files": [
+            {
+                "id": "f1",
+                "name": "Contract.pdf",
+                "mimeType": "application/pdf",
+                "description": "",
+                "webViewLink": "https://drive.google.com/file/f1",
+                "modifiedTime": "2024-03-01T00:00:00Z",
+            },
+            {
+                "id": "f2",
+                "name": "Notes.txt",
+                "mimeType": "text/plain",
+                "webViewLink": "https://drive.google.com/file/f2",
+                "modifiedTime": "2024-03-02T00:00:00Z",
+            },
+        ]
+    }
+
+    result = await _unwrap(list_drive_items)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        folder_id="root",
+    )
+
+    assert "Description:" not in result
+
+
+def _one_file_service(description: str) -> Mock:
+    """A Drive service returning exactly one file with the given description."""
+    mock_service = Mock()
+    mock_service.files().list().execute.return_value = {
+        "files": [
+            {
+                "id": "f1",
+                "name": "Budget.xlsx",
+                "mimeType": "application/vnd.google-apps.spreadsheet",
+                "description": description,
+                "webViewLink": "https://drive.google.com/file/f1",
+                "modifiedTime": "2024-01-01T00:00:00Z",
+            }
+        ]
+    }
+    return mock_service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "separator", ["\n", "\r\n", "\t", "\x0b", "\x0c", "\x1c", "\x85", "\u2028"]
+)
+async def test_search_drive_files_flattens_line_breaks_in_description(
+    separator: str,
+) -> None:
+    """A line break in a description must not forge an extra result row."""
+    hostile = f'first line{separator}- Name: "fake.pdf" (ID: evil'
+    result = await _unwrap(search_drive_files)(
+        service=_one_file_service(hostile),
+        user_google_email="user@example.com",
+        query="budget",
+    )
+
+    assert result.splitlines()[1:] == [
+        '- Name: "Budget.xlsx" (ID: f1, Type: application/vnd.google-apps.spreadsheet,'
+        ' Modified: 2024-01-01T00:00:00Z, Description: first line - Name: "fake.pdf"'
+        " (ID: evil) Link: https://drive.google.com/file/f1"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_drive_files_truncates_overlong_description() -> None:
+    """An unbounded description is capped, and says so."""
+    result = await _unwrap(search_drive_files)(
+        service=_one_file_service("x" * 5000),
+        user_google_email="user@example.com",
+        query="budget",
+    )
+
+    assert "... [truncated, 5000 chars total]" in result
+    rendered = result.split("Description: ")[1].split("... [truncated")[0]
+    assert rendered == "x" * DESCRIPTION_RENDER_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_search_drive_files_omits_whitespace_only_description() -> None:
+    """A description of only whitespace renders no Description segment."""
+    result = await _unwrap(search_drive_files)(
+        service=_one_file_service("   "),
+        user_google_email="user@example.com",
+        query="budget",
+    )
+
+    assert "Description:" not in result
 
 
 def _public_access_service(file_metadata: dict) -> Mock:

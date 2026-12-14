@@ -95,6 +95,7 @@ from gdrive.drive_helpers import (
     build_drive_list_params,
     check_public_link_permission,
     flag_incomplete_search,
+    format_description_segment,
     list_all_permissions,
     derive_shared_state,
     drawing_export_target,
@@ -209,7 +210,7 @@ async def search_drive_files(
                                    'presentation'/'slides', 'form', 'drawing', 'pdf', 'shortcut',
                                    'script', 'site', 'jam'/'jamboard') or any raw MIME type
                                    string (e.g. 'application/pdf'). Defaults to None (all types).
-        detailed (bool): Whether to include size, modified time, and link in results. Defaults to True.
+        detailed (bool): Whether to include size, modified time, description and link in results. Defaults to True.
         order_by (Optional[str]): Sort order. Comma-separated list of sort keys with optional 'desc' modifier.
                                   Valid keys: 'createdTime', 'folder', 'modifiedByMeTime', 'modifiedTime',
                                   'name', 'name_natural', 'quotaBytesUsed', 'recency', 'sharedWithMeTime',
@@ -220,7 +221,7 @@ async def search_drive_files(
                                 contains its own `trashed` clause (`=` or `!=`), which always wins.
 
     Returns:
-        str: A formatted list of found files/folders with their details (ID, name, type, and optionally size, modified time, link).
+        str: A formatted list of found files/folders with their details (ID, name, type, and optionally size, modified time, description, link).
              Includes a nextPageToken line when more results are available.
     """
     logger.info(
@@ -318,7 +319,7 @@ async def search_drive_files(
             formatted_files_text_parts.append(
                 f'- Name: "{item["name"]}" (ID: {item["id"]}, Type: {item["mimeType"]}{size_str}'
                 f"{created_str}, Modified: {item.get('modifiedTime', 'N/A')}"
-                f"{last_edited_by_str}{anyone_role_str})"
+                f"{last_edited_by_str}{anyone_role_str}{format_description_segment(item)})"
                 f" Link: {item.get('webViewLink', '#')}"
             )
         else:
@@ -870,7 +871,7 @@ async def list_drive_items(
                                    'presentation'/'slides', 'form', 'drawing', 'pdf', 'shortcut',
                                    'script', 'site', 'jam'/'jamboard') or any raw MIME type
                                    string (e.g. 'application/pdf'). Defaults to None (all types).
-        detailed (bool): Whether to include size, modified time, and link in results. Defaults to True.
+        detailed (bool): Whether to include size, modified time, description and link in results when resource_type="items". Defaults to True.
         order_by (Optional[str]): Sort order. Comma-separated list of sort keys with optional 'desc' modifier.
                                   Valid keys: 'createdTime', 'folder', 'modifiedByMeTime', 'modifiedTime',
                                   'name', 'name_natural', 'quotaBytesUsed', 'recency', 'sharedWithMeTime',
@@ -963,7 +964,7 @@ async def list_drive_items(
             formatted_items_text_parts.append(
                 f'- Name: "{item["name"]}" (ID: {item["id"]}, Type: {item["mimeType"]}{size_str}'
                 f"{created_str}, Modified: {item.get('modifiedTime', 'N/A')}"
-                f"{last_edited_by_str}{drive_id_str})"
+                f"{last_edited_by_str}{drive_id_str}{format_description_segment(item)})"
                 f" Link: {item.get('webViewLink', '#')}"
             )
         else:
