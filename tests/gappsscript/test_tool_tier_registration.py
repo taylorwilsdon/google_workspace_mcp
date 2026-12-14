@@ -86,7 +86,7 @@ def test_script_mutation_tools_survive_full_permission_filtering():
         assert _required_scopes(tool_name) <= allowed, tool_name
 
 
-def test_get_script_activity_requires_processes_and_metrics_scopes():
+def test_get_script_activity_requires_processes_and_metrics_scopes() -> None:
     required = _required_scopes("get_script_activity")
 
     assert required == {SCRIPT_PROCESSES_READONLY_SCOPE, SCRIPT_METRICS_SCOPE}

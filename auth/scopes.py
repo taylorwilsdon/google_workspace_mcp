@@ -6,6 +6,7 @@ Separated from service_decorator.py to avoid circular imports.
 """
 
 import logging
+from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -13,10 +14,10 @@ logger = logging.getLogger(__name__)
 _ENABLED_TOOLS = None
 
 # Exact scope set for --only-tools (set by main.py); None uses the service maps.
-_EXPLICIT_SCOPES = None
+_EXPLICIT_SCOPES: Optional[set[str]] = None
 
 
-def set_explicit_scopes(scopes):
+def set_explicit_scopes(scopes: Optional[Iterable[str]]) -> None:
     """Set the exact scopes to request on top of BASE_SCOPES, or None to clear."""
     global _EXPLICIT_SCOPES
     _EXPLICIT_SCOPES = set(scopes) if scopes is not None else None

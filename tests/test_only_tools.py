@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from typing import Iterator
 
 import pytest
 
@@ -57,17 +58,18 @@ main.set_transport_mode = _stop
 """
 
 
-def _run_main(argv: list[str], prelude: str = "", **env: str):
+def _run_main(
+    argv: list[str], prelude: str = "", **env: str
+) -> subprocess.CompletedProcess[str]:
     """Run main() in a subprocess, since --only-tools mutates the global server."""
     code = f"{_STOP_AT_TRANSPORT}{prelude}\nsys.argv = {['main.py', *argv]!r}\nmain.main()\n"
     run_env = {
         **os.environ,
         "MCP_ENABLE_OAUTH21": "false",
         "WORKSPACE_MCP_STATELESS_MODE": "false",
+        **dict.fromkeys(SELECTION_ENV_VARS, ""),
         **env,
     }
-    for var in SELECTION_ENV_VARS:
-        run_env.pop(var, None)
     return subprocess.run(
         [sys.executable, "-c", code],
         cwd=REPO_ROOT,
@@ -97,21 +99,28 @@ class TestExplicitScopeOverride:
 
 class TestStartupGuards:
     @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch):
+    def _isolate(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         for var in SELECTION_ENV_VARS:
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setattr(main, "configure_safe_logging", lambda: None)
         yield
         main.set_disabled_tools(set())
 
-    def _exit_message(self, monkeypatch, capsys, *argv: str) -> str:
+    def _exit_message(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        *argv: str,
+    ) -> str:
         monkeypatch.setattr(sys, "argv", ["main.py", *argv])
         with pytest.raises(SystemExit) as exc:
             main.main()
         assert exc.value.code == 1
         return capsys.readouterr().err
 
-    def test_unknown_tool_name_exits(self, monkeypatch, capsys) -> None:
+    def test_unknown_tool_name_exits(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         err = self._exit_message(
             monkeypatch, capsys, "--only-tools", "send_gmail_message", "nope"
         )
@@ -128,13 +137,20 @@ class TestStartupGuards:
         ],
         ids=lambda flags: flags[0],
     )
-    def test_combined_selector_exits(self, monkeypatch, capsys, flags) -> None:
+    def test_combined_selector_exits(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        flags: list[str],
+    ) -> None:
         err = self._exit_message(
             monkeypatch, capsys, "--only-tools", "send_gmail_message", *flags
         )
         assert "--only-tools cannot be combined" in err
 
-    def test_disabled_tools_env_var_exits(self, monkeypatch, capsys) -> None:
+    def test_disabled_tools_env_var_exits(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         monkeypatch.setenv("WORKSPACE_MCP_DISABLED_TOOLS", "manage_drive_access")
         err = self._exit_message(
             monkeypatch, capsys, "--only-tools", "send_gmail_message"
