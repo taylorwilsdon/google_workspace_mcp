@@ -265,6 +265,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 - For a normal reply, pass `thread_id` and omit `in_reply_to` and `references`. The server targets the latest non-draft, non-trash message with an RFC `Message-ID` and derives both RFC reply headers through it.
 - Set `in_reply_to` only when deliberately replying to a specific older message. Use that message's RFC `Message-ID` header, not its Gmail API message ID; `references` can still be omitted and derived automatically.
 - Keep the subject consistent with the thread, normally prefixed with `Re: `.
+- The "On <date>, X wrote:" time of a reply without attachments, and a forward's `Date:` line, are shown in the server's `WORKSPACE_MCP_GMAIL_TIMEZONE` when it is set, otherwise in the sender's own offset.
 
 ### Pagination
 - `search_gmail_messages` returns a `next_page_token` when more results exist. Pass it as `page_token` in the next call.
