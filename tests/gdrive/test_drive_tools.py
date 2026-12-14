@@ -3672,7 +3672,7 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
 
 @pytest.mark.asyncio
-async def test_search_drive_files_includes_description_when_set():
+async def test_search_drive_files_includes_description_when_set() -> None:
     """A non-empty file description is surfaced in detailed output."""
     mock_service = Mock()
     mock_service.files().list().execute.return_value = {
@@ -3698,7 +3698,7 @@ async def test_search_drive_files_includes_description_when_set():
 
 
 @pytest.mark.asyncio
-async def test_search_drive_files_omits_description_when_absent():
+async def test_search_drive_files_omits_description_when_absent() -> None:
     """Files without a description gain no empty Description segment."""
     mock_service = Mock()
     mock_service.files().list().execute.return_value = {
@@ -3732,7 +3732,9 @@ async def test_search_drive_files_omits_description_when_absent():
 
 @pytest.mark.asyncio
 @patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
-async def test_list_drive_items_includes_description_when_set(mock_resolve_folder):
+async def test_list_drive_items_includes_description_when_set(
+    mock_resolve_folder: AsyncMock,
+) -> None:
     """A non-empty file description is surfaced in detailed folder listings."""
     mock_resolve_folder.return_value = "root"
     mock_service = Mock()
@@ -3760,7 +3762,9 @@ async def test_list_drive_items_includes_description_when_set(mock_resolve_folde
 
 @pytest.mark.asyncio
 @patch("gdrive.drive_tools.resolve_folder_id", new_callable=AsyncMock)
-async def test_list_drive_items_omits_description_when_absent(mock_resolve_folder):
+async def test_list_drive_items_omits_description_when_absent(
+    mock_resolve_folder: AsyncMock,
+) -> None:
     """Items without a description gain no empty Description segment."""
     mock_resolve_folder.return_value = "root"
     mock_service = Mock()
@@ -3793,7 +3797,7 @@ async def test_list_drive_items_omits_description_when_absent(mock_resolve_folde
     assert "Description:" not in result
 
 
-def _one_file_service(description):
+def _one_file_service(description: str) -> Mock:
     """A Drive service returning exactly one file with the given description."""
     mock_service = Mock()
     mock_service.files().list().execute.return_value = {
@@ -3834,7 +3838,7 @@ async def test_search_drive_files_flattens_line_breaks_in_description(
 
 
 @pytest.mark.asyncio
-async def test_search_drive_files_truncates_overlong_description():
+async def test_search_drive_files_truncates_overlong_description() -> None:
     """An unbounded description is capped, and says so."""
     result = await _unwrap(search_drive_files)(
         service=_one_file_service("x" * 5000),
@@ -3848,7 +3852,7 @@ async def test_search_drive_files_truncates_overlong_description():
 
 
 @pytest.mark.asyncio
-async def test_search_drive_files_omits_whitespace_only_description():
+async def test_search_drive_files_omits_whitespace_only_description() -> None:
     """A description of only whitespace renders no Description segment."""
     result = await _unwrap(search_drive_files)(
         service=_one_file_service("   "),
