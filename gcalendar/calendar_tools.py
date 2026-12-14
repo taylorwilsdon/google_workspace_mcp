@@ -34,11 +34,13 @@ from gcalendar.calendar_helpers import (
     _preserve_existing_fields,
     _resolve_color_id,
     _resolve_conference_data,
+    _resolve_time_zone,
     _saved_event_times,
     _split_recurring_event,
     _status_event_time_entry,
     _validate_auto_decline_mode,
     _validate_chat_status,
+    format_slot_suggestions,
 )
 
 from mcp.types import ToolAnnotations
@@ -2088,9 +2090,14 @@ async def query_freebusy(
     calendar_ids: Optional[StringList] = None,
     group_expansion_max: Optional[int] = None,
     calendar_expansion_max: Optional[int] = None,
+    suggest_duration_minutes: Optional[int] = None,
+    timezone: Optional[str] = None,
+    working_hours_start: str = "09:00",
+    working_hours_end: str = "18:00",
 ) -> str:
     """
-    Returns free/busy information for a set of calendars.
+    Returns free/busy information for a set of calendars, and optionally suggests
+    meeting slots that are free in all of them.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
@@ -2099,6 +2106,10 @@ async def query_freebusy(
         calendar_ids (Optional[List[str]]): List of calendar identifiers to query. If not provided, queries the primary calendar. Use 'primary' for the user's primary calendar or specific calendar IDs obtained from `list_calendars`.
         group_expansion_max (Optional[int]): Maximum number of calendar identifiers to be provided for a single group. Optional. An error is returned for a group with more members than this value. Maximum value is 100.
         calendar_expansion_max (Optional[int]): Maximum number of calendars for which FreeBusy information is to be provided. Optional. Maximum value is 50.
+        suggest_duration_minutes (Optional[int]): Meeting length in minutes. When set, appends up to 10 Mon-Fri slots within working hours that are free in every readable calendar (add attendee emails to calendar_ids).
+        timezone (Optional[str]): IANA time zone (e.g. 'Europe/Paris') for working hours, suggested slots and offset-free time_min/time_max. Defaults to the calendar time zone when suggesting slots, UTC otherwise.
+        working_hours_start (str): Earliest slot start, HH:MM.
+        working_hours_end (str): Latest slot end, HH:MM.
 
     Returns:
         str: A formatted response showing free/busy information for each requested calendar, including busy time periods.
@@ -2107,9 +2118,17 @@ async def query_freebusy(
         f"[query_freebusy] Invoked. Email: '{user_google_email}', time_min: '{time_min}', time_max: '{time_max}'"
     )
 
+    if timezone:
+        _resolve_time_zone(timezone)
+    elif suggest_duration_minutes is not None:
+        setting = await asyncio.to_thread(
+            lambda: service.settings().get(setting="timezone").execute()
+        )
+        timezone = setting.get("value") or "UTC"
+
     # Format time parameters
-    formatted_time_min = _correct_time_format_for_api(time_min, "time_min", None)
-    formatted_time_max = _correct_time_format_for_api(time_max, "time_max", None)
+    formatted_time_min = _correct_time_format_for_api(time_min, "time_min", timezone)
+    formatted_time_max = _correct_time_format_for_api(time_max, "time_max", timezone)
 
     # Default to primary calendar if no calendar IDs provided
     if not calendar_ids:
@@ -2184,6 +2203,19 @@ async def query_freebusy(
                 output_lines.append(f"    - {start} to {end}")
 
         output_lines.append("")
+
+    if suggest_duration_minutes is not None:
+        output_lines.extend(
+            format_slot_suggestions(
+                freebusy_result,
+                time_min_result,
+                time_max_result,
+                timezone,
+                suggest_duration_minutes,
+                working_hours_start,
+                working_hours_end,
+            )
+        )
 
     result_text = "\n".join(output_lines)
     logger.info(
