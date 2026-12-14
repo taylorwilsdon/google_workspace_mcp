@@ -252,11 +252,12 @@ def _get_service_account_credentials(
     scopes: List[str], subject: str
 ) -> google_service_account.Credentials:
     """
-    Build service account credentials for domain-wide delegation.
+    Build service account credentials, impersonating subject via domain-wide
+    delegation unless subject is the key's own client_email.
 
     Args:
         scopes: OAuth scopes to request
-        subject: Email of the domain user to impersonate
+        subject: Email of the domain user to impersonate, or the key's client_email
 
     Returns:
         google.oauth2.service_account.Credentials instance
@@ -267,27 +268,31 @@ def _get_service_account_credentials(
     config = get_oauth_config()
     try:
         if config.service_account_key_file:
-            return google_service_account.Credentials.from_service_account_file(
-                config.service_account_key_file, scopes=scopes, subject=subject
+            credentials = google_service_account.Credentials.from_service_account_file(
+                config.service_account_key_file, scopes=scopes
             )
-        service_account_key_json = config.service_account_key_json
-        if (
-            not isinstance(service_account_key_json, str)
-            or not service_account_key_json.strip()
-        ):
-            raise GoogleAuthenticationError(
-                "Service account credentials require either service_account_key_file "
-                "or a non-empty service_account_key_json."
+        else:
+            service_account_key_json = config.service_account_key_json
+            if (
+                not isinstance(service_account_key_json, str)
+                or not service_account_key_json.strip()
+            ):
+                raise GoogleAuthenticationError(
+                    "Service account credentials require either service_account_key_file "
+                    "or a non-empty service_account_key_json."
+                )
+            try:
+                info = json.loads(service_account_key_json)
+            except json.JSONDecodeError as e:
+                raise GoogleAuthenticationError(
+                    "Failed to parse service_account_key_json: invalid JSON."
+                ) from e
+            credentials = google_service_account.Credentials.from_service_account_info(
+                info, scopes=scopes
             )
-        try:
-            info = json.loads(service_account_key_json)
-        except json.JSONDecodeError as e:
-            raise GoogleAuthenticationError(
-                "Failed to parse service_account_key_json: invalid JSON."
-            ) from e
-        return google_service_account.Credentials.from_service_account_info(
-            info, scopes=scopes, subject=subject
-        )
+        if subject.lower() == credentials.service_account_email.lower():
+            return credentials
+        return credentials.with_subject(subject)
     except GoogleAuthenticationError:
         raise
     except Exception as e:
