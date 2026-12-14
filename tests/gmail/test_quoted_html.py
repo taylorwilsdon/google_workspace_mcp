@@ -505,3 +505,17 @@ async def test_forward_holds_no_nested_document(
     assert not DOCUMENT_MARKUP.search(html_part), html_part
     assert html_part.index("FYI") < html_part.index("Dear Grace,")
     assert '<p class="MsoNormal">Dear Grace,' in html_part
+
+
+def test_root_start_tag_is_scanned_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = '<html data-x="1">'
+    scanned: List[str] = []
+    original = gmail_quoted_html._scan_attributes
+
+    def counting(raw: str) -> Any:
+        scanned.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(gmail_quoted_html, "_scan_attributes", counting)
+    normalize_quoted_html(root + "<head></head>" + "<body>" * 50 + "x</html>")
+    assert scanned.count(root) == 1

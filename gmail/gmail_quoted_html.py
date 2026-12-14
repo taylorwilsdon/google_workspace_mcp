@@ -103,21 +103,31 @@ def _presentational_css(attrs: _Attrs, text_colour_set: bool) -> str:
     return ";".join(f"{prop}:{colour}" for prop, colour in colours.items())
 
 
-def _body_wrapper(raw: str, css: str, root: str) -> str:
+def _root_direction(raw: str) -> str:
+    """Return the ``dir`` attribute of the ``<html>`` start tag ``raw`` as written, or ``""``."""
+    scanned = _scan_attributes(raw)
+    for name, start, stop, value in scanned[1] if scanned else []:
+        if name == "dir" and value and value.strip("\"' \t\n\r\f"):
+            return raw[start:stop]
+    return ""
+
+
+def _body_wrapper(raw: str, css: str, root_dir: str) -> str:
     """Return a ``<div>`` with the body's ``dir``, ``lang`` and style, or ``""``.
 
-    ``dir`` falls back to that of the ``<html>`` start tag ``root``.
+    ``dir`` falls back to ``root_dir``, the ``<html>`` start tag's.
     """
     kept: Dict[str, str] = {}
-    for tag_text, names in ((raw, ("dir", "lang", "style")), (root, ("dir",))):
-        scanned = _scan_attributes(tag_text)
-        for name, start, stop, value in scanned[1] if scanned else []:
-            if name not in names or name in kept:
-                continue
-            if value and value.strip("\"' \t\n\r\f"):
-                kept[name] = tag_text[start:stop]
-                if name == "style" and css:
-                    kept[name] = _style_attribute(value, css)
+    scanned = _scan_attributes(raw)
+    for name, start, stop, value in scanned[1] if scanned else []:
+        if name not in ("dir", "lang", "style") or name in kept:
+            continue
+        if value and value.strip("\"' \t\n\r\f"):
+            kept[name] = raw[start:stop]
+            if name == "style" and css:
+                kept[name] = _style_attribute(value, css)
+    if root_dir and "dir" not in kept:
+        kept["dir"] = root_dir
     if css and "style" not in kept:
         kept["style"] = _style_attribute(None, css)
     return f"<div {' '.join(kept.values())}>" if kept else ""
@@ -139,7 +149,7 @@ class _DocumentFlattener(HTMLParser):
         self._events: List[_Event] = []
         self._block: Optional[str] = None
         self._in_head = False
-        self._root = ""
+        self._root_dir: Optional[str] = None
 
     def _record(
         self, kind: int, raw: str = "", tag: str = "", attrs: _Attrs = ()
@@ -165,8 +175,8 @@ class _DocumentFlattener(HTMLParser):
             # Kept where it is: the quoted relative URLs resolve against it.
             self._record(_TAG, self.get_starttag_text() or "", tag, attrs)
             return
-        if tag == "html" and not self._root:
-            self._root = self.get_starttag_text() or ""
+        if tag == "html" and self._root_dir is None:
+            self._root_dir = _root_direction(self.get_starttag_text() or "")
         if self._in_head or tag == "html" or tag in self._HEAD_ONLY_TAGS:
             self._record(_DROP)
             return
@@ -222,10 +232,10 @@ class _DocumentFlattener(HTMLParser):
                 css = _presentational_css(
                     attrs, bool(_COLOR_DECLARATION_RE.search(own))
                 )
-                wrapper = _body_wrapper(raw, css, self._root)
+                wrapper = _body_wrapper(raw, css, self._root_dir or "")
                 if wrapper:
                     return wrapper, bool(_COLOR_DECLARATION_RE.search(f"{css};{own}"))
-        return _body_wrapper("", "", self._root), False
+        return _body_wrapper("", "", self._root_dir or ""), False
 
     def fragment(self) -> str:
         """Return the fragment; call once, after feeding the whole document."""
