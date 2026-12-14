@@ -1380,7 +1380,7 @@ def _ceil_to_slot_step(
 
 
 def compute_free_slots(
-    busy_periods: List[tuple],
+    busy_periods: List[tuple[datetime.datetime, datetime.datetime]],
     range_start: datetime.datetime,
     range_end: datetime.datetime,
     tz: datetime.tzinfo,
@@ -1390,13 +1390,13 @@ def compute_free_slots(
     duration: datetime.timedelta,
     step_minutes: int,
     max_slots: int,
-) -> List[tuple]:
+) -> List[tuple[datetime.datetime, datetime.datetime]]:
     """Return non-overlapping UTC (start, end) slots inside working hours that avoid busy_periods.
 
     Slots start on step_minutes boundaries in tz, earliest first.
     """
     busy = sorted(busy_periods)
-    slots: List[tuple] = []
+    slots: List[tuple[datetime.datetime, datetime.datetime]] = []
     day = range_start.astimezone(tz).date()
     last_day = range_end.astimezone(tz).date()
     while day <= last_day and len(slots) < max_slots:
@@ -1404,8 +1404,12 @@ def compute_free_slots(
             window_start = max(
                 datetime.datetime.combine(day, day_start, tzinfo=tz), range_start
             )
+            day_close = datetime.datetime.combine(day, day_end, tzinfo=tz)
             window_end = min(
-                datetime.datetime.combine(day, day_end, tzinfo=tz), range_end
+                day_close.astimezone(datetime.timezone.utc),
+                # fold=1 puts an end inside a DST gap before the gap, not after it
+                day_close.replace(fold=1).astimezone(datetime.timezone.utc),
+                range_end,
             )
             cursor = _ceil_to_slot_step(window_start, tz, step_minutes)
             while cursor + duration <= window_end and len(slots) < max_slots:

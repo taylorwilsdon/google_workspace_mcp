@@ -185,6 +185,22 @@ def test_slot_duration_is_elapsed_time_across_dst_gap() -> None:
     assert slots == [(_utc("2027-03-14T06:00:00Z"), _utc("2027-03-14T08:00:00Z"))]
 
 
+def test_working_hours_end_in_dst_gap_does_not_extend_the_window() -> None:
+    slots = compute_free_slots(
+        [],
+        _utc("2027-03-14T05:00:00Z"),
+        _utc("2027-03-15T04:00:00Z"),
+        NEW_YORK,
+        datetime.time(1),
+        datetime.time(2, 30),
+        include_weekends=True,
+        duration=datetime.timedelta(minutes=30),
+        step_minutes=30,
+        max_slots=10,
+    )
+    assert slots == [(_utc("2027-03-14T06:00:00Z"), _utc("2027-03-14T06:30:00Z"))]
+
+
 def test_unreadable_calendars_and_groups_are_ignored() -> None:
     lines = format_slot_suggestions(
         {
