@@ -116,6 +116,7 @@ from gmail.gmail_helpers import (
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
     read_gmail_message_page,
+    search_gmail_threads_page,
     send_message_once,
     thread_message_status,
     update_gmail_filter,
@@ -1783,6 +1784,7 @@ async def search_gmail_messages(
     page_size: int = 10,
     page_token: Optional[str] = None,
     include_headers: bool = False,
+    group_by_thread: bool = False,
 ) -> str:
     """
     Searches messages in a user's Gmail account based on a query.
@@ -1800,6 +1802,11 @@ async def search_gmail_messages(
             text (Snippet) per result. Costs one metadata get per result, grouped into
             HTTP batches of up to 10, plus retries for transient failures.
             Defaults to False (output unchanged from prior versions).
+        group_by_thread (bool): If True, return one result per conversation (Thread ID,
+            snippet, link); page_size and page_token then count threads. With
+            include_headers, also its message count, subject, last sender, date and
+            message ID (drafts, trash and spam skipped unless the thread has no other
+            message) and labels. Defaults to False.
 
     Returns:
         str: LLM-friendly structured results with Message IDs, Thread IDs, and clickable Gmail web interface URLs for each found message.
@@ -1810,6 +1817,11 @@ async def search_gmail_messages(
         f"[search_gmail_messages] Email: '{user_google_email}', query_len={len(query)}, Page size: {page_size}"
     )
     logger.debug(f"[search_gmail_messages] Query: '{query}'")
+
+    if group_by_thread:
+        return await search_gmail_threads_page(
+            service, query, page_size, page_token, include_headers, user_google_email
+        )
 
     # Build the API request parameters
     request_params = {"userId": "me", "q": query, "maxResults": page_size}
