@@ -318,7 +318,9 @@ def normalize_drive_query_v2_compat(query: str) -> str:
 
 # Precompiled regex patterns for Drive query detection
 DRIVE_QUERY_PATTERNS = [
-    re.compile(r'\b\w+\s*(=|!=|>|<)\s*[\'"].*?[\'"]', re.IGNORECASE),  # field = 'value'
+    re.compile(
+        r'\b\w+\s*(=|!=|[<>]=?)\s*[\'"].*?[\'"]', re.IGNORECASE
+    ),  # field = 'value'
     re.compile(r"\b\w+\s*(=|!=|>|<)\s*\d+", re.IGNORECASE),  # field = number
     re.compile(r"\bcontains\b", re.IGNORECASE),  # contains operator
     re.compile(r"\bin\s+parents\b", re.IGNORECASE),  # in parents
@@ -328,6 +330,11 @@ DRIVE_QUERY_PATTERNS = [
     re.compile(
         r'[\'"][^\'"]+[\'"]\s+in\s+parents', re.IGNORECASE
     ),  # 'parentId' in parents
+    re.compile(
+        rf"(?:^|\(|\b(?:and|or|not)\s)\s*(?:{QUERY_STRING_LITERAL_PATTERN.pattern})"
+        r"\s+in\s+(?:owners|writers|readers)\s*(?:$|\)|\b(?:and|or)\b)",
+        re.IGNORECASE,
+    ),  # 'me' in owners as a whole clause
     re.compile(r"\bfullText\s+contains\b", re.IGNORECASE),  # fullText contains
     re.compile(r"\bname\s*(=|contains)\b", re.IGNORECASE),  # name = or name contains
     re.compile(r"\bmimeType\s*(=|!=)\b", re.IGNORECASE),  # mimeType operators
