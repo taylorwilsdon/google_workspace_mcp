@@ -29,7 +29,7 @@ from email.message import Message
 from email.parser import BytesParser
 from email.policy import SMTP
 from email.policy import default as default_email_policy
-from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from email.utils import formataddr, getaddresses, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
 from threading import Lock
 from time import monotonic
@@ -790,6 +790,21 @@ def _derive_reply_headers(
     return derived_in_reply_to, derived_references
 
 
+def _format_recipient(name: str, addr: str) -> str:
+    """Return ``Name <addr>``, or the bare address when the header had no name.
+
+    ASCII names go through formataddr, which quotes them only when needed.
+    Non-ASCII names stay readable here, always quoted; the send path RFC 2047
+    encodes them (format_address_list).
+    """
+    if not name:
+        return addr
+    if name.isascii():
+        return formataddr((name, addr))
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}" <{addr}>'
+
+
 def _derive_reply_all_recipients(
     target: Mapping[str, Any],
     exclude: set[str],
@@ -800,7 +815,9 @@ def _derive_reply_all_recipients(
 
     To = whoever sent it (Reply-To when set, else From). Cc = every other
     participant, minus `exclude` and minus anyone already in To. Caller-supplied
-    values win, mirroring _derive_reply_headers.
+    values win, mirroring _derive_reply_headers. Derived entries keep the display
+    name from the original header (`Name <addr>`); when an address repeats, the
+    first occurrence's name wins.
 
     `exclude` applies to To as well as Cc, so replying to a message the account
     sent itself derives no recipient rather than addressing the account; the
@@ -816,8 +833,8 @@ def _derive_reply_all_recipients(
     derived_to = to
     if not derived_to:
         derived_to = ", ".join(
-            addr
-            for _name, addr in getaddresses([sender])
+            _format_recipient(name, addr)
+            for name, addr in getaddresses([sender])
             if addr and addr.lower() not in excluded
         )
 
@@ -829,12 +846,12 @@ def _derive_reply_all_recipients(
         # The sender leads the Cc candidates so an explicit `to` that redirects the
         # reply still keeps the person being replied to on it. When To was derived
         # from the sender they are already in `seen`, so this is a no-op there.
-        for _name, addr in getaddresses(
+        for name, addr in getaddresses(
             [sender, target.get("to", ""), target.get("cc", "")]
         ):
             if addr and addr.lower() not in seen:
                 seen.add(addr.lower())
-                others.append(addr)
+                others.append(_format_recipient(name, addr))
         derived_cc = ", ".join(others) or None
 
     return derived_to or None, derived_cc
