@@ -45,6 +45,24 @@ USER_GOOGLE_EMAIL = (
     None if is_oauth21_enabled() else os.getenv("USER_GOOGLE_EMAIL", None)
 )
 
+CALENDAR_MAX_SEND_UPDATES_ENV = "WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES"
+# Calendar notification levels, least to most email.
+SEND_UPDATES_LEVELS = ("none", "externalOnly", "all")
+
+
+def get_calendar_max_send_updates() -> str | None:
+    """Parse WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES; None when unset, ValueError when invalid."""
+    raw = os.getenv(CALENDAR_MAX_SEND_UPDATES_ENV, "").strip()
+    if not raw:
+        return None
+    if raw not in SEND_UPDATES_LEVELS:
+        raise ValueError(
+            f"{CALENDAR_MAX_SEND_UPDATES_ENV} must be one of "
+            f"{', '.join(SEND_UPDATES_LEVELS)}, got {raw!r}"
+        )
+    return raw
+
+
 GMAIL_TIMEZONE_ENV = "WORKSPACE_MCP_GMAIL_TIMEZONE"
 
 
