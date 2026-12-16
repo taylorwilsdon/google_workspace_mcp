@@ -279,7 +279,7 @@ def _format_body_content(
         html_body: HTML body content
         body_format: Output format - "text" converts HTML to plaintext (default),
                      "html" returns raw HTML body as-is
-        truncate_limit: Maximum HTML-derived body characters; None preserves the complete body.
+        truncate_limit: Maximum body characters, plain or HTML-derived; None preserves the complete body.
         include_links: In text mode, append the HTML body's http(s) links missing from the text
 
     Returns:
@@ -325,7 +325,11 @@ def _format_body_content(
             else html_text
         )
     elif text_stripped:
-        content = text_body
+        content = (
+            _truncate_content(text_body, truncate_limit)
+            if truncate_limit is not None
+            else text_body
+        )
     else:
         content = "[No readable content found]"
     if include_links:
