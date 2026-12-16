@@ -39,6 +39,7 @@ from gcalendar.calendar_helpers import (
     _status_event_time_entry,
     _validate_auto_decline_mode,
     _validate_chat_status,
+    resolve_send_updates,
 )
 
 from mcp.types import ToolAnnotations
@@ -1025,7 +1026,7 @@ async def manage_event(
         guests_can_see_other_guests (Optional[bool]): Whether attendees can see other guests.
         response (Optional[str]): RSVP response — "accepted", "declined", "tentative", or "needsAction" (rsvp action only).
         rsvp_comment (Optional[str]): Optional message to include with the RSVP response (rsvp action only).
-        send_updates (Optional[str]): Notification behavior: "all", "externalOnly", or "none".
+        send_updates (Optional[str]): Notification behavior: "all", "externalOnly", or "none". The server may cap it.
             Defaults to "none" for move and "all" for other actions.
         this_and_following (bool): Update only. With event_id set to a recurring instance ID,
             applies the change to that instance and every later one by ending the original
@@ -1101,7 +1102,7 @@ async def manage_event(
             guests_can_invite_others=guests_can_invite_others,
             guests_can_see_other_guests=guests_can_see_other_guests,
             recurrence=recurrence,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
         )
     elif action_lower == "update":
         if not event_id:
@@ -1132,7 +1133,7 @@ async def manage_event(
             guests_can_invite_others=guests_can_invite_others,
             guests_can_see_other_guests=guests_can_see_other_guests,
             attachments=attachments,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
             this_and_following=this_and_following,
         )
     elif action_lower == "delete":
@@ -1143,7 +1144,7 @@ async def manage_event(
             user_google_email=user_google_email,
             event_id=event_id,
             calendar_id=calendar_id,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
             only_if_no_attendees=only_if_no_attendees,
         )
     elif action_lower == "move":
@@ -1156,7 +1157,7 @@ async def manage_event(
             calendar_id=calendar_id,
             event_id=event_id,
             destination_calendar_id=destination_calendar_id,
-            send_updates=send_updates or "none",
+            send_updates=resolve_send_updates(send_updates, "none"),
         )
     elif action_lower == "rsvp":
         if not event_id:
@@ -1170,7 +1171,7 @@ async def manage_event(
             response=response,
             calendar_id=calendar_id,
             comment=rsvp_comment,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
         )
     else:
         raise UserInputError(
