@@ -2178,6 +2178,76 @@ def _extract_headers(payload: dict, header_names: List[str]) -> Dict[str, str]:
     return headers
 
 
+def _attachment_metadata_fields(depth: int, *, include_headers: bool) -> str:
+    leaf = "partId,filename,mimeType,body(attachmentId,size)"
+    # The last level only signals that additional metadata is needed.
+    parts = f"{leaf},parts(mimeType)"
+    for _ in range(depth):
+        parts = f"{leaf},parts({parts})"
+    headers = "headers(name,value)," if include_headers else ""
+    return f"payload({headers}{parts})"
+
+
+async def read_gmail_attachment_payload(
+    service, message_id: str, *, include_headers: bool = False
+) -> dict:
+    """Fetch the complete MIME tree's attachment metadata without MIME body data."""
+    depth = 6
+    while True:
+        message = await asyncio.to_thread(
+            service.users()
+            .messages()
+            .get(
+                userId="me",
+                id=message_id,
+                format="full",
+                fields=_attachment_metadata_fields(
+                    depth, include_headers=include_headers
+                ),
+            )
+            .execute
+        )
+        payload = message.get("payload", {})
+        frontier = [payload]
+        for _ in range(depth + 1):
+            frontier = [child for part in frontier for child in part.get("parts", [])]
+            if not frontier:
+                return payload
+        depth *= 2
+
+
+async def read_gmail_attachment_metadata(
+    service, message_id: str, attachment_part_id: str
+) -> tuple[dict, dict]:
+    """Resolve a MIME part without requesting the attachment or inline data."""
+    payload = await read_gmail_attachment_payload(
+        service, message_id, include_headers=True
+    )
+    pending = [payload]
+    while pending:
+        part = pending.pop()
+        body = part.get("body", {})
+        if (
+            part.get("partId") == attachment_part_id
+            and part.get("filename")
+            and body.get("attachmentId")
+        ):
+            attachment = {
+                "filename": part["filename"],
+                "mime_type": part.get("mimeType", "application/octet-stream"),
+                "size_bytes": body.get("size"),
+                "attachment_id": body["attachmentId"],
+            }
+            headers = _extract_headers(payload, ["From", "To", "Subject", "Date"])
+            return headers, attachment
+        pending.extend(part.get("parts", []))
+
+    raise UserInputError(
+        "The selected MIME part is not a downloadable attachment in this message. "
+        "Read the message again and use its attachment part ID."
+    )
+
+
 # Draft lifecycle
 
 _REBUILD_INSTEAD_HINT = (
