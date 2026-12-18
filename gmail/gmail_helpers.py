@@ -2178,34 +2178,51 @@ def _extract_headers(payload: dict, header_names: List[str]) -> Dict[str, str]:
     return headers
 
 
-def attachment_metadata_fields(depth: int, *, include_headers: bool = False) -> str:
-    """Build a bounded fields mask for attachment metadata without MIME body data."""
-    leaf = "filename,mimeType,body(attachmentId,size)"
-    if include_headers:
-        leaf = f"partId,{leaf}"
-    parts = leaf
+def _attachment_metadata_fields(depth: int, *, include_headers: bool) -> str:
+    leaf = "partId,filename,mimeType,body(attachmentId,size)"
+    # The last level only signals that additional metadata is needed.
+    parts = f"{leaf},parts(mimeType)"
     for _ in range(depth):
         parts = f"{leaf},parts({parts})"
     headers = "headers(name,value)," if include_headers else ""
     return f"payload({headers}{parts})"
 
 
+async def read_gmail_attachment_payload(
+    service, message_id: str, *, include_headers: bool = False
+) -> dict:
+    """Fetch the complete MIME tree's attachment metadata without MIME body data."""
+    depth = 6
+    while True:
+        message = await asyncio.to_thread(
+            service.users()
+            .messages()
+            .get(
+                userId="me",
+                id=message_id,
+                format="full",
+                fields=_attachment_metadata_fields(
+                    depth, include_headers=include_headers
+                ),
+            )
+            .execute
+        )
+        payload = message.get("payload", {})
+        frontier = [payload]
+        for _ in range(depth + 1):
+            frontier = [child for part in frontier for child in part.get("parts", [])]
+            if not frontier:
+                return payload
+        depth *= 2
+
+
 async def read_gmail_attachment_metadata(
     service, message_id: str, attachment_part_id: str
 ) -> tuple[dict, dict]:
     """Resolve a MIME part without requesting the attachment or inline data."""
-    message = await asyncio.to_thread(
-        service.users()
-        .messages()
-        .get(
-            userId="me",
-            id=message_id,
-            format="full",
-            fields=attachment_metadata_fields(6, include_headers=True),
-        )
-        .execute
+    payload = await read_gmail_attachment_payload(
+        service, message_id, include_headers=True
     )
-    payload = message.get("payload", {})
     pending = [payload]
     while pending:
         part = pending.pop()

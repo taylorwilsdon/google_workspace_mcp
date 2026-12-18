@@ -7,7 +7,7 @@ localhost download URLs or local file paths.
 import base64
 import json
 from typing import Any, Callable
-from unittest.mock import DEFAULT, Mock
+from unittest.mock import DEFAULT, Mock, call
 
 import pytest
 
@@ -161,6 +161,81 @@ async def test_missing_mime_part_fails_without_downloading_another_file(
             attachment_part_id="9",
         )
     service.users().messages().attachments.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_deep_attachment_metadata_expands_projection_for_preview_and_download(
+    message_with_two_attachments, isolated_attachment_env
+):
+    service = message_with_two_attachments
+    messages = service.users().messages()
+    original_payload = messages.get().execute.return_value["payload"]
+    cover, container = original_payload["parts"]
+    selected = container["parts"][0]
+
+    def nested(part, wrappers):
+        for _ in range(wrappers):
+            part = {"mimeType": "multipart/mixed", "parts": [part]}
+        return {"payload": {**original_payload, "parts": [cover, part]}}
+
+    # At depth seven Gmail returns only the MIME type. The full metadata for
+    # the attachment at depth eight only arrives with a deeper projection.
+    shallow = nested({"mimeType": "multipart/mixed"}, 6)
+    deep = nested(selected, 7)
+
+    def get_projected_message(**kwargs):
+        fields = kwargs["fields"]
+        assert "data" not in fields
+        assert "parts(mimeType)" in fields
+        payload = deep if fields.count("parts(") > 7 else shallow
+        return Mock(execute=Mock(return_value=payload))
+
+    messages.get.reset_mock()
+    messages.get.side_effect = get_projected_message
+    preview = await _unwrap(get_gmail_message_content)(
+        service,
+        "message-id",
+        "mailbox@example.com",
+        format="metadata",
+        attachment_part_id="1.0",
+    )
+    assert json.loads(preview)["filename"] == "invoice.pdf"
+    messages.attachments.assert_not_called()
+
+    for selector in ({"attachment_part_id": "1.0"}, {"attachment_index": 1}):
+        result = await _unwrap(get_gmail_attachment_content)(
+            service, "message-id", "stale-id", "mailbox@example.com", **selector
+        )
+        assert "Filename: invoice.pdf" in result
+    assert messages.attachments().get.call_args_list == [
+        call(userId="me", messageId="message-id", id="current-id"),
+        call(userId="me", messageId="message-id", id="current-id"),
+    ]
+    assert [
+        request.kwargs["fields"].count("parts(")
+        for request in messages.get.call_args_list
+    ] == [7, 13, 7, 13, 7, 13]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, expected_downloads", [(12, 0), (13, 1)])
+async def test_size_limit_errors_name_resolved_part_attachment(
+    message_with_two_attachments, monkeypatch, limit, expected_downloads
+):
+    service = message_with_two_attachments
+    monkeypatch.setenv("WORKSPACE_MCP_MAX_FILE_BYTES", str(limit))
+    download = service.users().messages().attachments().get
+    download.return_value.execute.return_value["size"] = 14
+
+    result = await _unwrap(get_gmail_attachment_content)(
+        service,
+        "message-id",
+        "stale-id",
+        "mailbox@example.com",
+        attachment_part_id="1.0",
+    )
+    assert result.startswith('Error: "invoice.pdf" (ID: current-id)')
+    assert download.call_count == expected_downloads
 
 
 @pytest.fixture
@@ -576,9 +651,8 @@ async def test_resolves_correct_filename_for_nested_smime_attachment(
 
     assert "Filename: statement.pdf" in result
     assert "smime.p7s" not in result
-    fields = metadata_get.call_args.kwargs["fields"]
-    assert fields.count("parts(") == 6
-    assert "data" not in fields
+    metadata_get.assert_called_once()
+    assert "data" not in metadata_get.call_args.kwargs["fields"]
 
     saved_files = list(isolated_attachment_env.iterdir())
     assert len(saved_files) == 1

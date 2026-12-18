@@ -103,7 +103,6 @@ from gmail.gmail_helpers import (
     _update_rebuild_reasons,
     _wrap_signature_html,
     apply_gmail_filter_to_existing,
-    attachment_metadata_fields,
     build_label_color,
     decode_part_body,
     fetch_attachment_backed_bodies,
@@ -114,6 +113,7 @@ from gmail.gmail_helpers import (
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
     read_gmail_attachment_metadata,
+    read_gmail_attachment_payload,
     read_gmail_message_page,
     search_gmail_threads_page,
     send_message_once,
@@ -2364,9 +2364,6 @@ def _format_attachment_part_id(attachment: dict) -> str:
     return f"   Attachment part ID: {json.dumps(attachment['partId'])}\n"
 
 
-_ATTACHMENT_METADATA_FIELDS = attachment_metadata_fields(6)
-
-
 @server.tool(
     title="Get Gmail Attachment Content",
     annotations=ToolAnnotations(
@@ -2446,18 +2443,7 @@ async def get_gmail_attachment_content(
             raise UserInputError("Could not verify the selected attachment size.")
     elif max_file_bytes is not None or attachment_index is not None:
         try:
-            message_full = await asyncio.to_thread(
-                service.users()
-                .messages()
-                .get(
-                    userId="me",
-                    id=message_id,
-                    format="full",
-                    fields=_ATTACHMENT_METADATA_FIELDS,
-                )
-                .execute
-            )
-            payload = message_full.get("payload", {})
+            payload = await read_gmail_attachment_payload(service, message_id)
             attachments = _extract_attachments(payload)
             matched = _find_attachment_metadata(payload, attachment_id)
 
@@ -2487,10 +2473,7 @@ async def get_gmail_attachment_content(
             )
 
         # attachments().get() returns the complete base64 payload in one API
-        # response, so there is no opportunity to stop mid-body. If the bounded
-        # metadata projection could not resolve this attachment (for example,
-        # because it is nested deeper than the fields mask), fail closed before
-        # requesting data that may exceed the configured cap.
+        # response, so fail closed if the metadata did not determine the size.
         if max_file_bytes is not None and declared_size is None:
             return (
                 "Error: Could not verify the attachment size before download while "
@@ -2502,7 +2485,7 @@ async def get_gmail_attachment_content(
         ensure_within_file_size_limit(
             declared_size,
             file_name=filename,
-            file_id=attachment_id,
+            file_id=download_attachment_id,
             kind="attachment",
             max_bytes=max_file_bytes,
         )
@@ -2538,7 +2521,7 @@ async def get_gmail_attachment_content(
         ensure_within_file_size_limit(
             size_bytes,
             file_name=filename,
-            file_id=attachment_id,
+            file_id=download_attachment_id,
             kind="attachment",
             max_bytes=max_file_bytes,
         )
@@ -2579,18 +2562,7 @@ async def get_gmail_attachment_content(
         # with the full nested MIME tree and size-based fallback heuristics.
         if not filename:
             try:
-                message_full = await asyncio.to_thread(
-                    service.users()
-                    .messages()
-                    .get(
-                        userId="me",
-                        id=message_id,
-                        format="full",
-                        fields=_ATTACHMENT_METADATA_FIELDS,
-                    )
-                    .execute
-                )
-                payload = message_full.get("payload", {})
+                payload = await read_gmail_attachment_payload(service, message_id)
                 attachments = _extract_attachments(payload)
 
                 for att in attachments:
