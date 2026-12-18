@@ -5,6 +5,7 @@ localhost download URLs or local file paths.
 """
 
 import base64
+import json
 from typing import Any, Callable
 from unittest.mock import DEFAULT, Mock
 
@@ -14,9 +15,11 @@ import gmail.gmail_tools as gmail_tools
 from core.attachment_storage import AttachmentStorage
 from core.server import server
 from core.tool_registry import get_tool_components
+from core.utils import UserInputError
 from gmail.gmail_tools import (
     _format_base64_content_block,
     get_gmail_attachment_content,
+    get_gmail_message_content,
 )
 
 
@@ -60,6 +63,104 @@ def _build_mock_service(
     }
 
     return mock_service
+
+
+@pytest.fixture
+def message_with_two_attachments():
+    service = _build_mock_service(b"approved file")
+    message = service.users().messages().get().execute.return_value
+    message["payload"]["headers"] = [
+        {"name": "From", "value": "Sender <sender@example.com>"},
+        {"name": "Subject", "value": "Two files"},
+        {"name": "Date", "value": "Fri, 18 Dec 2026 09:00:00 +0000"},
+    ]
+    message["payload"]["parts"] = [
+        {
+            "partId": "0",
+            "filename": "cover.pdf",
+            "mimeType": "application/pdf",
+            "body": {"attachmentId": "other-id", "size": 900},
+        },
+        {
+            "partId": "1",
+            "mimeType": "multipart/mixed",
+            "parts": [
+                {
+                    "partId": "1.0",
+                    "filename": "invoice.pdf",
+                    "mimeType": "application/pdf",
+                    "body": {"attachmentId": "current-id", "size": 13},
+                }
+            ],
+        },
+    ]
+    service.users().messages().reset_mock()
+    return service
+
+
+@pytest.mark.asyncio
+async def test_preview_returns_only_selected_attachment_metadata(
+    message_with_two_attachments,
+):
+    service = message_with_two_attachments
+    response = await _unwrap(get_gmail_message_content)(
+        service,
+        "message-id",
+        "mailbox@example.com",
+        format="metadata",
+        attachment_part_id="1.0",
+    )
+    metadata = json.loads(response)
+    assert metadata["filename"] == "invoice.pdf"
+    assert metadata["mime_type"] == "application/pdf"
+    assert metadata["size_bytes"] == 13
+    assert metadata["account"] == "mailbox@example.com"
+    assert metadata["headers"]["From"] == "Sender <sender@example.com>"
+    assert metadata["headers"]["Subject"] == "Two files"
+    assert metadata["headers"]["Date"] == "Fri, 18 Dec 2026 09:00:00 +0000"
+    assert metadata["message_url"].endswith(
+        "authuser=mailbox@example.com#all/message-id"
+    )
+    assert "cover.pdf" not in response
+    assert "current-id" not in response
+    messages = service.users().messages()
+    messages.attachments.assert_not_called()
+    assert "attachmentId,size" in messages.get.call_args.kwargs["fields"]
+    assert "data" not in messages.get.call_args.kwargs["fields"]
+
+
+@pytest.mark.asyncio
+async def test_download_uses_same_mime_part_as_preview(
+    message_with_two_attachments, isolated_attachment_env
+):
+    service = message_with_two_attachments
+    response = await _unwrap(get_gmail_attachment_content)(
+        service,
+        "message-id",
+        "other-id",
+        "mailbox@example.com",
+        attachment_part_id="1.0",
+    )
+    assert "Filename: invoice.pdf" in response
+    service.users().messages().attachments().get.assert_called_once_with(
+        userId="me", messageId="message-id", id="current-id"
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_mime_part_fails_without_downloading_another_file(
+    message_with_two_attachments,
+):
+    service = message_with_two_attachments
+    with pytest.raises(UserInputError, match="not a downloadable attachment"):
+        await _unwrap(get_gmail_attachment_content)(
+            service,
+            "message-id",
+            "other-id",
+            "mailbox@example.com",
+            attachment_part_id="9",
+        )
+    service.users().messages().attachments.assert_not_called()
 
 
 @pytest.fixture

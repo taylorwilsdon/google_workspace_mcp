@@ -2178,6 +2178,59 @@ def _extract_headers(payload: dict, header_names: List[str]) -> Dict[str, str]:
     return headers
 
 
+def attachment_metadata_fields(depth: int, *, include_headers: bool = False) -> str:
+    """Build a bounded fields mask for attachment metadata without MIME body data."""
+    leaf = "filename,mimeType,body(attachmentId,size)"
+    if include_headers:
+        leaf = f"partId,{leaf}"
+    parts = leaf
+    for _ in range(depth):
+        parts = f"{leaf},parts({parts})"
+    headers = "headers(name,value)," if include_headers else ""
+    return f"payload({headers}{parts})"
+
+
+async def read_gmail_attachment_metadata(
+    service, message_id: str, attachment_part_id: str
+) -> tuple[dict, dict]:
+    """Resolve a MIME part without requesting the attachment or inline data."""
+    message = await asyncio.to_thread(
+        service.users()
+        .messages()
+        .get(
+            userId="me",
+            id=message_id,
+            format="full",
+            fields=attachment_metadata_fields(6, include_headers=True),
+        )
+        .execute
+    )
+    payload = message.get("payload", {})
+    pending = [payload]
+    while pending:
+        part = pending.pop()
+        body = part.get("body", {})
+        if (
+            part.get("partId") == attachment_part_id
+            and part.get("filename")
+            and body.get("attachmentId")
+        ):
+            attachment = {
+                "filename": part["filename"],
+                "mime_type": part.get("mimeType", "application/octet-stream"),
+                "size_bytes": body.get("size"),
+                "attachment_id": body["attachmentId"],
+            }
+            headers = _extract_headers(payload, ["From", "To", "Subject", "Date"])
+            return headers, attachment
+        pending.extend(part.get("parts", []))
+
+    raise UserInputError(
+        "The selected MIME part is not a downloadable attachment in this message. "
+        "Read the message again and use its attachment part ID."
+    )
+
+
 # Draft lifecycle
 
 _REBUILD_INSTEAD_HINT = (

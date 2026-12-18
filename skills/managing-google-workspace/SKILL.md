@@ -84,6 +84,7 @@ For server options, transport, auth modes, tool filtering, and deployment: [refe
 | Search/find emails | `search_gmail_messages` |
 | Search conversations (one result per thread) | `search_gmail_messages` (`group_by_thread`) |
 | Read one email, or page a long body | `get_gmail_message_content` (`page_offset`, `page_size`, `expected_sha256`) |
+| Preview one attachment's details | `get_gmail_message_content` (`format="metadata"`, `attachment_part_id`) |
 | Read multiple emails | `get_gmail_messages_content_batch` |
 | Read a thread | `get_gmail_thread_content` |
 | Read multiple threads | `get_gmail_threads_content_batch` |

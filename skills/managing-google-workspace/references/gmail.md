@@ -40,6 +40,7 @@ Get full content of a single message (subject, sender, recipients, date, Message
 | page_offset | integer | no | null | Start at 0 to return JSON body pages; follow next_offset until complete=true. Character offsets, not bytes. Requires format="full", full=false, body_format="text" or "html" |
 | page_size | integer | no | 20000 | Body characters per page, 1 to 20,000; requires page_offset |
 | expected_sha256 | string | no | null | Previous body_sha256; rejects a changed representation. Requires page_offset |
+| attachment_part_id | string | no | null | With format="metadata", return JSON with the selected attachment's file details and message headers. Use the MIME part ID from the message listing. |
 
 Keep body_format and include_links unchanged while paging. The JSON includes body,
 page_offset, next_offset, total_chars, complete, and body_sha256, plus a headers object
@@ -91,6 +92,7 @@ Download an attachment to local disk (stdio mode) or get a temporary URL (HTTP m
 | attachment_id | string | yes | | |
 | user_google_email | string | yes | | |
 | attachment_index | integer | no | | Zero-based position from the message-content listing; lets the server re-resolve Gmail's refreshed attachment IDs before downloading |
+| attachment_part_id | string | no | null | MIME part ID from the message listing. Selects the same part as the metadata preview and resolves its current attachment ID before download. |
 | return_base64 | boolean | no | false | Also include the attachment as standard base64 in the response, for clients that cannot reach the file path or URL |
 
 ---

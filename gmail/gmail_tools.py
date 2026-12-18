@@ -103,6 +103,7 @@ from gmail.gmail_helpers import (
     _update_rebuild_reasons,
     _wrap_signature_html,
     apply_gmail_filter_to_existing,
+    attachment_metadata_fields,
     build_label_color,
     decode_part_body,
     fetch_attachment_backed_bodies,
@@ -112,6 +113,7 @@ from gmail.gmail_helpers import (
     html_newlines_to_br,
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
+    read_gmail_attachment_metadata,
     read_gmail_message_page,
     search_gmail_threads_page,
     send_message_once,
@@ -882,6 +884,8 @@ def _extract_attachments(payload: dict) -> List[Dict[str, Any]]:
                 "attachmentId": part["body"]["attachmentId"],
                 "inAttachedMessage": in_attached_message,
             }
+            if "partId" in part:
+                attachment["partId"] = part["partId"]
             part_headers = _extract_headers(part, ["Content-ID", "Content-Disposition"])
             # Regular attachments carry a Content-ID too, so go by the disposition.
             if part_headers.get("Content-Disposition", "").lower().startswith("inline"):
@@ -1921,6 +1925,7 @@ async def get_gmail_message_content(
     ] = None,
     page_size: Annotated[int, Field(ge=1, le=20000)] = 20000,
     expected_sha256: Optional[str] = None,
+    attachment_part_id: Optional[str] = None,
 ) -> str:
     """
     Retrieves the full content (subject, sender, recipients, body) of a specific Gmail message.
@@ -1965,6 +1970,9 @@ async def get_gmail_message_content(
             format="full", full=False, and body_format="text" or "html".
         page_size (int): Maximum body characters per page, between 1 and 20,000.
         expected_sha256 (str): Optional previous body_sha256; rejects changed content.
+        attachment_part_id (Optional[str]): MIME part ID from the attachment listing.
+            With format="metadata", return JSON headers and metadata for that exact
+            attachment without fetching the message body or attachment bytes.
 
     Returns:
         str: The message details including subject, sender, date, Message-ID, recipients
@@ -1989,6 +1997,25 @@ async def get_gmail_message_content(
         raise UserInputError("full=True requires format='full'.")
     if format == "metadata" and not include_headers:
         raise UserInputError("include_headers=False requires format='full'.")
+    if attachment_part_id is not None:
+        if format != "metadata":
+            raise UserInputError("attachment_part_id requires format='metadata'.")
+        headers, attachment = await read_gmail_attachment_metadata(
+            service, message_id, attachment_part_id
+        )
+        return json.dumps(
+            {
+                "account": user_google_email,
+                "headers": headers,
+                "filename": attachment["filename"],
+                "mime_type": attachment["mime_type"],
+                "size_bytes": attachment["size_bytes"],
+                "message_url": _generate_gmail_web_url(
+                    message_id, user_google_email=user_google_email
+                ),
+            },
+            ensure_ascii=False,
+        )
     if (
         not include_headers
         and body_format == "raw"
@@ -2104,6 +2131,7 @@ async def get_gmail_message_content(
             content_lines.append(
                 f"{attachment_index + 1}. {att['filename']} ({att['mimeType']}, {size_kb:.1f} KB){' [in attached message]' if att.get('inAttachedMessage') else ''}\n"
                 f"   Attachment ID: {att['attachmentId']}\n"
+                f"{_format_attachment_part_id(att)}"
                 f"   Use get_gmail_attachment_content(message_id='{message_id}', "
                 f"attachment_id='{att['attachmentId']}', attachment_index={attachment_index}) to download"
             )
@@ -2316,6 +2344,7 @@ async def get_gmail_messages_content_batch(
                             msg_output += (
                                 f"{attachment_index + 1}. {att['filename']} ({att['mimeType']}, {size_kb:.1f} KB){' [in attached message]' if att.get('inAttachedMessage') else ''}\n"
                                 f"   Attachment ID: {att['attachmentId']}\n"
+                                f"{_format_attachment_part_id(att)}"
                                 f"   Use get_gmail_attachment_content(message_id='{mid}', "
                                 f"attachment_id='{att['attachmentId']}', attachment_index={attachment_index}) to download\n"
                             )
@@ -2329,15 +2358,13 @@ async def get_gmail_messages_content_batch(
     return final_output
 
 
-def _attachment_metadata_fields(depth: int) -> str:
-    """Build a metadata-only fields mask for a MIME tree of the given depth."""
-    node = "filename,mimeType,body(attachmentId,size)"
-    for _ in range(depth):
-        node = f"filename,mimeType,body(attachmentId,size),parts({node})"
-    return f"payload({node})"
+def _format_attachment_part_id(attachment: dict) -> str:
+    if "partId" not in attachment:
+        return ""
+    return f"   Attachment part ID: {json.dumps(attachment['partId'])}\n"
 
 
-_ATTACHMENT_METADATA_FIELDS = _attachment_metadata_fields(6)
+_ATTACHMENT_METADATA_FIELDS = attachment_metadata_fields(6)
 
 
 @server.tool(
@@ -2360,6 +2387,7 @@ async def get_gmail_attachment_content(
     user_google_email: str,
     return_base64: bool = False,
     attachment_index: Optional[int] = None,
+    attachment_part_id: Optional[str] = None,
 ) -> str:
     """
     Downloads an email attachment and saves it to local disk.
@@ -2385,6 +2413,9 @@ async def get_gmail_attachment_content(
             the message-content response. Lets the server resolve Gmail's
             refreshed attachment IDs against current metadata before every
             download, selecting the current attachment ID, filename and MIME type.
+        attachment_part_id (Optional[str]): MIME part ID from the attachment
+            listing. When provided, the selected part supplies the current
+            attachment ID and takes precedence over attachment_id and attachment_index.
 
     Returns:
         str: Attachment metadata with either a local file path or download URL,
@@ -2403,7 +2434,17 @@ async def get_gmail_attachment_content(
     declared_size = None
     download_attachment_id = attachment_id
     max_file_bytes = get_max_file_bytes()
-    if max_file_bytes is not None or attachment_index is not None:
+    if attachment_part_id is not None:
+        _, matched = await read_gmail_attachment_metadata(
+            service, message_id, attachment_part_id
+        )
+        filename = matched["filename"]
+        mime_type = matched["mime_type"]
+        declared_size = matched["size_bytes"]
+        download_attachment_id = matched["attachment_id"]
+        if max_file_bytes is not None and declared_size is None:
+            raise UserInputError("Could not verify the selected attachment size.")
+    elif max_file_bytes is not None or attachment_index is not None:
         try:
             message_full = await asyncio.to_thread(
                 service.users()
@@ -4257,6 +4298,7 @@ def _format_thread_content(
                 content_lines.append(
                     f"{attachment_index + 1}. {att['filename']} ({att['mimeType']}, {size_kb:.1f} KB){' [in attached message]' if att.get('inAttachedMessage') else ''}\n"
                     f"   Attachment ID: {att['attachmentId']}\n"
+                    f"{_format_attachment_part_id(att)}"
                     f"   Use get_gmail_attachment_content(message_id='{message_id}', "
                     f"attachment_id='{att['attachmentId']}', attachment_index={attachment_index}) to download"
                 )
