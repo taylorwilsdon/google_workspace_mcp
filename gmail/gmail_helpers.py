@@ -1711,14 +1711,23 @@ def _build_web_compose_raw(
     reply_target: Optional[Mapping[str, Any]],
     priority: MessagePriority,
     prefix_reply_subject: bool = True,
+    signature_html: str = "",
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
 
     Both body parts are derived from ``body``; when ``reply_target`` (the
     parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them.
+    appended to them. ``signature_html`` is appended to both parts, inside
+    Gmail's signature marker in the HTML part whatever the body format.
     """
+    has_signature = bool(signature_html and signature_html.strip())
+    if body_format == "html" and has_signature:
+        body = _append_html_signature(body, signature_html)
     plain_part, html_part = _derive_web_bodies(body, body_format, direction)
+    if body_format == "plain" and has_signature:
+        plain_part, html_part = _append_plain_web_signature(
+            plain_part, html_part, signature_html
+        )
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
             plain_part, html_part, reply_target
@@ -1795,6 +1804,35 @@ def _wrap_signature_html(signature_html: str) -> str:
     return (
         '<div data-smartmail="gmail_signature">'
         f'<div dir="ltr">{signature_html}</div></div>'
+    )
+
+
+def _append_html_signature(body: str, signature_html: str) -> str:
+    """Append signature HTML to an HTML body, inside Gmail's signature marker."""
+    separator = _html_signature_separator(body)
+    return f"{body}{separator}{_wrap_signature_html(signature_html)}"
+
+
+def _append_plain_web_signature(
+    plain_part: str, html_part: str, signature_html: str
+) -> tuple[str, str]:
+    """Append a signature to the parts derived from a plain body.
+
+    The text part gets the signature as text. The HTML part gets the original
+    signature HTML inside Gmail's marker, placed in the direction container,
+    rather than the text converted line by line: without the marker the web
+    composer adds a second signature when a human sends the draft.
+    """
+    signature_text = _signature_html_to_text(signature_html).strip()
+    if not signature_text:
+        return plain_part, html_part
+    has_body = bool(plain_part.strip())
+    plain_separator = "\n\n" if has_body else ""
+    html_separator = "<div><br></div>" if has_body else ""
+    head, close, tail = html_part.rpartition("</div>")
+    return (
+        f"{plain_part}{plain_separator}{signature_text}",
+        f"{head}{html_separator}{_wrap_signature_html(signature_html)}{close}{tail}",
     )
 
 

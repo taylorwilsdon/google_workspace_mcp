@@ -71,6 +71,7 @@ from gmail.gmail_helpers import (
     MessagePriority,
     _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
+    _append_html_signature,
     _build_forward_content,
     _build_web_compose_raw,
     _checked_header,
@@ -85,7 +86,6 @@ from gmail.gmail_helpers import (
     _format_id_list,
     _generate_gmail_web_url,
     _get_send_as_identity_and_signature,
-    _html_signature_separator,
     _http_error_status,
     _inherit_reply_subject,
     _is_email_reaction,
@@ -101,7 +101,6 @@ from gmail.gmail_helpers import (
     _signature_html_to_text,
     _update_draft_addressing,
     _update_rebuild_reasons,
-    _wrap_signature_html,
     apply_gmail_filter_to_existing,
     build_label_color,
     decode_part_body,
@@ -710,8 +709,7 @@ def _append_signature_to_body(
         return body
 
     if body_format == "html":
-        separator = _html_signature_separator(body)
-        return f"{body}{separator}{_wrap_signature_html(signature_html)}"
+        return _append_html_signature(body, signature_html)
 
     signature_text = _signature_html_to_text(signature_html).strip()
     if not signature_text:
@@ -3130,8 +3128,9 @@ async def send_gmail_message(
         # Without attachments the message takes the Gmail-web faithful path.
         raw_message = _build_web_compose_raw(
             subject=subject,
-            body=_append_signature_to_body(body, body_format, signature_html),
+            body=body,
             body_format=body_format,
+            signature_html=signature_html,
             to=to,
             cc=cc,
             bcc=bcc,
@@ -4069,8 +4068,9 @@ async def draft_gmail_message(
         # Without attachments the draft takes the Gmail-web faithful path.
         raw_message = _build_web_compose_raw(
             subject=subject,
-            body=_append_signature_to_body(draft_body, body_format, signature_html),
+            body=draft_body,
             body_format=body_format,
+            signature_html=signature_html,
             to=to,
             cc=cc,
             bcc=bcc,
