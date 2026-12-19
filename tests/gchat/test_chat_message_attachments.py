@@ -1,12 +1,14 @@
 """send_message with local files attached, through the registered tool's decorators."""
 
-from unittest.mock import AsyncMock, Mock
+import threading
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import pytest
 
 import auth.service_decorator as service_decorator
 from core.server import server
 from core.utils import UserInputError
+from gchat.chat_helpers import _CHAT_UPLOAD_CHUNK_BYTES
 from gchat.chat_tools import send_message
 
 
@@ -182,3 +184,54 @@ async def test_attachments_cannot_be_added_by_an_edit(chat_service, allowed_dir)
 
     chat_service.media.assert_not_called()
     _messages(chat_service).patch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_files_are_streamed_from_a_worker_thread(chat_service, allowed_dir):
+    image = allowed_dir / "image.png"
+    image.write_bytes(b"png")
+    upload_threads = []
+
+    def record_thread(**kwargs):
+        upload_threads.append(threading.get_ident())
+        return DEFAULT
+
+    _uploads(chat_service).side_effect = record_thread
+    _uploads(chat_service).return_value.execute.return_value = {
+        "attachmentDataRef": {"resourceName": "ref-1"}
+    }
+    _messages(chat_service).create.return_value.execute.return_value = {
+        "name": "spaces/S/messages/NEW"
+    }
+
+    await _send(attachment_paths=[str(image)])
+
+    media = _uploads(chat_service).call_args.kwargs["media_body"]
+    assert media.resumable() is True
+    assert media.chunksize() == _CHAT_UPLOAD_CHUNK_BYTES
+    assert upload_threads and threading.get_ident() not in upload_threads
+
+
+@pytest.mark.asyncio
+async def test_whitespace_in_a_path_is_kept(chat_service, allowed_dir):
+    (allowed_dir / "report").write_bytes(b"without the space")
+    (allowed_dir / "report ").write_bytes(b"with the space")
+    _uploads(chat_service).return_value.execute.return_value = {
+        "attachmentDataRef": {"resourceName": "ref-1"}
+    }
+    _messages(chat_service).create.return_value.execute.return_value = {
+        "name": "spaces/S/messages/NEW"
+    }
+
+    await _send(attachment_paths=[str(allowed_dir / "report ")])
+
+    assert _uploads(chat_service).call_args.kwargs["body"] == {"filename": "report "}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", "   "])
+async def test_blank_path_is_refused(chat_service, allowed_dir, blank):
+    with pytest.raises(UserInputError, match=r"attachment_paths\[0\] is empty"):
+        await _send(attachment_paths=[blank])
+
+    chat_service.media.assert_not_called()

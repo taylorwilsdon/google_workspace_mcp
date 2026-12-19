@@ -38,7 +38,6 @@ from gchat.chat_helpers import (
     _none_if_null_sentinel,
     _normalize_message_resource_name,
     _normalize_space_resource_name,
-    _read_chat_attachments,
     _resolve_sender,
     _upload_chat_attachments,
 )
@@ -400,10 +399,8 @@ async def send_message(
     message_body = {"text": message_text}
 
     if attachment_paths:
-        # Read every file before uploading any, so a bad path uploads nothing.
-        files = await asyncio.to_thread(_read_chat_attachments, attachment_paths)
         message_body["attachment"] = await _upload_chat_attachments(
-            service, space_id, files
+            service, space_id, attachment_paths
         )
 
     request_params = {"parent": space_id, "body": message_body}

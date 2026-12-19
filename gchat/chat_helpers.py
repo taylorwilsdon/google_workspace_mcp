@@ -6,7 +6,6 @@ resolution for Chat senders and spaces via the People API.
 """
 
 import asyncio
-import io
 import json
 import logging
 import mimetypes
@@ -14,7 +13,7 @@ import os
 import re
 import ssl
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
 from googleapiclient.errors import HttpError
@@ -32,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 # The largest file Chat accepts as an attachment (media.upload maxSize).
 _CHAT_ATTACHMENT_MAX_BYTES = 200 * 1024 * 1024
+# Attachments are streamed in chunks of this size, never held whole in memory.
+_CHAT_UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024
 
 _SENDER_CACHE_MAX_SIZE = 256
 # Keyed per owner: People API names can include the owner's own contact labels.
@@ -447,50 +448,89 @@ def _chat_attachment_limit() -> int:
     return _CHAT_ATTACHMENT_MAX_BYTES
 
 
-def _read_chat_attachments(paths: List[str]) -> List[Tuple[str, str, bytes]]:
-    """Read every local file to attach, as (filename, MIME type, bytes).
+def _open_chat_attachments(
+    paths: List[str], limit: int
+) -> List[Tuple[str, str, BinaryIO]]:
+    """Open every local file to attach, as (filename, MIME type, open handle).
 
-    All files are read before anything is uploaded, so a bad path fails the
-    call without leaving part of the files uploaded. Each path goes through the
-    server's local file policy (``ALLOWED_FILE_DIRS`` and the blocked locations)
-    and the byte cap.
+    Each path goes through the server's local file policy (``ALLOWED_FILE_DIRS``
+    and the blocked locations) and the byte cap. A path is used as given, since
+    whitespace can be part of a file name: only a blank path is refused. If one
+    path fails, the files already opened are closed before the error is raised.
     """
-    limit = _chat_attachment_limit()
-    files = []
-    for index, raw_path in enumerate(paths):
-        label = f"attachment_paths[{index}]"
-        path = (raw_path or "").strip()
-        if not path:
-            raise UserInputError(f"{label} is empty.")
-        try:
-            handle = open_validated_file(path)
-        except NotARegularFileError:
-            raise UserInputError(f"{label} is not a regular file.") from None
-        except (OSError, ValueError) as exc:
-            raise UserInputError(f"{label} cannot be attached: {exc}") from None
-        with handle:
+    opened: List[Tuple[str, str, BinaryIO]] = []
+    try:
+        for index, path in enumerate(paths):
+            label = f"attachment_paths[{index}]"
+            if not path or not path.strip():
+                raise UserInputError(f"{label} is empty.")
+            try:
+                handle = open_validated_file(path)
+            except NotARegularFileError:
+                raise UserInputError(f"{label} is not a regular file.") from None
+            except (OSError, ValueError) as exc:
+                raise UserInputError(f"{label} cannot be attached: {exc}") from None
+            filename = Path(handle.name).name
+            mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            opened.append((filename, mime_type, handle))
             if os.fstat(handle.fileno()).st_size > limit:
                 raise UserInputError(f"{label} is larger than {limit} bytes.")
-            data = handle.read(limit + 1)
-            filename = Path(handle.name).name
-        if len(data) > limit:
-            raise UserInputError(f"{label} is larger than {limit} bytes.")
-        mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-        files.append((filename, mime_type, data))
-    return files
+    except BaseException:
+        for _, _, handle in opened:
+            handle.close()
+        raise
+    return opened
+
+
+def _upload_chat_attachment(
+    service: Any,
+    space_id: str,
+    filename: str,
+    mime_type: str,
+    handle: BinaryIO,
+    limit: int,
+) -> Dict[str, Any]:
+    """Upload one open file to space_id in resumable chunks (blocking)."""
+    media = MediaIoBaseUpload(
+        handle,
+        mimetype=mime_type,
+        chunksize=_CHAT_UPLOAD_CHUNK_BYTES,
+        resumable=True,
+    )
+    if media.size() > limit:
+        raise UserInputError(f"{filename} grew past {limit} bytes while attaching.")
+    request = service.media().upload(
+        parent=space_id, body={"filename": filename}, media_body=media
+    )
+    return request.execute()
 
 
 async def _upload_chat_attachments(
-    service: Any, space_id: str, files: List[Tuple[str, str, bytes]]
+    service: Any, space_id: str, paths: List[str]
 ) -> List[Dict[str, Any]]:
-    """Upload files to space_id and return them as a message's attachment list."""
-    attachments = []
-    for filename, mime_type, data in files:
-        media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
-        response = await asyncio.to_thread(
-            service.media()
-            .upload(parent=space_id, body={"filename": filename}, media_body=media)
-            .execute
-        )
-        attachments.append({"attachmentDataRef": response["attachmentDataRef"]})
-    return attachments
+    """Upload local files to space_id and return them as a message's attachment list.
+
+    Every path is checked and opened before the first upload, so a bad path
+    fails the call with nothing uploaded. The files are then sent one at a time
+    in resumable chunks, so memory holds a chunk rather than whole files, and
+    each request is built and executed in a worker thread.
+    """
+    limit = _chat_attachment_limit()
+    opened = await asyncio.to_thread(_open_chat_attachments, paths, limit)
+    try:
+        attachments = []
+        for filename, mime_type, handle in opened:
+            response = await asyncio.to_thread(
+                _upload_chat_attachment,
+                service,
+                space_id,
+                filename,
+                mime_type,
+                handle,
+                limit,
+            )
+            attachments.append({"attachmentDataRef": response["attachmentDataRef"]})
+        return attachments
+    finally:
+        for _, _, handle in opened:
+            handle.close()
