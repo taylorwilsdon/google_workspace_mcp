@@ -47,7 +47,7 @@ Searches for messages in Google Chat spaces by text content and/or time range.
 | max_spaces | integer | no | 10 | Spaces searched when space_id is omitted; pages through the space list until this many are found |
 
 ### send_message
-Sends a message to a Google Chat space. Can reply to existing threads, or edit a message already sent.
+Sends a message to a Google Chat space. Can reply to existing threads, attach local files, or edit a message already sent.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -57,6 +57,7 @@ Sends a message to a Google Chat space. Can reply to existing threads, or edit a
 | thread_key | string | no | | App-defined key; creates thread if not found |
 | thread_name | string | no | | Resource name, e.g. `spaces/X/threads/Y` |
 | message_name | string | no | | Edit this message in place, e.g. `spaces/X/messages/Y`; must sit in `space_id`, own messages only, cannot be combined with a thread parameter |
+| attachment_paths | string[] | no | | Local files to attach to a new message (max 200 MB each); paths must sit in `ALLOWED_FILE_DIRS`. Local file access only; not with `message_name` |
 
 ---
 
