@@ -4,6 +4,7 @@ import threading
 from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import pytest
+from googleapiclient.http import _StreamSlice
 
 import auth.service_decorator as service_decorator
 from core.server import server
@@ -235,3 +236,56 @@ async def test_blank_path_is_refused(chat_service, allowed_dir, blank):
         await _send(attachment_paths=[blank])
 
     chat_service.media.assert_not_called()
+
+
+def _read_like_the_client(media):
+    """Read one chunk the two ways googleapiclient's resumable upload does."""
+    return (
+        _StreamSlice(media.stream(), 0, media.chunksize()).read(),
+        media.getbytes(0, media.chunksize()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_bytes_added_after_the_check_are_not_sent(chat_service, allowed_dir):
+    log = allowed_dir / "growing.log"
+    log.write_bytes(b"data")
+    seen = []
+
+    def grow_then_read(**kwargs):
+        with open(log, "ab") as handle:
+            handle.write(b"MORE")
+        media = kwargs["media_body"]
+        seen.append((media.size(), *_read_like_the_client(media)))
+        return DEFAULT
+
+    _uploads(chat_service).side_effect = grow_then_read
+    _uploads(chat_service).return_value.execute.return_value = {
+        "attachmentDataRef": {"resourceName": "ref-1"}
+    }
+    _messages(chat_service).create.return_value.execute.return_value = {
+        "name": "spaces/S/messages/NEW"
+    }
+
+    await _send(attachment_paths=[str(log)])
+
+    assert seen == [(4, b"data", b"data")]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_shrank_fails_instead_of_sending_short(
+    chat_service, allowed_dir
+):
+    log = allowed_dir / "shrinking.log"
+    log.write_bytes(b"data")
+
+    def shrink_then_read(**kwargs):
+        log.write_bytes(b"d")
+        _StreamSlice(kwargs["media_body"].stream(), 0, 4).read()
+
+    _uploads(chat_service).side_effect = shrink_then_read
+
+    with pytest.raises(Exception, match="shrank"):
+        await _send(attachment_paths=[str(log)])
+
+    _messages(chat_service).create.assert_not_called()

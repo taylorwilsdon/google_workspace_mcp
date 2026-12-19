@@ -6,6 +6,7 @@ resolution for Chat senders and spaces via the People API.
 """
 
 import asyncio
+import io
 import json
 import logging
 import mimetypes
@@ -448,17 +449,65 @@ def _chat_attachment_limit() -> int:
     return _CHAT_ATTACHMENT_MAX_BYTES
 
 
+class _CheckedSizeReader(io.RawIOBase):
+    """Read-only view of an open file, cut at the size it had when checked.
+
+    A resumable upload declares the size it measured up front but slices each
+    chunk by reading the stream, so bytes a file gained afterwards would go out
+    past the declared length. Reads through this view stop at the checked size,
+    and a file that shrank fails the upload instead of sending short. Closing
+    the view closes the file.
+    """
+
+    def __init__(self, handle: BinaryIO, size: int):
+        super().__init__()
+        self._handle = handle
+        self._size = size
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._size}
+        self._pos = max(0, base[whence] + offset)
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def readinto(self, buffer) -> int:
+        wanted = min(len(buffer), self._size - self._pos)
+        if wanted <= 0:
+            return 0
+        self._handle.seek(self._pos)
+        data = self._handle.read(wanted)
+        if len(data) < wanted:
+            raise OSError("File shrank while being attached.")
+        buffer[: len(data)] = data
+        self._pos += len(data)
+        return len(data)
+
+    def close(self) -> None:
+        self._handle.close()
+        super().close()
+
+
 def _open_chat_attachments(
     paths: List[str], limit: int
-) -> List[Tuple[str, str, BinaryIO]]:
-    """Open every local file to attach, as (filename, MIME type, open handle).
+) -> List[Tuple[str, str, _CheckedSizeReader]]:
+    """Open every local file to attach, as (filename, MIME type, open view).
 
     Each path goes through the server's local file policy (``ALLOWED_FILE_DIRS``
-    and the blocked locations) and the byte cap. A path is used as given, since
-    whitespace can be part of a file name: only a blank path is refused. If one
-    path fails, the files already opened are closed before the error is raised.
+    and the blocked locations) and the byte cap, and each view is cut at the
+    size that was checked. A path is used as given, since whitespace can be
+    part of a file name: only a blank path is refused. If one path fails, the
+    files already opened are closed before the error is raised.
     """
-    opened: List[Tuple[str, str, BinaryIO]] = []
+    opened: List[Tuple[str, str, _CheckedSizeReader]] = []
     try:
         for index, path in enumerate(paths):
             label = f"attachment_paths[{index}]"
@@ -472,12 +521,13 @@ def _open_chat_attachments(
                 raise UserInputError(f"{label} cannot be attached: {exc}") from None
             filename = Path(handle.name).name
             mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-            opened.append((filename, mime_type, handle))
-            if os.fstat(handle.fileno()).st_size > limit:
+            size = os.fstat(handle.fileno()).st_size
+            opened.append((filename, mime_type, _CheckedSizeReader(handle, size)))
+            if size > limit:
                 raise UserInputError(f"{label} is larger than {limit} bytes.")
     except BaseException:
-        for _, _, handle in opened:
-            handle.close()
+        for _, _, view in opened:
+            view.close()
         raise
     return opened
 
@@ -487,18 +537,15 @@ def _upload_chat_attachment(
     space_id: str,
     filename: str,
     mime_type: str,
-    handle: BinaryIO,
-    limit: int,
+    view: _CheckedSizeReader,
 ) -> Dict[str, Any]:
-    """Upload one open file to space_id in resumable chunks (blocking)."""
+    """Upload one opened file to space_id in resumable chunks (blocking)."""
     media = MediaIoBaseUpload(
-        handle,
+        view,
         mimetype=mime_type,
         chunksize=_CHAT_UPLOAD_CHUNK_BYTES,
         resumable=True,
     )
-    if media.size() > limit:
-        raise UserInputError(f"{filename} grew past {limit} bytes while attaching.")
     request = service.media().upload(
         parent=space_id, body={"filename": filename}, media_body=media
     )
@@ -519,18 +566,12 @@ async def _upload_chat_attachments(
     opened = await asyncio.to_thread(_open_chat_attachments, paths, limit)
     try:
         attachments = []
-        for filename, mime_type, handle in opened:
+        for filename, mime_type, view in opened:
             response = await asyncio.to_thread(
-                _upload_chat_attachment,
-                service,
-                space_id,
-                filename,
-                mime_type,
-                handle,
-                limit,
+                _upload_chat_attachment, service, space_id, filename, mime_type, view
             )
             attachments.append({"attachmentDataRef": response["attachmentDataRef"]})
         return attachments
     finally:
-        for _, _, handle in opened:
-            handle.close()
+        for _, _, view in opened:
+            view.close()
