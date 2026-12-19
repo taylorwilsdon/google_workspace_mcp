@@ -634,10 +634,12 @@ def main():
     # Validate the memory-safety settings once at startup. Tool helpers parse them
     # defensively as well, but a deployment typo must not silently disable the
     # configured limit.
+    from core.config import get_gmail_timezone
     from core.file_limits import validate_file_limit_settings
 
     try:
         validate_file_limit_settings()
+        get_gmail_timezone()
     except ValueError as exc:
         parser.error(str(exc))
 

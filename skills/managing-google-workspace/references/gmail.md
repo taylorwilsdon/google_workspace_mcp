@@ -23,6 +23,7 @@ Search messages by query. Returns message IDs, thread IDs, and Gmail web links.
 | page_size | integer | no | 10 | Max results per page |
 | page_token | any | no | | Pagination token |
 | include_headers | boolean | no | false | Also return Subject, From, Date, label IDs and Gmail's preview text (Snippet) per result; costs one metadata read per result |
+| group_by_thread | boolean | no | false | One result per conversation (threads.list); with `include_headers`, adds message count, subject, last sender, last date, labels. page_size and page_token then count threads |
 
 ### get_gmail_message_content
 Get full content of a single message (subject, sender, recipients, date, Message-ID, body).
@@ -265,6 +266,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 - For a normal reply, pass `thread_id` and omit `in_reply_to` and `references`. The server targets the latest non-draft, non-trash message with an RFC `Message-ID` and derives both RFC reply headers through it.
 - Set `in_reply_to` only when deliberately replying to a specific older message. Use that message's RFC `Message-ID` header, not its Gmail API message ID; `references` can still be omitted and derived automatically.
 - Keep the subject consistent with the thread, normally prefixed with `Re: `.
+- The "On <date>, X wrote:" time of a reply without attachments, and a forward's `Date:` line, are shown in the server's `WORKSPACE_MCP_GMAIL_TIMEZONE` when it is set, otherwise in the sender's own offset.
 
 ### Pagination
 - `search_gmail_messages` returns a `next_page_token` when more results exist. Pass it as `page_token` in the next call.
