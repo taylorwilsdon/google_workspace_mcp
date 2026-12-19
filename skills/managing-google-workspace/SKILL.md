@@ -259,6 +259,7 @@ For parameters: [references/contacts.md](references/contacts.md)
 | Search messages | `search_messages` |
 | Send message | `send_message` |
 | Edit a message already sent | `send_message` (`message_name`) |
+| Send a message with files attached | `send_message` (`attachment_paths`) |
 | React to message | `create_reaction` |
 | Download attachment | `download_chat_attachment` |
 

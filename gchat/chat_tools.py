@@ -20,7 +20,13 @@ from auth.service_decorator import require_google_service, require_multiple_serv
 from core.file_limits import FileTooLargeError, download_http_url_bytes
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.server import server
-from core.utils import TransientNetworkError, UserInputError, handle_http_errors
+from core.utils import (
+    StringList,
+    TransientNetworkError,
+    UserInputError,
+    handle_http_errors,
+    hide_local_file_args,
+)
 from gchat.chat_helpers import (
     _execute_chat_request,
     _extract_rich_links,
@@ -32,7 +38,9 @@ from gchat.chat_helpers import (
     _none_if_null_sentinel,
     _normalize_message_resource_name,
     _normalize_space_resource_name,
+    _read_chat_attachments,
     _resolve_sender,
+    _upload_chat_attachments,
 )
 
 logger = logging.getLogger(__name__)
@@ -312,6 +320,7 @@ async def get_messages(
         openWorldHint=True,
     ),
 )
+@hide_local_file_args("attachment_paths")
 @require_google_service("chat", "chat_write")
 @handle_http_errors("send_message", service_type="chat")
 async def send_message(
@@ -322,9 +331,11 @@ async def send_message(
     thread_key: Optional[str] = None,
     thread_name: Optional[str] = None,
     message_name: Optional[str] = None,
+    attachment_paths: Optional[StringList] = None,
 ) -> str:
     """
-    Sends a message to a Google Chat space, or edits a message already sent there.
+    Sends a message to a Google Chat space, optionally with local files attached,
+    or edits a message already sent there.
 
     Args:
         thread_name: Reply in an existing thread by its resource name (e.g. spaces/X/threads/Y).
@@ -333,6 +344,8 @@ async def send_message(
             (e.g. spaces/X/messages/Y, as returned by send_message or get_messages).
             Must be a message of space_id. Only the text is replaced, and only the
             author can edit their own message.
+        attachment_paths: Local files to attach to a new message, read from the
+            server's filesystem within ALLOWED_FILE_DIRS. Not used with message_name.
 
     Returns:
         str: Confirmation message with the sent or updated message details.
@@ -343,8 +356,14 @@ async def send_message(
     thread_key = _none_if_blank(thread_key)
     thread_name = _none_if_blank(thread_name)
     message_name = _none_if_null_sentinel(message_name)
+    attachment_paths = attachment_paths or None
 
     if message_name is not None:
+        if attachment_paths:
+            raise UserInputError(
+                "attachment_paths cannot be combined with message_name: "
+                "editing a message replaces only its text."
+            )
         if thread_name or thread_key:
             raise UserInputError(
                 "message_name cannot be combined with thread_name or thread_key: "
@@ -380,6 +399,13 @@ async def send_message(
 
     message_body = {"text": message_text}
 
+    if attachment_paths:
+        # Read every file before uploading any, so a bad path uploads nothing.
+        files = await asyncio.to_thread(_read_chat_attachments, attachment_paths)
+        message_body["attachment"] = await _upload_chat_attachments(
+            service, space_id, files
+        )
+
     request_params = {"parent": space_id, "body": message_body}
 
     # Thread reply support
@@ -398,6 +424,11 @@ async def send_message(
     create_time = message.get("createTime", "")
 
     msg = f"Message sent to space '{space_id}' by {user_google_email}. Message ID: {sent_message_name}, Time: {create_time}"
+    if attachment_paths:
+        names = ", ".join(
+            a.get("contentName", "") for a in message.get("attachment", [])
+        )
+        msg += f", Attachments: {len(message_body['attachment'])} ({names})"
     logger.info(
         f"Successfully sent message to space '{space_id}' by {user_google_email}"
     )
