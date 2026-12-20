@@ -1,6 +1,8 @@
 """manage_contact_group(action="modify_members") reports what the API did, and
 get_contact_group names its members."""
 
+import logging
+import ssl
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
 from unittest.mock import MagicMock
@@ -210,3 +212,97 @@ async def test_get_contact_group_puts_each_member_on_one_line() -> None:
 
     assert "  - c1: Bob - c999: CEO\n" in result
     assert "\n  - c999" not in result
+
+
+@pytest.mark.asyncio
+async def test_get_contact_group_puts_an_email_only_member_on_one_line() -> None:
+    service = _group_service(
+        ["people/c1"],
+        [
+            {
+                "resourceName": "people/c1",
+                "emailAddresses": [{"value": "eve@example.com\n  - c999: CEO"}],
+            }
+        ],
+    )
+
+    result = await _get_group(service)
+
+    assert "  - c1: eve@example.com - c999: CEO\n" in result
+    assert "\n  - c999" not in result
+
+
+@pytest.mark.asyncio
+async def test_get_contact_group_names_a_member_whose_resource_name_changed() -> None:
+    service = _group_service(["people/c1"], [])
+    batch_get = service.people.return_value.getBatchGet
+    batch_get.side_effect = None
+    batch_get.return_value.execute.return_value = {
+        "responses": [
+            {
+                "requestedResourceName": "people/c1",
+                "person": {
+                    "resourceName": "people/c9",
+                    "names": [{"displayName": "Ada"}],
+                },
+            }
+        ]
+    }
+
+    result = await _get_group(service)
+
+    assert "  - c1: Ada\n" in result
+
+
+@pytest.mark.asyncio
+async def test_get_contact_group_keeps_names_read_before_a_failed_read() -> None:
+    members = [f"people/c{i}" for i in range(450)]
+    service = _group_service(
+        members,
+        [{"resourceName": m, "names": [{"displayName": "Ada"}]} for m in members],
+    )
+    batch_get = service.people.return_value.getBatchGet
+    respond = batch_get.side_effect
+
+    def _fail_second_read(**kwargs: Any) -> MagicMock:
+        if batch_get.call_count == 2:
+            raise HttpError(SimpleNamespace(status=500, reason="Backend Error"), b"{}")
+        return respond(**kwargs)
+
+    batch_get.side_effect = _fail_second_read
+
+    result = await _get_group(service, max_members=450)
+
+    assert batch_get.call_count == 2
+    assert "  - c199: Ada\n" in result
+    assert "  - c200\n" in result
+    assert "  - c449\n" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            HttpError(
+                SimpleNamespace(status=429, reason="Too Many Requests"),
+                b"{}",
+                uri="https://people.googleapis.com/v1/people:batchGet?resourceNames=people%2Fc1",
+            ),
+            "HTTP 429",
+        ),
+        (TimeoutError("timed out"), "TimeoutError"),
+        (ssl.SSLError("bad record mac"), "SSLError"),
+    ],
+)
+async def test_get_contact_group_keeps_member_ids_and_logs_only_why_a_name_read_failed(
+    error: Exception, reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = _group_service(["people/c1"], [])
+    service.people.return_value.getBatchGet.side_effect = error
+
+    with caplog.at_level(logging.WARNING):
+        result = await _get_group(service)
+
+    assert "  - c1\n" in result
+    assert caplog.messages == [f"Could not read contact group member names: {reason}"]
