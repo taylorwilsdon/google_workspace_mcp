@@ -1821,17 +1821,18 @@ def _append_plain_web_signature(
     The text part gets the signature as text. The HTML part gets the original
     signature HTML inside Gmail's marker, placed in the direction container,
     rather than the text converted line by line: without the marker the web
-    composer adds a second signature when a human sends the draft.
+    composer adds a second signature when a human sends the draft. A signature
+    with no text, such as an image, leaves the text part unchanged.
     """
     signature_text = _signature_html_to_text(signature_html).strip()
-    if not signature_text:
-        return plain_part, html_part
     has_body = bool(plain_part.strip())
-    plain_separator = "\n\n" if has_body else ""
+    if signature_text:
+        plain_separator = "\n\n" if has_body else ""
+        plain_part = f"{plain_part}{plain_separator}{signature_text}"
     html_separator = "<div><br></div>" if has_body else ""
     head, close, tail = html_part.rpartition("</div>")
     return (
-        f"{plain_part}{plain_separator}{signature_text}",
+        plain_part,
         f"{head}{html_separator}{_wrap_signature_html(signature_html)}{close}{tail}",
     )
 
