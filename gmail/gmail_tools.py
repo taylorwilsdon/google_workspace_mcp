@@ -279,21 +279,17 @@ def _format_body_content(
         html_body: HTML body content
         body_format: Output format - "text" converts HTML to plaintext (default),
                      "html" returns raw HTML body as-is
-        truncate_limit: Maximum body characters, plain or HTML-derived; None preserves the complete body.
+        truncate_limit: Maximum body characters; None preserves the complete body.
         include_links: In text mode, append the HTML body's http(s) links missing from the text
 
     Returns:
         Formatted body content string
     """
     if body_format == "html":
-        html_stripped = html_body.strip()
-        if html_stripped:
-            if truncate_limit is not None and len(html_stripped) > truncate_limit:
-                return html_stripped[:truncate_limit] + "\n\n[Content truncated...]"
-            return html_stripped
-        # Fall back to text body when no HTML is available
-        text_stripped = text_body.strip()
-        return text_stripped if text_stripped else "[No readable content found]"
+        content = html_body.strip() or text_body.strip()
+        if not content:
+            return "[No readable content found]"
+        return _truncate_content(content, truncate_limit)
 
     text_stripped = text_body.strip()
     html_stripped = html_body.strip()
@@ -319,17 +315,9 @@ def _format_body_content(
     )
 
     if use_html:
-        content = (
-            _truncate_content(html_text, truncate_limit)
-            if truncate_limit is not None
-            else html_text
-        )
+        content = _truncate_content(html_text, truncate_limit)
     elif text_stripped:
-        content = (
-            _truncate_content(text_body, truncate_limit)
-            if truncate_limit is not None
-            else text_body
-        )
+        content = _truncate_content(text_body, truncate_limit)
     else:
         content = "[No readable content found]"
     if include_links:
@@ -337,9 +325,9 @@ def _format_body_content(
     return content
 
 
-def _truncate_content(content: str, limit: int) -> str:
-    """Truncate content to a readable length for tool responses."""
-    if len(content) <= limit:
+def _truncate_content(content: str, limit: Optional[int]) -> str:
+    """Truncate content to a readable length for tool responses; None keeps it whole."""
+    if limit is None or len(content) <= limit:
         return content
     return content[:limit] + "\n\n[Content truncated...]"
 
@@ -4312,7 +4300,9 @@ async def get_gmail_thread_content(
     ] = False,
 ) -> "str | Dict[str, Any]":
     """
-    Retrieves the complete content of a Gmail conversation thread, including all messages.
+    Retrieves the content of a Gmail conversation thread, including all messages.
+    Each message body is truncated at 20,000 characters; read a longer one in full
+    with get_gmail_message_content (page_offset=0 or full=True).
 
     Optionally also returns structured ownership analysis so a caller can
     determine who sent the last message and who owes whom a response without
@@ -4414,6 +4404,8 @@ async def get_gmail_threads_content_batch(
     """
     Retrieves the content of multiple Gmail threads in a single batch request.
     Supports up to 25 threads per batch to prevent SSL connection exhaustion.
+    Each message body is truncated at 20,000 characters; read a longer one in full
+    with get_gmail_message_content (page_offset=0 or full=True).
 
     Args:
         thread_ids (List[str]): A list of Gmail thread IDs to retrieve. The function will automatically batch requests in chunks of 25.
