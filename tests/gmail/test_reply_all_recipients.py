@@ -47,6 +47,13 @@ def test_drops_a_name_with_a_raw_encoded_word() -> None:
     )
 
 
+def test_keeps_a_name_that_only_looks_encoded() -> None:
+    assert _derive({"from": "Why =? now <alice@example.com>"}) == (
+        "Why =? now <alice@example.com>",
+        None,
+    )
+
+
 def test_quotes_names_with_commas_and_quotes() -> None:
     to, cc = _derive(
         {
