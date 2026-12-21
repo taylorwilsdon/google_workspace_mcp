@@ -70,7 +70,7 @@ Get all messages in a conversation thread.
 | user_google_email | string | yes | | |
 | body_format | string | no | "text" | "text" (plaintext, HTML converted as fallback), "html" (raw HTML body) or "raw" (decoded MIME); "html" and "raw" require format="full" |
 | include_analysis | boolean | no | false | Return a dict with the thread content plus ownership analysis (last sender, ball-in-court verdict, per-sender counts, participants) instead of a string |
-| include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text" |
+| include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text"; requires format="full" |
 | format | string | no | "full" | "full" (with bodies and attachments) or "metadata" (each message's Gmail message ID, Subject, From, To, Cc and Date, received time, labels and snippet, no bodies) |
 
 ### get_gmail_threads_content_batch

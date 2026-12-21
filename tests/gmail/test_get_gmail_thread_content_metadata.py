@@ -101,13 +101,16 @@ async def test_default_format_still_fetches_full_thread_with_bodies() -> None:
     assert "BODY TEXT" in content
 
 
-@pytest.mark.parametrize("body_format", ["html", "raw"])
+@pytest.mark.parametrize(
+    "options",
+    [{"body_format": "html"}, {"body_format": "raw"}, {"include_links": True}],
+)
 @pytest.mark.asyncio
-async def test_metadata_rejects_non_text_body_format(body_format: str) -> None:
+async def test_metadata_rejects_body_options(options: Dict[str, Any]) -> None:
     service = _service([])
 
-    with pytest.raises(UserInputError, match="require format='full'"):
-        await _call(service, format="metadata", body_format=body_format)
+    with pytest.raises(UserInputError, match="requires? format='full'"):
+        await _call(service, format="metadata", **options)
 
     service.users.return_value.threads.return_value.get.assert_not_called()
 

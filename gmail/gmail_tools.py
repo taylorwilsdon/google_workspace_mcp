@@ -90,8 +90,8 @@ from gmail.gmail_helpers import (
     _inherit_reply_subject,
     _is_email_reaction,
     _new_attachment_id,
-    _prepare_gmail_message_web,
     _parse_date_header,
+    _prepare_gmail_message_web,
     _priority_headers,
     _reject_entity_escaped_html_body,
     _reply_subject,
@@ -4363,6 +4363,8 @@ async def get_gmail_thread_content(
     )
 
     _validate_message_format_options(format, body_format)
+    if include_links and format == "metadata":
+        raise UserInputError("include_links=True requires format='full'.")
     request_kwargs = {"userId": "me", "id": thread_id, "format": format}
     if format == "metadata":
         request_kwargs["metadataHeaders"] = ["Subject", "From", "To", "Cc", "Date"]
