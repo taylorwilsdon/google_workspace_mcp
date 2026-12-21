@@ -2912,6 +2912,58 @@ async def test_html_body_with_attachment_honors_direction(tool: _ReplyTool) -> N
     assert _reply_quote_html(service, tool).startswith('<div dir="rtl"><p>Hello</p>')
 
 
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_with_attachment_signs_above_the_quote(tool: _ReplyTool) -> None:
+    service = _reply_quote_service(_QUOTABLE_THREAD)
+    send_as = service.users.return_value.settings.return_value.sendAs.return_value
+    send_as.list.return_value.execute.return_value["sendAs"][0]["signature"] = (
+        "<div>Jane Doe</div>"
+    )
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="alice@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=True,
+        quote_original=True,
+        attachments=[_PDF_ATTACHMENT],
+    )
+
+    html_body = _reply_quote_html(service, tool)
+    assert (
+        html_body.index("Thanks!")
+        < html_body.index("Jane Doe")
+        < html_body.index("gmail_quote")
+    )
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_is_not_refused_when_nothing_hidden_was_skipped(
+    tool: _ReplyTool,
+) -> None:
+    draft = _thread_message("<draft@example.com>")
+    draft["labelIds"] = ["DRAFT"]
+    service = _reply_quote_service({"messages": [draft]})
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=False,
+    )
+
+    assert result.endswith(_RESULT_ID[tool])
+
+
 def _sent_or_drafted_message(service: Mock, tool: Any) -> Any:
     users = service.users.return_value
     if tool is send_gmail_message:
