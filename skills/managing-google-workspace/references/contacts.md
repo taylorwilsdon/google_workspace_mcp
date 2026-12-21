@@ -111,7 +111,7 @@ List contact groups (labels).
 | page_token | any | no | | Pagination token |
 
 ### get_contact_group
-Get details of a specific contact group including its members.
+Get details of a specific contact group including each member's ID, name and email.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
