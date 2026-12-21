@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from email.utils import getaddresses
+from typing import Mapping
 
 from gmail.gmail_helpers import _derive_reply_all_recipients
 from gmail.gmail_web_mime import format_address_list
@@ -10,11 +11,16 @@ from gmail.gmail_web_mime import format_address_list
 ME = "me@example.com"
 
 
-def _derive(target, to=None, cc=None, exclude=frozenset({ME})):
+def _derive(
+    target: Mapping[str, str],
+    to: str | None = None,
+    cc: str | None = None,
+    exclude: frozenset[str] = frozenset({ME}),
+) -> tuple[str | None, str | None]:
     return _derive_reply_all_recipients(target, set(exclude), to, cc)
 
 
-def test_keeps_display_names_and_leaves_bare_addresses_bare():
+def test_keeps_display_names_and_leaves_bare_addresses_bare() -> None:
     to, cc = _derive(
         {
             "from": "Alice Example <alice@example.com>",
@@ -26,7 +32,11 @@ def test_keeps_display_names_and_leaves_bare_addresses_bare():
     assert cc == "Bob Builder <bob@example.com>, carol@example.com"
 
 
-def test_quotes_names_with_commas_and_quotes():
+def test_leaves_a_nameless_non_ascii_address_untouched() -> None:
+    assert _derive({"from": "hans@münchen.de"}) == ("hans@münchen.de", None)
+
+
+def test_quotes_names_with_commas_and_quotes() -> None:
     to, cc = _derive(
         {
             "from": '"Smith, Jane" <jane@example.com>',
@@ -43,7 +53,23 @@ def test_quotes_names_with_commas_and_quotes():
     ]
 
 
-def test_keeps_non_ascii_names_and_encodes_them_on_send():
+def test_escapes_quotes_and_backslashes_in_non_ascii_names() -> None:
+    to, cc = _derive(
+        {
+            "from": '"Zoë \\"Zo\\" Smith" <zoe@example.com>',
+            "to": f'{ME}, "Núñez, José \\\\ Pepe" <jose@example.com>',
+        }
+    )
+
+    assert to == '"Zoë \\"Zo\\" Smith" <zoe@example.com>'
+    assert cc == '"Núñez, José \\\\ Pepe" <jose@example.com>'
+    assert getaddresses([to, cc]) == [
+        ('Zoë "Zo" Smith', "zoe@example.com"),
+        ("Núñez, José \\ Pepe", "jose@example.com"),
+    ]
+
+
+def test_keeps_non_ascii_names_and_encodes_them_on_send() -> None:
     to, cc = _derive(
         {
             "from": "José Núñez <jose@example.com>",
@@ -51,6 +77,7 @@ def test_keeps_non_ascii_names_and_encodes_them_on_send():
         }
     )
 
+    assert to and cc
     assert getaddresses([to]) == [("José Núñez", "jose@example.com")]
     assert getaddresses([cc]) == [("דנה כהן", "dana@example.com")]
     assert (
@@ -58,7 +85,7 @@ def test_keeps_non_ascii_names_and_encodes_them_on_send():
     )
 
 
-def test_dedup_is_case_insensitive_and_keeps_the_first_name():
+def test_dedup_is_case_insensitive_and_keeps_the_first_name() -> None:
     to, cc = _derive(
         {
             "from": "Alice Example <alice@example.com>",
@@ -72,7 +99,7 @@ def test_dedup_is_case_insensitive_and_keeps_the_first_name():
     assert cc == "Alice Example <alice@example.com>, Bob One <bob@example.com>"
 
 
-def test_excludes_self_whatever_its_name_or_case():
+def test_excludes_self_whatever_its_name_or_case() -> None:
     to, cc = _derive(
         {
             "from": "Alice Example <alice@example.com>",
