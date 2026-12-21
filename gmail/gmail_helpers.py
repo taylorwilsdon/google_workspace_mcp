@@ -790,21 +790,6 @@ def _derive_reply_headers(
     return derived_in_reply_to, derived_references
 
 
-def _format_recipient(name: str, addr: str) -> str:
-    """Return ``Name <addr>``, or the bare address when the header had no name.
-
-    ASCII names go through formataddr, which quotes them only when needed.
-    Non-ASCII names stay readable here, always quoted; the send path RFC 2047
-    encodes them (format_address_list).
-    """
-    if not name:
-        return addr
-    if name.isascii():
-        return formataddr((name, addr))
-    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}" <{addr}>'
-
-
 def _derive_reply_all_recipients(
     target: Mapping[str, Any],
     exclude: set[str],
@@ -855,6 +840,17 @@ def _derive_reply_all_recipients(
         derived_cc = ", ".join(others) or None
 
     return derived_to or None, derived_cc
+
+
+def _format_recipient(name: str, addr: str) -> str:
+    """Return ``Name <addr>``, or the bare address when there is no name."""
+    if not name:
+        return addr
+    if name.isascii():
+        return formataddr((name, addr))
+    # formataddr would emit one unfolded RFC 2047 word; the send path encodes and folds.
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}" <{addr}>'
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:
