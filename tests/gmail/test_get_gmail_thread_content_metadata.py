@@ -77,7 +77,10 @@ async def test_metadata_lists_ids_headers_labels_and_snippet_without_bodies() ->
         content
     )
     assert "=== Message 2 [DRAFT, NOT SENT] ===\nMessage ID: m2" in content
-    assert "Labels: INBOX\nSnippet: snippet m1" in content
+    assert (
+        "Received: 2023-11-14T22:13:20+00:00\nLabels: INBOX\nSnippet: snippet m1"
+        in content
+    )
     assert "To: me@example.com" in content
     assert "BODY TEXT" not in content
 

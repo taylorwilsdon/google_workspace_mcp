@@ -91,6 +91,7 @@ from gmail.gmail_helpers import (
     _is_email_reaction,
     _new_attachment_id,
     _prepare_gmail_message_web,
+    _parse_date_header,
     _priority_headers,
     _reject_entity_escaped_html_body,
     _reply_subject,
@@ -4258,7 +4259,7 @@ def _format_thread_content(
 
 
 def _format_thread_metadata(thread_data: dict, thread_id: str) -> str:
-    """Format a metadata-format thread as one header block per message, without bodies."""
+    """Format each message's ID, headers, received time, labels and snippet."""
     messages = thread_data.get("messages", [])
     if not messages:
         return f"No messages found in thread '{thread_id}'."
@@ -4268,6 +4269,9 @@ def _format_thread_metadata(thread_data: dict, thread_id: str) -> str:
         metadata = _extract_search_metadata(message)
         lines.append(f"=== Message {i}{thread_message_status(message)} ===")
         lines.extend(_format_message_header_lines(metadata, message.get("id")))
+        received, _ = _parse_date_header("", message.get("internalDate"))
+        if received:
+            lines.append(f"Received: {received}")
         lines.extend(
             f"{key}: {metadata[key]}"
             for key in ("Labels", "Snippet")
@@ -4343,7 +4347,7 @@ async def get_gmail_thread_content(
         include_links (bool): Append the HTML body's http(s) links missing from the text output.
         format (Literal["full", "metadata"]): "full" (default) includes bodies and
             attachments. "metadata" lists each message's Gmail message ID, Subject,
-            From, To, Cc and Date, labels and snippet without bodies.
+            From, To, Cc and Date, received time (UTC), labels and snippet without bodies.
 
     Returns:
         str: When `include_analysis=False` (default). The complete thread
