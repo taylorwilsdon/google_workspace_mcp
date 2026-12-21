@@ -32,8 +32,19 @@ def test_keeps_display_names_and_leaves_bare_addresses_bare() -> None:
     assert cc == "Bob Builder <bob@example.com>, carol@example.com"
 
 
-def test_leaves_a_nameless_non_ascii_address_untouched() -> None:
-    assert _derive({"from": "hans@münchen.de"}) == ("hans@münchen.de", None)
+def test_leaves_non_ascii_addresses_bare() -> None:
+    to, cc = _derive({"from": "hans@münchen.de", "cc": "Eva <eva@münchen.de>"})
+
+    assert to == "hans@münchen.de"
+    assert cc == "eva@münchen.de"
+    assert format_address_list(cc) == cc
+
+
+def test_drops_a_name_with_a_raw_encoded_word() -> None:
+    assert _derive({"from": "=?utf-8?q?Jos=C3=A9?= (Ops) <jose@example.com>"}) == (
+        "jose@example.com",
+        None,
+    )
 
 
 def test_quotes_names_with_commas_and_quotes() -> None:
