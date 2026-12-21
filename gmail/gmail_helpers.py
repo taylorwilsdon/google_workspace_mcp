@@ -24,7 +24,7 @@ from email.errors import (
     MultipartInvariantViolationDefect,
     StartBoundaryNotFoundDefect,
 )
-from email.header import Header, ecre
+from email.header import Header
 from email.message import Message
 from email.parser import BytesParser
 from email.policy import SMTP
@@ -844,7 +844,7 @@ def _derive_reply_all_recipients(
 
 def _format_recipient(name: str, addr: str) -> str:
     """Return ``Name <addr>``, or the bare address when the send path would reject the name."""
-    if ecre.search(name) or not addr.isascii():
+    if ("=?" in name and "?=" in name) or not addr.isascii():
         return addr
     if name.isascii():
         return formataddr((name, addr))
