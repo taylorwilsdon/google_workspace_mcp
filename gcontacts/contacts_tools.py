@@ -35,6 +35,7 @@ from gcontacts.contacts_helpers import (
     _format_raw,
     _list_contacts,
     _manage_contact_photo,
+    _member_labels,
     _merge_emails,
     _merge_names,
     _merge_nicknames,
@@ -1195,7 +1196,7 @@ async def get_contact_group(
         max_members (int): Maximum number of members to return (default: 100, max: 1000).
 
     Returns:
-        str: Contact group details including members.
+        str: Contact group details including each member's ID, name and email.
     """
     resource_name = _contact_group_resource_name(group_id)
 
@@ -1229,10 +1230,14 @@ async def get_contact_group(
     response += f"Total Members: {member_count}\n"
 
     if member_resource_names:
+        labels = await _member_labels(service, member_resource_names)
         response += f"\nMembers ({len(member_resource_names)} shown):\n"
         for member in member_resource_names:
             contact_id = member.replace("people/", "")
-            response += f"  - {contact_id}\n"
+            label = labels.get(member)
+            response += (
+                f"  - {contact_id}: {label}\n" if label else f"  - {contact_id}\n"
+            )
 
     logger.info(f"Retrieved contact group {resource_name} for {user_google_email}")
     return response
