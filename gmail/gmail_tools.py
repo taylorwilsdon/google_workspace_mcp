@@ -98,7 +98,6 @@ from gmail.gmail_helpers import (
     _retryable_result_ids,
     _send_as_display_name,
     _send_existing_draft,
-    _signature_html_to_text,
     _update_draft_addressing,
     _update_rebuild_reasons,
     apply_gmail_filter_to_existing,
@@ -693,40 +692,13 @@ async def _fetch_raw_message_contents(
     return raw_contents
 
 
-def _append_signature_to_body(
-    body: str, body_format: Literal["plain", "html"], signature_html: str
+def _build_reply_quote(
+    body_format: Literal["plain", "html"], original: Dict[str, Any]
 ) -> str:
-    """Append a Gmail signature to the outgoing body, preserving body format."""
-    if not signature_html or not signature_html.strip():
-        return body
+    """Build the attribution and quoted original of a reply with attachments.
 
-    if body_format == "html":
-        return _append_html_signature(body, signature_html)
-
-    signature_text = _signature_html_to_text(signature_html).strip()
-    if not signature_text:
-        return body
-    separator = "\n\n" if body.strip() else ""
-    return f"{body}{separator}{signature_text}"
-
-
-def _build_quoted_reply_body(
-    reply_body: str,
-    body_format: Literal["plain", "html"],
-    signature_html: str,
-    original: Dict[str, Any],
-) -> str:
-    """Assemble reply body + signature + quoted original message.
-
-    Used only for replies that carry attachments, which still take the
-    EmailMessage path; attachment-free replies use the Gmail-web quote built by
+    Attachment-free replies use the Gmail-web quote built by
     ``_build_web_reply_bodies``.
-
-    Layout:
-        reply_body
-        -- signature --
-        On {date}, {sender} wrote:
-        > quoted original
     """
     sender = original.get("from") or "unknown"
     if original.get("date"):
@@ -735,36 +707,24 @@ def _build_quoted_reply_body(
         attribution = f"{sender} wrote:"
 
     if body_format == "html":
-        signed_body = _append_signature_to_body(reply_body, "html", signature_html)
-
-        # Quoted original
         orig_html = original.get("html_body") or ""
         if not orig_html:
             orig_text = original.get("text_body", "")
             orig_html = f"<pre>{html.escape(orig_text)}</pre>"
 
-        quote_block = (
+        return (
             '<br><br><div class="gmail_quote">'
             f"<span>{html.escape(attribution)}</span><br>"
             '<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">'
             f"{orig_html}"
             "</blockquote></div>"
         )
-        return f"{signed_body}{quote_block}"
-
-    # Plain text path
-    sig_block = ""
-    if signature_html and signature_html.strip():
-        sig_text = _signature_html_to_text(signature_html).strip()
-        if sig_text:
-            sig_block = f"\n\n{sig_text}"
 
     orig_text = original.get("text_body") or ""
     if not orig_text and original.get("html_body"):
         orig_text = _html_to_text(original["html_body"])
     quoted_lines = "\n".join(f"> {line}" for line in orig_text.splitlines())
-
-    return f"{reply_body}{sig_block}\n\n{attribution}\n{quoted_lines}"
+    return f"{attribution}\n{quoted_lines}"
 
 
 def _format_attachment_result(attached_count: int, requested_count: int) -> str:
@@ -1305,6 +1265,8 @@ def _prepare_gmail_message(
     priority: MessagePriority = "normal",
     direction: TextDirection = "auto",
     prefix_reply_subject: bool = True,
+    signature_html: str = "",
+    quote_target: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, Optional[str], int, List[str]]:
     """
     Prepare a Gmail message with threading and attachment support.
@@ -1327,6 +1289,8 @@ def _prepare_gmail_message(
         direction: Base text direction of the HTML part derived from a plain body.
         prefix_reply_subject: Add 'Re:' to a reply's subject. A draft update passes
             False so a stored subject is written back unchanged.
+        signature_html: Signature appended to the body.
+        quote_target: Message quoted below the signature.
 
     Returns:
         Tuple of (raw_message, thread_id, attached_count, attachment_errors)
@@ -1374,7 +1338,9 @@ def _prepare_gmail_message(
     for name, value in _priority_headers(priority):
         message[name] = value
 
+    quote = _build_reply_quote(normalized_format, quote_target) if quote_target else ""
     if normalized_format == "html":
+        body = f"{_append_html_signature(body, signature_html)}{quote}"
         # Include a text/plain fallback so reply drafts and recipients don't
         # depend on clients successfully parsing HTML-only bodies. This is what
         # a non-HTML client actually displays, so block boundaries have to
@@ -1385,7 +1351,9 @@ def _prepare_gmail_message(
         message.set_content(plain_body)
         message.add_alternative(body, subtype="html")
     else:
-        plain_part, html_part = _derive_web_bodies(body, "plain", direction)
+        plain_part, html_part = _derive_web_bodies(
+            body, "plain", direction, signature_html, quote
+        )
         message.set_content(plain_part)
         message.add_alternative(html_part, subtype="html")
 
@@ -3090,18 +3058,10 @@ async def send_gmail_message(
         else (None, "")
     )
     if resolved_attachments:
-        if quote_target:
-            send_body_content = _build_quoted_reply_body(
-                body, body_format, signature_html, quote_target
-            )
-        else:
-            send_body_content = _append_signature_to_body(
-                body, body_format, signature_html
-            )
         raw_message, thread_id_final, attached_count, attachment_errors = (
             _prepare_gmail_message(
                 subject=subject,
-                body=send_body_content,
+                body=body,
                 direction=direction,
                 to=to,
                 cc=cc,
@@ -3114,6 +3074,8 @@ async def send_gmail_message(
                 from_name=from_name,
                 attachments=resolved_attachments,
                 priority=priority,
+                signature_html=signature_html,
+                quote_target=quote_target,
             )
         )
     else:
@@ -4029,14 +3991,6 @@ async def draft_gmail_message(
         else (None, "")
     )
     if resolved_attachments:
-        if quote_target:
-            draft_body = _build_quoted_reply_body(
-                draft_body, body_format, signature_html, quote_target
-            )
-        else:
-            draft_body = _append_signature_to_body(
-                draft_body, body_format, signature_html
-            )
         raw_message, _thread_id_final, attached_count, attachment_errors = (
             _prepare_gmail_message(
                 subject=subject,
@@ -4053,6 +4007,8 @@ async def draft_gmail_message(
                 from_name=from_name,
                 attachments=resolved_attachments,
                 priority=priority,
+                signature_html=signature_html,
+                quote_target=quote_target,
                 prefix_reply_subject=not is_update,
             )
         )
