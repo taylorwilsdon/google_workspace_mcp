@@ -636,14 +636,16 @@ async def place_created_file_in_folder(
     file_id: str,
     folder_id: str,
     tool_name: str = "place_created_file_in_folder",
-) -> str:
+) -> None:
     """
     Authenticate Drive on demand, then run ``place_file_in_folder``.
 
     Kept off the calling tool's decorator so the ``folder_id="root"`` default
     needs no Drive scope (and no full-Drive scope under domain-wide delegation).
+    Returns nothing on success; the decorator returns a message when the
+    Drive scope is missing.
     """
-    return await place_file_in_folder(service, file_id, folder_id, tool_name=tool_name)
+    await place_file_in_folder(service, file_id, folder_id, tool_name=tool_name)
 
 
 async def move_new_file_to_folder(
@@ -661,20 +663,22 @@ async def move_new_file_to_folder(
     if not folder_id or folder_id == "root":
         return ""
     try:
-        await place_created_file_in_folder(
+        error = await place_created_file_in_folder(
             user_google_email=user_google_email,
             file_id=file_id,
             folder_id=folder_id,
             tool_name=tool_name,
         )
     except Exception as e:
+        error = e
+    if error:
         logger.warning(
             f"[{tool_name}] Created file {file_id} but could not move it into "
-            f"folder '{folder_id}': {e}"
+            f"folder '{folder_id}': {error}"
         )
         return (
             f" WARNING: left in My Drive root - could not move it into folder "
-            f"'{folder_id}': {e}"
+            f"'{folder_id}': {error}"
         )
     return f" Placed in folder '{folder_id}'."
 
