@@ -45,22 +45,40 @@ async def _manage(service: Mock, **kwargs: Any) -> str:
 
 
 @pytest.mark.asyncio
-async def test_move_with_requested_all_is_capped(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("action", "method", "kwargs"),
+    [
+        (
+            "create",
+            "insert",
+            {
+                "summary": "Planning",
+                "start_time": "2027-01-05T10:00:00Z",
+                "end_time": "2027-01-05T11:00:00Z",
+            },
+        ),
+        ("update", "patch", {"event_id": "e1", "summary": "Planning"}),
+        ("delete", "delete", {"event_id": "e1"}),
+        (
+            "move",
+            "move",
+            {"event_id": "e1", "destination_calendar_id": "b@example.com"},
+        ),
+        ("rsvp", "patch", {"event_id": "e1", "response": "accepted"}),
+    ],
+)
+async def test_every_action_is_capped(
+    monkeypatch: pytest.MonkeyPatch, action: str, method: str, kwargs: dict[str, Any]
 ) -> None:
     monkeypatch.setenv(_ENV, "none")
     service = Mock()
-    service.events.return_value.move.return_value.execute.return_value = {
+    events = service.events.return_value
+    event = {
         "id": "e1",
         "summary": "Planning",
-        "htmlLink": "https://calendar.google.com/event?eid=e1",
+        "attendees": [{"email": "user@example.com", "self": True}],
     }
-    await _manage(
-        service,
-        action="move",
-        calendar_id="a@example.com",
-        event_id="e1",
-        destination_calendar_id="b@example.com",
-        send_updates="all",
-    )
-    assert service.events.return_value.move.call_args.kwargs["sendUpdates"] == "none"
+    for name in ("get", method):
+        getattr(events, name).return_value.execute.return_value = event
+    await _manage(service, action=action, send_updates="all", **kwargs)
+    assert getattr(events, method).call_args.kwargs["sendUpdates"] == "none"
