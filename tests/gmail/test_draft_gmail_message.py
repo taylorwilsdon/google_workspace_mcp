@@ -842,7 +842,7 @@ async def test_draft_gmail_message_builds_html_attachments_with_mixed_top_level(
 
     assert parsed.get_content_type() == "multipart/mixed"
     assert parsed.get_body(preferencelist=("html",)).get_content().strip() == (
-        "<p>Please see attached.</p>"
+        '<div dir="ltr"><p>Please see attached.</p></div>'
     )
     assert parsed.get_body(preferencelist=("plain",)).get_content().strip() == (
         "Please see attached."
@@ -1405,7 +1405,7 @@ async def test_draft_gmail_message_gracefully_degrades_when_thread_has_no_messag
 
 
 @pytest.mark.asyncio
-async def test_draft_gmail_message_gracefully_degrades_when_all_messages_trashed():
+async def test_draft_gmail_message_refuses_reply_when_all_messages_trashed():
     mock_service = _mock_gmail_service()
     mock_service.users().drafts().create().execute.return_value = {"id": "draft_reply"}
     trashed_messages = [
@@ -1418,25 +1418,19 @@ async def test_draft_gmail_message_gracefully_degrades_when_all_messages_trashed
         "messages": trashed_messages
     }
 
-    result = await _unwrap(draft_gmail_message)(
-        service=mock_service,
-        user_google_email="user@example.com",
-        to="recipient@example.com",
-        subject="Meeting tomorrow",
-        body="Thanks for the update.",
-        thread_id="thread123",
-        include_signature=False,
-    )
+    with pytest.raises(UserInputError, match="no message outside Trash and Spam"):
+        await _unwrap(draft_gmail_message)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            to="recipient@example.com",
+            subject="Meeting tomorrow",
+            body="Thanks for the update.",
+            thread_id="thread123",
+            include_signature=False,
+        )
 
-    assert "Draft created! Draft ID: draft_reply" in result
-    create_kwargs = (
-        mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
-    )
-    parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
-
-    assert parsed["In-Reply-To"] is None
-    assert parsed["References"] is None
-    assert "threadId" not in create_kwargs["body"]["message"]
+    create = mock_service.users.return_value.drafts.return_value.create
+    create.return_value.execute.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2568,8 +2562,8 @@ def _reply_quote_service(thread: _ThreadFetch) -> Mock:
     return service
 
 
-def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
-    """The HTML body of the message ``tool`` sent or drafted."""
+def _reply_message(service: Mock, tool: _ReplyTool) -> Any:
+    """The parsed message ``tool`` sent or drafted."""
     users = service.users.return_value
     if tool is send_gmail_message:
         raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
@@ -2577,7 +2571,13 @@ def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
         raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
             "raw"
         ]
-    return _parse_raw_message(raw).get_body(preferencelist=("html",)).get_content()
+    return _parse_raw_message(raw)
+
+
+def _reply_quote_html(service: Mock, tool: _ReplyTool) -> str:
+    """The HTML body of the message ``tool`` sent or drafted."""
+    message = _reply_message(service, tool)
+    return message.get_body(preferencelist=("html",)).get_content()
 
 
 _QUOTABLE_THREAD: dict[str, Any] = {
@@ -2793,12 +2793,16 @@ async def test_reply_quotes_parent_when_only_one_body_part_is_unfetchable(
             {
                 "messages": [
                     _thread_message(
-                        "<parent@example.com>", date="not a date", text="Original line"
+                        "<parent@example.com>",
+                        from_value="Ada Lovelace <ada@example.com>",
+                        date="",
+                        text="Original line",
                     )
                 ]
             },
-            True,
-            "",
+            False,
+            " Note: the original message was not quoted because it has no parseable"
+            " From address or Date header.",
         ),
         (
             RuntimeError("fetch failed"),
@@ -2807,7 +2811,7 @@ async def test_reply_quotes_parent_when_only_one_body_part_is_unfetchable(
             " replied to could not be loaded from the thread.",
         ),
     ],
-    ids=["unparseable-date", "fetch-failed"],
+    ids=["no-date", "fetch-failed"],
 )
 async def test_reply_with_attachment_quotes_or_reports(
     tool: _ReplyTool,
@@ -2839,7 +2843,128 @@ async def test_reply_with_attachment_quotes_or_reports(
     assert result.endswith(f"with 1 attachment(s)! {_RESULT_ID[tool]}{note}")
 
 
-def _sent_or_drafted_from(service: Mock, tool: Any) -> str:
+_PDF_ATTACHMENT = {
+    "filename": "a.pdf",
+    "content": "cGRmMQ==",
+    "mime_type": "application/pdf",
+}
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_with_attachment_uses_web_quote_trail(
+    tool: _ReplyTool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("WORKSPACE_MCP_GMAIL_TIMEZONE", raising=False)
+    service = _reply_quote_service(
+        {
+            "messages": [
+                _thread_message(
+                    "<parent@example.com>",
+                    from_value="Alice Example <alice@example.com>",
+                    text="Original plain text",
+                    html="<p>Original html</p>",
+                )
+            ]
+        }
+    )
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="alice@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=True,
+        attachments=[_PDF_ATTACHMENT],
+    )
+
+    message = _reply_message(service, tool)
+    plain_body = message.get_body(preferencelist=("plain",)).get_content()
+    assert 'class="gmail_quote' in _reply_quote_html(service, tool)
+    assert (
+        "On Sat, 28 Mar 2026 at 10:00, Alice Example <alice@example.com> wrote:"
+        in plain_body
+    )
+    assert "> Original plain text" in plain_body
+    assert [part.get_filename() for part in message.iter_attachments()] == ["a.pdf"]
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_html_body_with_attachment_honors_direction(tool: _ReplyTool) -> None:
+    service = _reply_quote_service({"messages": []})
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="alice@example.com",
+        subject="Hello",
+        body="<p>Hello</p>",
+        body_format="html",
+        direction="rtl",
+        include_signature=False,
+        attachments=[_PDF_ATTACHMENT],
+    )
+
+    assert _reply_quote_html(service, tool).startswith('<div dir="rtl"><p>Hello</p>')
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_with_attachment_signs_above_the_quote(tool: _ReplyTool) -> None:
+    service = _reply_quote_service(_QUOTABLE_THREAD)
+    send_as = service.users.return_value.settings.return_value.sendAs.return_value
+    send_as.list.return_value.execute.return_value["sendAs"][0]["signature"] = (
+        "<div>Jane Doe</div>"
+    )
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="alice@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=True,
+        quote_original=True,
+        attachments=[_PDF_ATTACHMENT],
+    )
+
+    html_body = _reply_quote_html(service, tool)
+    assert (
+        html_body.index("Thanks!")
+        < html_body.index("Jane Doe")
+        < html_body.index("gmail_quote")
+    )
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_is_not_refused_when_nothing_hidden_was_skipped(
+    tool: _ReplyTool,
+) -> None:
+    draft = _thread_message("<draft@example.com>")
+    draft["labelIds"] = ["DRAFT"]
+    service = _reply_quote_service({"messages": [draft]})
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=False,
+    )
+
+    assert result.endswith(_RESULT_ID[tool])
+
+
+def _sent_or_drafted_message(service: Mock, tool: Any) -> Any:
     users = service.users.return_value
     if tool is send_gmail_message:
         raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
@@ -2847,7 +2972,168 @@ def _sent_or_drafted_from(service: Mock, tool: Any) -> str:
         raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
             "raw"
         ]
-    return str(_parse_raw_message(raw)["From"])
+    return _parse_raw_message(raw)
+
+
+_SKIPPED_ONE_NOTE = (
+    " Note: skipped 1 newer Trash/Spam message(s); to reply to one, pass its "
+    "Message-ID as in_reply_to."
+)
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+@pytest.mark.parametrize("with_attachment", [False, True])
+async def test_reply_reports_newer_trashed_messages_it_skipped(
+    tool: _ReplyTool,
+    with_attachment: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    visible = _thread_message("<visible@example.com>")
+    trashed = _thread_message(
+        "<trashed@example.com>", in_reply_to="<visible@example.com>"
+    )
+    trashed["labelIds"] = ["TRASH"]
+    service = _reply_quote_service({"messages": [visible, trashed]})
+    attachments = None
+    if with_attachment:
+        monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+        attachment_path = tmp_path / "sample.txt"
+        attachment_path.write_text("hello attachment", encoding="utf-8")
+        attachments = [{"path": str(attachment_path)}]
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=False,
+        attachments=attachments,
+    )
+
+    assert _sent_or_drafted_message(service, tool)["In-Reply-To"] == (
+        "<visible@example.com>"
+    )
+    assert result.endswith(f"{_RESULT_ID[tool]}{_SKIPPED_ONE_NOTE}")
+
+
+@pytest.mark.asyncio
+async def test_draft_update_reports_newer_trashed_messages_it_skipped() -> None:
+    trashed = _thread_message(
+        "<trashed@example.com>", in_reply_to="<visible@example.com>"
+    )
+    trashed["labelIds"] = ["TRASH"]
+    service = _reply_quote_service(
+        {"messages": [_thread_message("<visible@example.com>"), trashed]}
+    )
+    service.users().drafts().get().execute.return_value = {
+        "id": "draft_reply",
+        "message": {"id": "m-1", "threadId": "thread123", "payload": {}},
+    }
+
+    result = await _unwrap(draft_gmail_message)(
+        service=service,
+        user_google_email="user@example.com",
+        action="update",
+        draft_id="draft_reply",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+    )
+
+    update = service.users.return_value.drafts.return_value.update
+    raw = update.call_args.kwargs["body"]["message"]["raw"]
+    assert _parse_raw_message(raw)["In-Reply-To"] == "<visible@example.com>"
+    assert f"Draft ID: draft_reply{_SKIPPED_ONE_NOTE}" in result
+
+
+def _trashed_only_thread() -> dict[str, Any]:
+    trashed = _thread_message("<trashed@example.com>")
+    trashed["labelIds"] = ["TRASH"]
+    spam = _thread_message("<spam@example.com>", in_reply_to="<trashed@example.com>")
+    spam["labelIds"] = ["SPAM"]
+    return {"messages": [trashed, spam]}
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+@pytest.mark.parametrize("subject", [None, "Meeting tomorrow"])
+async def test_reply_in_thread_with_every_message_hidden_names_the_cause(
+    tool: _ReplyTool, subject: str | None
+) -> None:
+    service = _reply_quote_service(_trashed_only_thread())
+
+    with pytest.raises(UserInputError) as excinfo:
+        await _unwrap(tool)(
+            service=service,
+            user_google_email="user@example.com",
+            to="ada@example.com",
+            subject=subject,
+            body="Thanks!",
+            thread_id="thread123",
+            include_signature=False,
+            quote_original=False,
+        )
+
+    message = str(excinfo.value)
+    assert "Thread 'thread123' has no message outside Trash and Spam" in message
+    assert "in_reply_to" in message
+    assert "subject" not in message
+    users = service.users.return_value
+    users.messages.return_value.send.return_value.execute.assert_not_called()
+    users.drafts.return_value.create.return_value.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_explicit_in_reply_to_still_replies_to_a_hidden_message(
+    tool: _ReplyTool,
+) -> None:
+    service = _reply_quote_service(_trashed_only_thread())
+
+    await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        body="Thanks!",
+        thread_id="thread123",
+        in_reply_to="<trashed@example.com>",
+        include_signature=False,
+        quote_original=False,
+    )
+
+    parsed = _sent_or_drafted_message(service, tool)
+    assert parsed["In-Reply-To"] == "<trashed@example.com>"
+    assert parsed["Subject"] == "Re: Meeting tomorrow"
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_visible_target_without_subject_keeps_the_subject_error(
+    tool: _ReplyTool,
+) -> None:
+    service = _reply_quote_service(
+        {"messages": [_thread_message("<visible@example.com>", subject="")]}
+    )
+
+    with pytest.raises(UserInputError, match="Could not inherit a subject"):
+        await _unwrap(tool)(
+            service=service,
+            user_google_email="user@example.com",
+            to="ada@example.com",
+            body="Thanks!",
+            thread_id="thread123",
+            include_signature=False,
+            quote_original=False,
+        )
+
+
+def _sent_or_drafted_from(service: Mock, tool: Any) -> str:
+    return str(_sent_or_drafted_message(service, tool)["From"])
 
 
 def _mock_gmail_service_with_aliases() -> Mock:
