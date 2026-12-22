@@ -40,6 +40,9 @@ _RFC3339_DATETIME = re.compile(
 )
 _GOOGLE_ALL_DAY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
+_SLOT_STEP_MINUTES = 30
+_MAX_SLOT_SUGGESTIONS = 10
+
 
 @dataclass(frozen=True)
 class EventBoundary:
@@ -1347,6 +1350,149 @@ async def _manage_calendar_acl(
     if action == "update_sharing":
         return f"Updated sharing on calendar '{calendar_id}':\n{_format_acl_rule(rule)}"
     return f"Removed sharing rule '{rule_id}' from calendar '{calendar_id}'."
+
+
+def _resolve_time_zone(timezone: str) -> ZoneInfo:
+    """Return the ZoneInfo for an IANA time zone name, rejecting unknown names."""
+    try:
+        return ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise UserInputError(f"Unknown time zone '{timezone}'.")
+
+
+def _parse_working_hour(value: str, param_name: str) -> datetime.time:
+    """Parse an HH:MM working-hours bound."""
+    try:
+        return datetime.datetime.strptime(value.strip(), "%H:%M").time()
+    except (AttributeError, ValueError):
+        raise UserInputError(f"{param_name} must be HH:MM, got '{value}'.")
+
+
+def _ceil_to_slot_step(
+    moment: datetime.datetime, tz: datetime.tzinfo, step_minutes: int
+) -> datetime.datetime:
+    """Round moment up to the next step_minutes multiple after its local midnight, in UTC."""
+    midnight = datetime.datetime.combine(
+        moment.astimezone(tz).date(), datetime.time(0), tzinfo=tz
+    ).astimezone(datetime.timezone.utc)
+    step = datetime.timedelta(minutes=step_minutes)
+    return midnight - ((midnight - moment) // step) * step
+
+
+def compute_free_slots(
+    busy_periods: List[tuple[datetime.datetime, datetime.datetime]],
+    range_start: datetime.datetime,
+    range_end: datetime.datetime,
+    tz: datetime.tzinfo,
+    day_start: datetime.time,
+    day_end: datetime.time,
+    include_weekends: bool,
+    duration: datetime.timedelta,
+    step_minutes: int,
+    max_slots: int,
+) -> List[tuple[datetime.datetime, datetime.datetime]]:
+    """Return non-overlapping UTC (start, end) slots inside working hours that avoid busy_periods.
+
+    Slots start on step_minutes boundaries in tz, earliest first.
+    """
+    busy = sorted(busy_periods)
+    slots: List[tuple[datetime.datetime, datetime.datetime]] = []
+    day = range_start.astimezone(tz).date()
+    last_day = range_end.astimezone(tz).date()
+    while day <= last_day and len(slots) < max_slots:
+        if include_weekends or day.weekday() < 5:
+            window_start = max(
+                datetime.datetime.combine(day, day_start, tzinfo=tz), range_start
+            )
+            day_close = datetime.datetime.combine(day, day_end, tzinfo=tz)
+            window_end = min(
+                day_close.astimezone(datetime.timezone.utc),
+                # fold=1 puts an end inside a DST gap before the gap, not after it
+                day_close.replace(fold=1).astimezone(datetime.timezone.utc),
+                range_end,
+            )
+            cursor = _ceil_to_slot_step(window_start, tz, step_minutes)
+            while cursor + duration <= window_end and len(slots) < max_slots:
+                slot_end = cursor + duration
+                blocking = next(
+                    (b for b in busy if b[0] < slot_end and b[1] > cursor), None
+                )
+                if blocking:
+                    cursor = _ceil_to_slot_step(blocking[1], tz, step_minutes)
+                    continue
+                slots.append((cursor, slot_end))
+                cursor = _ceil_to_slot_step(slot_end, tz, step_minutes)
+        day += datetime.timedelta(days=1)
+    return slots
+
+
+def format_slot_suggestions(
+    freebusy_result: Dict[str, Any],
+    time_min: str,
+    time_max: str,
+    timezone: str,
+    duration_minutes: int,
+    working_hours_start: str,
+    working_hours_end: str,
+) -> List[str]:
+    """Format the free slots common to every readable calendar of a freebusy result."""
+    if duration_minutes <= 0:
+        raise UserInputError("suggest_duration_minutes must be positive.")
+    tz = _resolve_time_zone(timezone)
+    day_start = _parse_working_hour(working_hours_start, "working_hours_start")
+    day_end = _parse_working_hour(working_hours_end, "working_hours_end")
+    if day_end <= day_start:
+        raise UserInputError("working_hours_end must be after working_hours_start.")
+
+    calendars = freebusy_result.get("calendars") or {}
+    groups = freebusy_result.get("groups") or {}
+    ignored = sorted(
+        source_id
+        for source_id, data in {**groups, **calendars}.items()
+        if data.get("errors")
+    )
+    readable = [data for data in calendars.values() if not data.get("errors")]
+    busy = [
+        (
+            datetime.datetime.fromisoformat(period["start"]),
+            datetime.datetime.fromisoformat(period["end"]),
+        )
+        for data in readable
+        for period in data.get("busy") or []
+    ]
+
+    lines = [
+        f"Suggested free {duration_minutes}-minute slots "
+        f"({working_hours_start}-{working_hours_end} {timezone}, weekdays):"
+    ]
+    if not readable:
+        lines.append(
+            "  Availability could not be determined: no requested calendar is readable."
+        )
+    else:
+        slots = compute_free_slots(
+            busy,
+            datetime.datetime.fromisoformat(time_min),
+            datetime.datetime.fromisoformat(time_max),
+            tz,
+            day_start,
+            day_end,
+            False,
+            datetime.timedelta(minutes=duration_minutes),
+            _SLOT_STEP_MINUTES,
+            _MAX_SLOT_SUGGESTIONS,
+        )
+        for start, end in slots:
+            local_start = start.astimezone(tz)
+            lines.append(
+                f"  - {local_start.strftime('%a %Y-%m-%d %H:%M')}-"
+                f"{end.astimezone(tz).strftime('%H:%M')} (start: {local_start.isoformat()})"
+            )
+        if not slots:
+            lines.append("  No free slot found.")
+    if ignored:
+        lines.append("  Ignored, free/busy not readable: " + ", ".join(ignored))
+    return lines
 
 
 EVENT_TYPES = (

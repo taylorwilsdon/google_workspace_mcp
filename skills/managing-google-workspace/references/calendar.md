@@ -174,6 +174,10 @@ Check free/busy status for one or more calendars over a time interval.
 | calendar_ids | any | no | | Calendar IDs to query. Defaults to primary calendar if omitted |
 | group_expansion_max | integer | no | | Max members per group (max 100) |
 | calendar_expansion_max | integer | no | | Max calendars to query (max 50) |
+| suggest_duration_minutes | integer | no | | Meeting length; when set, appends up to 10 weekday slots free in every readable calendar (add attendee emails to `calendar_ids`) |
+| timezone | string | no | calendar time zone when suggesting, else UTC | IANA name; also applies to offset-free `time_min`/`time_max` |
+| working_hours_start | string | no | "09:00" | HH:MM, suggestions only |
+| working_hours_end | string | no | "18:00" | HH:MM, suggestions only |
 
 ---
 
@@ -181,7 +185,7 @@ Check free/busy status for one or more calendars over a time interval.
 
 **Calendar IDs**: Use `list_calendars` to discover IDs. The primary calendar can always be referenced as `primary`.
 
-**Time format**: Time parameters use RFC 3339. What a date-only value (e.g. `2026-03-19`) means depends on the parameter: date-only `manage_event` boundaries create an all-day event, Out of Office and Focus Time boundaries need a `timezone` (see Status Events), and query bounds such as `get_events` and `query_freebusy` `time_min`/`time_max` are read as midnight UTC.
+**Time format**: Time parameters use RFC 3339. What a date-only value (e.g. `2026-03-19`) means depends on the parameter: date-only `manage_event` boundaries create an all-day event, Out of Office and Focus Time boundaries need a `timezone` (see Status Events), and query bounds such as `get_events` and `query_freebusy` `time_min`/`time_max` are read as midnight UTC, except that `query_freebusy` reads them in `timezone`, which defaults to the calendar time zone when suggesting slots.
 
 **All-day events**: Set `start_time` and `end_time` to date-only strings (e.g. `2026-03-20` and `2026-03-21` for a single all-day event on 20 March).
 
