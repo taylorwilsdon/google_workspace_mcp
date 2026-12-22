@@ -3320,12 +3320,16 @@ async def test_search_drive_files_excludes_trashed_for_structured_query():
         "'someone@example.com' in readers",
         "not 'o\\'brien@example.com' in readers",
         "('a@example.com' in writers or 'b@example.com' in readers)",
+        "starred != true",
+        "sharedWithMe = true",
+        "sharedWithMe != true",
+        "sharedWithMe",
     ],
 )
 async def test_search_drive_files_keeps_range_and_role_queries_structured(
     query: str,
 ) -> None:
-    """>=, <= and 'x' in owners/writers/readers queries are sent as written."""
+    """Range, role, starred and sharedWithMe queries are sent as written."""
     mock_service = Mock()
     mock_service.files().list().execute.return_value = {"files": []}
 
@@ -3352,12 +3356,13 @@ async def test_search_drive_files_keeps_range_and_role_queries_structured(
             "'final' in writers review",
             "fullText contains '\\'final\\' in writers review'",
         ),
+        ("sharedWithMe notes", "fullText contains 'sharedWithMe notes'"),
     ],
 )
 async def test_search_drive_files_wraps_query_like_free_text(
     query: str, expected: str
 ) -> None:
-    """Free text that only resembles a range or role clause stays a fullText search."""
+    """Free text that only resembles a query clause stays a fullText search."""
     mock_service = Mock()
     mock_service.files().list().execute.return_value = {"files": []}
 
