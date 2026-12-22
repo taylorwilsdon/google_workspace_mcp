@@ -753,7 +753,8 @@ def _derive_reply_headers(
 ) -> tuple[Optional[str], Optional[str]]:
     """Fill reply headers, defaulting to the latest automatically eligible message.
 
-    Automatic targets are non-draft, non-trash messages with an RFC Message-ID.
+    Automatic targets are non-draft messages outside Trash and Spam with an RFC
+    Message-ID.
     """
     derived_in_reply_to = in_reply_to
     derived_references = references
@@ -788,6 +789,35 @@ def _derive_reply_headers(
             derived_references = " ".join(thread_message_ids)
 
     return derived_in_reply_to, derived_references
+
+
+_HIDDEN_FROM_CONVERSATION_LABELS = frozenset({"TRASH", "SPAM"})
+
+
+def _skipped_hidden_note(reply_context: Optional[Mapping[str, Any]]) -> str:
+    """Say when newer Trash or Spam messages were passed over for the reply target."""
+    skipped = (reply_context or {}).get("skipped_hidden", 0)
+    if not skipped:
+        return ""
+    return (
+        f" Note: skipped {skipped} newer Trash/Spam message(s); to reply to one, "
+        "pass its Message-ID as in_reply_to."
+    )
+
+
+def _require_visible_reply_target(
+    thread_id: str, reply_context: Optional[Mapping[str, Any]]
+) -> None:
+    """Refuse an automatic reply when every candidate target is in Trash or Spam."""
+    if (
+        reply_context
+        and not reply_context.get("target")
+        and reply_context.get("skipped_hidden")
+    ):
+        raise UserInputError(
+            f"Thread '{thread_id}' has no message outside Trash and Spam to reply "
+            "to. Restore one, or pass its Message-ID as in_reply_to."
+        )
 
 
 def _derive_reply_all_recipients(
