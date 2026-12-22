@@ -75,10 +75,20 @@ def test_fastmcp_entrypoint_rejects_invalid_file_limits_at_startup():
     assert "WORKSPACE_MCP_MAX_OFFICE_XML_BYTES" in result.stderr
 
 
-def test_main_rejects_invalid_gmail_timezone_at_startup(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("WORKSPACE_MCP_GMAIL_TIMEZONE", "Not/AZone"),
+        ("WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES", "everyone"),
+    ],
+)
+def test_main_rejects_invalid_setting_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    value: str,
 ) -> None:
-    monkeypatch.setenv("WORKSPACE_MCP_GMAIL_TIMEZONE", "Not/AZone")
+    monkeypatch.setenv(name, value)
     monkeypatch.setattr(sys, "argv", ["main.py"])
     monkeypatch.setattr(main, "configure_safe_logging", lambda: None)
     monkeypatch.setattr("core.telemetry.configure_telemetry", lambda: None)
@@ -87,12 +97,21 @@ def test_main_rejects_invalid_gmail_timezone_at_startup(
         main.main()
 
     assert exc.value.code == 2
-    assert "WORKSPACE_MCP_GMAIL_TIMEZONE" in capsys.readouterr().err
+    assert name in capsys.readouterr().err
 
 
-def test_fastmcp_entrypoint_rejects_invalid_gmail_timezone_at_startup() -> None:
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("WORKSPACE_MCP_GMAIL_TIMEZONE", "Not/AZone"),
+        ("WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES", "everyone"),
+    ],
+)
+def test_fastmcp_entrypoint_rejects_invalid_setting_at_startup(
+    name: str, value: str
+) -> None:
     env = os.environ.copy()
-    env["WORKSPACE_MCP_GMAIL_TIMEZONE"] = "Not/AZone"
+    env[name] = value
 
     result = subprocess.run(
         [sys.executable, "-c", "import fastmcp_server"],
@@ -104,7 +123,7 @@ def test_fastmcp_entrypoint_rejects_invalid_gmail_timezone_at_startup() -> None:
     )
 
     assert result.returncode != 0
-    assert "WORKSPACE_MCP_GMAIL_TIMEZONE" in result.stderr
+    assert name in result.stderr
 
 
 def test_resolve_permissions_mode_selection_without_tier():
