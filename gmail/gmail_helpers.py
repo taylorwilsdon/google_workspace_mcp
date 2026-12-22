@@ -1413,17 +1413,29 @@ def _resolve_direction(direction: TextDirection, text: str) -> str:
 
 
 def _derive_web_bodies(
-    body: str, body_format: Literal["plain", "html"], direction: TextDirection
+    body: str,
+    body_format: Literal["plain", "html"],
+    direction: TextDirection,
+    signature_html: str = "",
+    plain_quote: str = "",
 ) -> tuple[str, str]:
     """Derive the (text/plain, text/html) parts of a Gmail-web compose.
 
     Plain text becomes Gmail's typed ``<div>`` structure inside the direction
     container; HTML is wrapped in that container unless it already starts with
-    one, and its plain part keeps block breaks.
+    one, and its plain part keeps block breaks. The signature carries Gmail's
+    marker in the HTML part. ``plain_quote`` is quoted text following a plain body.
     """
     if body_format == "plain":
-        html_part = plain_body_to_html(body)
-        return body, new_message_html(html_part, _resolve_direction(direction, body))
+        plain_part, html_part = _append_plain_signature(
+            body, plain_body_to_html(body), signature_html
+        )
+        if plain_quote:
+            plain_part = f"{plain_part}\n\n{plain_quote}"
+            html_part = f"{html_part}<div><br></div>{plain_body_to_html(plain_quote)}"
+        resolved = _resolve_direction(direction, plain_part)
+        return plain_part, new_message_html(html_part, resolved)
+    body = _append_html_signature(body, signature_html)
     plain_part = html_to_text_preserving_breaks(body).strip()
     if _LEADING_DIR_DIV_RE.match(body) is None:
         resolved = _resolve_direction(direction, plain_part)
@@ -1715,19 +1727,13 @@ def _build_web_compose_raw(
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
 
-    Both body parts are derived from ``body``; when ``reply_target`` (the
-    parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them. ``signature_html`` is appended to both parts, inside
-    Gmail's signature marker in the HTML part whatever the body format.
+    Both body parts are derived from ``body`` and ``signature_html``; when
+    ``reply_target`` (the parent from the thread reply context) is given,
+    Gmail's reply trail is appended to them.
     """
-    has_signature = bool(signature_html and signature_html.strip())
-    if body_format == "html" and has_signature:
-        body = _append_html_signature(body, signature_html)
-    plain_part, html_part = _derive_web_bodies(body, body_format, direction)
-    if body_format == "plain" and has_signature:
-        plain_part, html_part = _append_plain_web_signature(
-            plain_part, html_part, signature_html
-        )
+    plain_part, html_part = _derive_web_bodies(
+        body, body_format, direction, signature_html
+    )
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
             plain_part, html_part, reply_target
@@ -1809,32 +1815,28 @@ def _wrap_signature_html(signature_html: str) -> str:
 
 def _append_html_signature(body: str, signature_html: str) -> str:
     """Append signature HTML to an HTML body, inside Gmail's signature marker."""
+    if not signature_html.strip():
+        return body
     separator = _html_signature_separator(body)
     return f"{body}{separator}{_wrap_signature_html(signature_html)}"
 
 
-def _append_plain_web_signature(
+def _append_plain_signature(
     plain_part: str, html_part: str, signature_html: str
 ) -> tuple[str, str]:
-    """Append a signature to the parts derived from a plain body.
+    """Append a signature to a plain body and its HTML conversion.
 
-    The text part gets the signature as text. The HTML part gets the original
-    signature HTML inside Gmail's marker, placed in the direction container,
-    rather than the text converted line by line: without the marker the web
-    composer adds a second signature when a human sends the draft. A signature
-    with no text, such as an image, leaves the text part unchanged.
+    A signature with no text, such as an image, leaves the text part unchanged.
     """
-    signature_text = _signature_html_to_text(signature_html).strip()
+    if not signature_html.strip():
+        return plain_part, html_part
     has_body = bool(plain_part.strip())
+    signature_text = _signature_html_to_text(signature_html).strip()
     if signature_text:
-        plain_separator = "\n\n" if has_body else ""
-        plain_part = f"{plain_part}{plain_separator}{signature_text}"
-    html_separator = "<div><br></div>" if has_body else ""
-    head, close, tail = html_part.rpartition("</div>")
-    return (
-        plain_part,
-        f"{head}{html_separator}{_wrap_signature_html(signature_html)}{close}{tail}",
-    )
+        separator = "\n\n" if has_body else ""
+        plain_part = f"{plain_part}{separator}{signature_text}"
+    separator = "<div><br></div>" if has_body else ""
+    return plain_part, f"{html_part}{separator}{_wrap_signature_html(signature_html)}"
 
 
 async def _get_send_as_entries(service) -> List[Dict[str, Any]]:
