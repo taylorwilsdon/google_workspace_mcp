@@ -1663,6 +1663,23 @@ class TestInlineComments:
         assert "text[^c1]" in result
         assert "[^c1]: **Alice**: Note." in result
 
+    @pytest.mark.parametrize("resolved", [True, False])
+    def test_resolved_status_matches_appendix(self, resolved):
+        comment = {
+            "author": "Alice",
+            "content": "Note.",
+            "anchor_text": "text",
+            "replies": [{"author": "Bob", "content": "Done."}],
+            "resolved": resolved,
+        }
+        inline = format_comments_inline("Some text here.", [comment])
+        appendix = format_comments_inline("No match.", [comment])
+
+        assert "[^c1]: **Alice**: Note." in inline
+        assert "    - **Bob**: Done." in inline
+        for result in (inline, appendix):
+            assert ("*(Resolved)*" in result) is resolved
+
     def test_unmatched_goes_to_appendix(self):
         md = "No match."
         comments = [

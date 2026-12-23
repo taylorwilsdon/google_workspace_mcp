@@ -792,7 +792,8 @@ def format_comments_inline(markdown: str, comments: list[dict[str, Any]]) -> str
 
 def _format_footnote(num: int, comment: dict[str, Any]) -> str:
     """Format a single footnote."""
-    lines = [f"[^c{num}]: **{comment['author']}**: {comment['content']}"]
+    resolved_tag = " *(Resolved)*" if comment.get("resolved") else ""
+    lines = [f"[^c{num}]: **{comment['author']}**: {comment['content']}{resolved_tag}"]
     for reply in comment.get("replies", []):
         lines.append(f"    - **{reply['author']}**: {reply['content']}")
     return "\n".join(lines)
