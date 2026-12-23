@@ -328,6 +328,12 @@ DRIVE_QUERY_PATTERNS = [
     TRASHED_CLAUSE_PATTERN,  # trashed =/!= true/false
     re.compile(r"\bstarred\s*=\s*(true|false)\b", re.IGNORECASE),  # starred=true/false
     re.compile(
+        r"(?:^|\(|\b(?:and|or|not)\s)\s*(?:starred\s*!=|sharedWithMe\s*!?=)"
+        r"\s*(?:true|false)\s*(?:$|\)|\b(?:and|or)\b)",
+        re.IGNORECASE,
+    ),  # starred != or sharedWithMe =/!= true/false as a whole clause
+    re.compile(r"^\s*sharedWithMe\s*$", re.IGNORECASE),  # sharedWithMe on its own
+    re.compile(
         r'[\'"][^\'"]+[\'"]\s+in\s+parents', re.IGNORECASE
     ),  # 'parentId' in parents
     re.compile(
