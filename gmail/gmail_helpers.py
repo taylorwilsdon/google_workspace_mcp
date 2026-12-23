@@ -68,6 +68,7 @@ from gmail.gmail_web_mime import (
     format_gmail_date,
     gmail_boundary,
     new_message_html,
+    parse_address_list,
     plain_body_to_html,
 )
 
@@ -849,7 +850,7 @@ def _format_recipient(name: str, addr: str) -> str:
         return addr
     try:
         decoded = str(make_header(decode_header(name)))
-        name = "".join(decoded.replace("\0", "").splitlines())
+        name = " ".join(decoded.replace("\0", "").split())
         if name.isascii():
             recipient = formataddr((name, addr))
         else:
@@ -857,9 +858,10 @@ def _format_recipient(name: str, addr: str) -> str:
             escaped = name.replace("\\", "\\\\").replace('"', '\\"')
             recipient = f'"{escaped}" <{addr}>'
         format_address_list(recipient)
+        survives = parse_address_list(recipient) == [(None, [(name, addr)])]
     except (MessageError, LookupError, ValueError):
         return addr
-    return recipient
+    return recipient if survives else addr
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:
