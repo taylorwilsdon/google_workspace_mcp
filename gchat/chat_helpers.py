@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import ssl
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
@@ -30,6 +31,8 @@ _SPACE_NAME_MAX_MEMBERS = 3
 _PEOPLE_BATCH_SIZE = 200  # people.getBatchGet limit
 _MAX_CONSECUTIVE_MEMBER_LOOKUP_FAILURES = 2
 _SCOPE_ERROR_REASON = "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+_SPACE_SETUP_MAX_MEMBERS = 49  # spaces.setup limit, not counting the caller
+_SPACE_DISPLAY_NAME_MAX_LENGTH = 128
 _SEARCH_MESSAGES_RETRY_BASE_DELAY_SECONDS = 1
 _MESSAGE_NAME_PATTERN = re.compile(r"spaces/([^/]+)/messages/([^/]+)")
 
@@ -414,6 +417,155 @@ def _extract_rich_links(msg: dict) -> List[str]:
             if uri and uri not in text:
                 urls.append(uri)
     return urls
+
+
+def _validate_space_target(
+    space_id: Optional[str],
+    message_name: Optional[str],
+    create_space_name: Optional[str],
+    member_emails: List[str],
+    thread_name: Optional[str],
+) -> None:
+    """Require exactly one message target: an existing space or a space to create."""
+    if create_space_name is not None:
+        if space_id or message_name is not None or thread_name:
+            raise UserInputError(
+                "create_space_name cannot be combined with space_id, message_name "
+                "or thread_name: a new space has no existing messages or threads "
+                "to target."
+            )
+        if len(create_space_name) > _SPACE_DISPLAY_NAME_MAX_LENGTH:
+            raise UserInputError(
+                f"create_space_name is limited to {_SPACE_DISPLAY_NAME_MAX_LENGTH} "
+                "characters."
+            )
+        invalid = [e for e in member_emails if "@" not in e]
+        if invalid:
+            raise UserInputError(
+                f"member_emails must be email addresses of people: {', '.join(invalid)}"
+            )
+        if len(member_emails) > _SPACE_SETUP_MAX_MEMBERS:
+            raise UserInputError(
+                f"A new space can start with at most {_SPACE_SETUP_MAX_MEMBERS} "
+                f"members besides you; {len(member_emails)} were given."
+            )
+    elif space_id is None:
+        raise UserInputError(
+            "space_id is required (find it with list_spaces); use "
+            "create_space_name only to create a new space."
+        )
+    elif member_emails:
+        raise UserInputError(
+            "member_emails is only used with create_space_name, when creating a space."
+        )
+
+
+def _clean_emails(member_emails: Optional[List[str]], caller_email: str) -> List[str]:
+    """Drop blanks, a users/ prefix, duplicates and the caller from member emails."""
+    seen = {caller_email.strip().lower()}
+    emails = []
+    for email in member_emails or []:
+        email = (email or "").strip().removeprefix("users/")
+        if email and email.lower() not in seen:
+            seen.add(email.lower())
+            emails.append(email)
+    return emails
+
+
+async def _setup_space(
+    chat_service, display_name: str, member_emails: List[str]
+) -> Tuple[str, str]:
+    """Create a named space via spaces.setup; return its ID and a result note."""
+    body = {
+        "space": {"spaceType": "SPACE", "displayName": display_name},
+        "requestId": str(uuid.uuid4()),
+    }
+    if member_emails:
+        body["memberships"] = [
+            {"member": {"name": f"users/{email}", "type": "HUMAN"}}
+            for email in member_emails
+        ]
+    setup = chat_service.spaces().setup
+    try:
+        try:
+            space = await asyncio.to_thread(setup(body=body).execute)
+        except OSError as e:
+            # The same requestId makes the retry return a space the first call created.
+            logger.warning(f"spaces.setup interrupted ({e}); retrying with requestId")
+            space = await asyncio.to_thread(setup(body=body).execute)
+    except OSError as e:
+        raise ToolError(
+            f"Creating space '{display_name}' was interrupted twice ({e}), so it "
+            "may already exist. Check list_spaces before retrying."
+        ) from e
+    except HttpError as e:
+        if _is_scope_error(e):
+            raise ToolError(
+                "Creating a space needs the chat.spaces scope, which this token "
+                "lacks. Re-authenticate with the default Chat scopes and retry."
+            ) from e
+        raise
+    space_id = space["name"]
+    note = (
+        f"Created space '{space.get('displayName', display_name)}' (ID: {space_id}).\n"
+    )
+    if member_emails:
+        note += (
+            f"Requested {len(member_emails)} member(s); Chat skips people you "
+            f"cannot add, so check with list_spaces(space_id='{space_id}').\n"
+        )
+    return space_id, note
+
+
+async def _create_message(chat_service, request_params: dict, created_space: bool):
+    """Create a message; when its space was just created, name that space on failure."""
+    try:
+        return await asyncio.to_thread(
+            chat_service.spaces().messages().create(**request_params).execute
+        )
+    except HttpError as e:
+        if not created_space:
+            raise
+        space_id = request_params["parent"]
+        raise ToolError(
+            f"Created space '{space_id}', but sending the message failed: "
+            f"{getattr(e, 'reason', None) or e}. Retry with space_id='{space_id}'."
+        ) from e
+    except OSError as e:
+        if not created_space:
+            raise
+        space_id = request_params["parent"]
+        raise ToolError(
+            f"Created space '{space_id}', but the message send was interrupted "
+            f"({e}), so it may or may not have been delivered. Check the space, "
+            f"then retry with space_id='{space_id}' if needed."
+        ) from e
+
+
+async def _pin_message(chat_service, space_id: str, message_name: str) -> str:
+    """Pin a message, returning a one-line outcome; failures are reported, not raised."""
+    try:
+        pin = await asyncio.to_thread(
+            chat_service.spaces()
+            .messagePins()
+            .create(parent=space_id, body={"message": message_name})
+            .execute
+        )
+    except HttpError as e:
+        if e.resp.status == 409:
+            return "Already pinned."
+        logger.warning(f"Pinning '{message_name}' failed: {e}")
+        if _is_scope_error(e):
+            return (
+                "Pin failed (message was still delivered): pinning needs the "
+                "chat.spaces scope, which this token lacks."
+            )
+        reason = getattr(e, "reason", None) or str(e)
+        return f"Pin failed (message was still delivered): {reason}"
+    except Exception as e:
+        logger.warning(f"Pinning '{message_name}' failed unexpectedly: {e}")
+        return f"Pin failed (message was still delivered): {e}"
+    return f"Pinned. Pin ID: {pin.get('name', '')}"
 
 
 def _format_search_message_ids(message: dict) -> str:
