@@ -1695,6 +1695,19 @@ class TestInlineComments:
             "    - **Bob**: Done.\n\n        More."
         ) in result
 
+    def test_trailing_newlines_do_not_end_footnote_before_replies(self) -> None:
+        comment = {
+            "author": "Alice",
+            "content": "Note.\n",
+            "anchor_text": "text",
+            "replies": [
+                {"author": "Bob", "content": "One.\r\n  "},
+                {"author": "Carol", "content": "Two."},
+            ],
+        }
+        result = format_comments_inline("Some text here.", [comment])
+        assert "Note.\n\n    - **Bob**: One.\n\n    - **Carol**: Two." in result
+
     def test_unmatched_goes_to_appendix(self):
         md = "No match."
         comments = [

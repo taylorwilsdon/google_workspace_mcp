@@ -797,7 +797,7 @@ def _format_footnote(num: int, comment: dict[str, Any]) -> str:
     def continuation(text: str, prefix: str) -> str:
         # Extra blank lines terminate a Markdown footnote, even before indented text.
         text = re.sub(r"\n(?:[ \t]*\n)+", "\n\n", text.replace("\r\n", "\n"))
-        return indent(text, prefix).removeprefix(prefix)
+        return indent(text.rstrip(), prefix).removeprefix(prefix)
 
     resolved_tag = " *(Resolved)*" if comment.get("resolved") else ""
     content = continuation(comment["content"], "    ")
