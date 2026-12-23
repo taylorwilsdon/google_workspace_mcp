@@ -75,6 +75,8 @@ from gmail.gmail_web_mime import (
 logger = logging.getLogger(__name__)
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
+DEFAULT_BINARY_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_BINARY_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_ENTRIES = 128
@@ -425,6 +427,43 @@ async def read_gmail_message_page(
         "body_sha256": digest,
         "scope": "Decoded outer message body, excluding attachments and attached messages.",
     }
+
+
+def format_binary_range(
+    content: bytes, offset: Optional[int], length: Optional[int]
+) -> Dict[str, Any]:
+    """Return one base64 byte range of content with a whole-content sha256."""
+    start = offset or 0
+    total = len(content)
+    if start > total:
+        raise UserInputError(f"offset exceeds total_size ({total} bytes).")
+    chunk = content[start : start + (length or DEFAULT_BINARY_CHUNK_BYTES)]
+    end = start + len(chunk)
+    return {
+        "content_base64": base64.b64encode(chunk).decode("ascii"),
+        "total_size": total,
+        "offset": start,
+        "length": len(chunk),
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "next_offset": end if end < total else None,
+        "complete": end == total,
+    }
+
+
+def attachment_binary_range(
+    encoded: str, offset: Optional[int], length: Optional[int]
+) -> Dict[str, Any]:
+    """Decode Gmail's URL-safe attachment data and return one byte range of it."""
+    try:
+        content = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+    except (binascii.Error, ValueError) as exc:
+        raise UserInputError(
+            "Invalid base64 attachment data returned by Gmail."
+        ) from exc
+    ensure_within_file_size_limit(len(content), kind="attachment")
+    return format_binary_range(content, offset, length)
 
 
 def _validate_label_color(field: str, value: str) -> str:
