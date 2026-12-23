@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from textwrap import indent
 from typing import Any
 from urllib.parse import quote
 
@@ -793,9 +794,10 @@ def format_comments_inline(markdown: str, comments: list[dict[str, Any]]) -> str
 def _format_footnote(num: int, comment: dict[str, Any]) -> str:
     """Format a single footnote."""
     resolved_tag = " *(Resolved)*" if comment.get("resolved") else ""
-    lines = [f"[^c{num}]: **{comment['author']}**: {comment['content']}{resolved_tag}"]
+    content = indent(f"{comment['content']}{resolved_tag}", "    ").removeprefix("    ")
+    lines = [f"[^c{num}]: **{comment['author']}**: {content}"]
     for reply in comment.get("replies", []):
-        lines.append(f"    - **{reply['author']}**: {reply['content']}")
+        lines.append(indent(f"- **{reply['author']}**: {reply['content']}", "    "))
     return "\n".join(lines)
 
 

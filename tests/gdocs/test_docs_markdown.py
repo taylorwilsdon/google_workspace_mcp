@@ -1664,7 +1664,7 @@ class TestInlineComments:
         assert "[^c1]: **Alice**: Note." in result
 
     @pytest.mark.parametrize("resolved", [True, False])
-    def test_resolved_status_matches_appendix(self, resolved):
+    def test_resolved_status_matches_appendix(self, resolved: bool) -> None:
         comment = {
             "author": "Alice",
             "content": "Note.",
@@ -1679,6 +1679,16 @@ class TestInlineComments:
         assert "    - **Bob**: Done." in inline
         for result in (inline, appendix):
             assert ("*(Resolved)*" in result) is resolved
+
+    def test_multiline_comment_stays_in_footnote(self) -> None:
+        comment = {
+            "author": "Alice",
+            "content": "First.\n\nSecond.",
+            "anchor_text": "text",
+            "resolved": True,
+        }
+        result = format_comments_inline("Some text here.", [comment])
+        assert "[^c1]: **Alice**: First.\n\n    Second. *(Resolved)*" in result
 
     def test_unmatched_goes_to_appendix(self):
         md = "No match."
