@@ -90,6 +90,7 @@ from gmail.gmail_helpers import (
     _inherit_reply_subject,
     _is_email_reaction,
     _new_attachment_id,
+    _parse_date_header,
     _prepare_gmail_message_web,
     _priority_headers,
     _reject_entity_escaped_html_body,
@@ -4213,6 +4214,29 @@ def _format_thread_content(
     return "\n".join(content_lines)
 
 
+def _format_thread_metadata(thread_data: dict, thread_id: str) -> str:
+    """Format each message's ID, headers, received time, labels and snippet."""
+    messages = thread_data.get("messages", [])
+    if not messages:
+        return f"No messages found in thread '{thread_id}'."
+
+    lines = [f"Thread ID: {thread_id}", f"Messages: {len(messages)}", ""]
+    for i, message in enumerate(messages, 1):
+        metadata = _extract_search_metadata(message)
+        lines.append(f"=== Message {i}{thread_message_status(message)} ===")
+        lines.extend(_format_message_header_lines(metadata, message.get("id")))
+        received, _ = _parse_date_header("", message.get("internalDate"))
+        if received:
+            lines.append(f"Received: {received}")
+        lines.extend(
+            f"{key}: {metadata[key]}"
+            for key in ("Labels", "Snippet")
+            if key in metadata
+        )
+        lines.append("")
+    return "\n".join(lines)
+
+
 @server.tool(
     title="Get Gmail Thread Content",
     annotations=ToolAnnotations(
@@ -4254,6 +4278,7 @@ async def get_gmail_thread_content(
     include_links: Annotated[
         bool, Field(description=INCLUDE_LINKS_DESCRIPTION)
     ] = False,
+    format: Literal["full", "metadata"] = "full",
 ) -> "str | Dict[str, Any]":
     """
     Retrieves the content of a Gmail conversation thread, including all messages.
@@ -4276,6 +4301,9 @@ async def get_gmail_thread_content(
             False (default), returns the formatted content string (existing
             behavior, unchanged).
         include_links (bool): Append the HTML body's http(s) links missing from the text output.
+        format (Literal["full", "metadata"]): "full" (default) includes bodies and
+            attachments. "metadata" lists each message's Gmail message ID, Subject,
+            From, To, Cc and Date, received time (UTC), labels and snippet without bodies.
 
     Returns:
         str: When `include_analysis=False` (default). The complete thread
@@ -4290,9 +4318,14 @@ async def get_gmail_thread_content(
         f"Email: '{user_google_email}', include_analysis={include_analysis}"
     )
 
-    # Fetch the complete thread with all messages
+    _validate_message_format_options(format, body_format)
+    if include_links and format == "metadata":
+        raise UserInputError("include_links=True requires format='full'.")
+    request_kwargs = {"userId": "me", "id": thread_id, "format": format}
+    if format == "metadata":
+        request_kwargs["metadataHeaders"] = ["Subject", "From", "To", "Cc", "Date"]
     thread_response = await asyncio.to_thread(
-        service.users().threads().get(userId="me", id=thread_id, format="full").execute
+        service.users().threads().get(**request_kwargs).execute
     )
 
     raw_contents = None
@@ -4305,17 +4338,21 @@ async def get_gmail_thread_content(
         raw_contents = await _fetch_raw_message_contents(
             service, message_ids, log_prefix="get_gmail_thread_content"
         )
-    else:
+    elif format == "full":
         await fetch_attachment_backed_bodies(
             service, thread_response.get("messages", [])
         )
 
-    content = _format_thread_content(
-        thread_response,
-        thread_id,
-        body_format=body_format,
-        raw_contents=raw_contents,
-        include_links=include_links,
+    content = (
+        _format_thread_metadata(thread_response, thread_id)
+        if format == "metadata"
+        else _format_thread_content(
+            thread_response,
+            thread_id,
+            body_format=body_format,
+            raw_contents=raw_contents,
+            include_links=include_links,
+        )
     )
 
     if not include_analysis:
