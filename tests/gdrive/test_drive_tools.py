@@ -3323,6 +3323,7 @@ async def test_search_drive_files_excludes_trashed_for_structured_query():
         "starred != true",
         "sharedWithMe = true",
         "sharedWithMe != true",
+        "(sharedWithMe = true or starred != true)",
         "sharedWithMe",
     ],
 )
@@ -3357,6 +3358,15 @@ async def test_search_drive_files_keeps_range_and_role_queries_structured(
             "fullText contains '\\'final\\' in writers review'",
         ),
         ("sharedWithMe notes", "fullText contains 'sharedWithMe notes'"),
+        (
+            "notes sharedWithMe = false",
+            "fullText contains 'notes sharedWithMe = false'",
+        ),
+        (
+            "sharedWithMe = false notes",
+            "fullText contains 'sharedWithMe = false notes'",
+        ),
+        ('"starred != true"', "fullText contains '\"starred != true\"'"),
     ],
 )
 async def test_search_drive_files_wraps_query_like_free_text(
