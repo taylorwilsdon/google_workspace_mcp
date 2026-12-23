@@ -74,6 +74,8 @@ from auth.scopes import (
     SCRIPT_DEPLOYMENTS_SCOPE,
     SCRIPT_DEPLOYMENTS_READONLY_SCOPE,
     SCRIPT_EXTERNAL_REQUEST_SCOPE,
+    SCRIPT_METRICS_SCOPE,
+    SCRIPT_PROCESSES_READONLY_SCOPE,
     SCRIPT_SCRIPTAPP_SCOPE,
     has_required_scopes,
 )
@@ -675,6 +677,8 @@ SCOPE_GROUPS = {
     "script_deployments_readonly": SCRIPT_DEPLOYMENTS_READONLY_SCOPE,
     "script_run": SCRIPT_EXTERNAL_REQUEST_SCOPE,
     "script_scriptapp": SCRIPT_SCRIPTAPP_SCOPE,
+    "script_processes": SCRIPT_PROCESSES_READONLY_SCOPE,
+    "script_metrics": SCRIPT_METRICS_SCOPE,
 }
 
 

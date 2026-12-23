@@ -42,13 +42,15 @@ def _load_startup_dependencies():
         configure_server_for_http,
         get_stateless_http,
     )
-    from core.tool_tier_loader import resolve_tools_from_tier
+    from auth.scopes import set_explicit_scopes
+    from core.tool_tier_loader import ToolTierLoader, resolve_tools_from_tier
     from core.tool_registry import (
         set_enabled_tools as set_enabled_tool_names,
         resolve_disabled_tools,
         set_disabled_tools,
         wrap_server_tool_method,
         filter_server_tools,
+        get_tool_components,
         mark_always_load_tools,
     )
 
@@ -67,12 +69,15 @@ def _load_startup_dependencies():
         set_transport_mode,
         configure_server_for_http,
         get_stateless_http,
+        set_explicit_scopes,
+        ToolTierLoader,
         resolve_tools_from_tier,
         set_enabled_tool_names,
         resolve_disabled_tools,
         set_disabled_tools,
         wrap_server_tool_method,
         filter_server_tools,
+        get_tool_components,
         mark_always_load_tools,
     )
 
@@ -95,12 +100,15 @@ load_dotenv(dotenv_path=dotenv_path)
     set_transport_mode,
     configure_server_for_http,
     get_stateless_http,
+    set_explicit_scopes,
+    ToolTierLoader,
     resolve_tools_from_tier,
     set_enabled_tool_names,
     resolve_disabled_tools,
     set_disabled_tools,
     wrap_server_tool_method,
     filter_server_tools,
+    get_tool_components,
     mark_always_load_tools,
 ) = _load_startup_dependencies()
 
@@ -629,6 +637,18 @@ def main():
             "Mutually exclusive with --read-only and --tools."
         ),
     )
+    parser.add_argument(
+        "--only-tools",
+        nargs="+",
+        metavar="TOOL_NAME",
+        help=(
+            "Expose exactly the named tools (per-tool-name allowlist) and request "
+            "only the OAuth scopes those specific tools require. "
+            "Example: --only-tools send_gmail_message manage_drive_access. "
+            "Mutually exclusive with --tools, --tool-tier, --permissions, "
+            "--read-only, and --disabled-tools."
+        ),
+    )
     args = parser.parse_args()
 
     # Validate the memory-safety settings once at startup. Tool helpers parse them
@@ -685,7 +705,6 @@ def main():
                     "WORKSPACE_MCP_TOOL_TIER", _env_tier, "core, extended, or complete"
                 )
             args.tool_tier = _env_tier
-    # Subtractive, so it needs no conflict handling against the allowlist flags.
     disabled_tools = resolve_disabled_tools(args.disabled_tools)
     set_disabled_tools(disabled_tools)
     if not args.read_only and not _cli_has_permissions:
@@ -764,6 +783,21 @@ def main():
             file=sys.stderr,
         )
         sys.exit(1)
+    if args.only_tools is not None and (
+        args.tools is not None
+        or args.tool_tier is not None
+        or args.permissions is not None
+        or args.read_only
+        or disabled_tools
+    ):
+        print(
+            "Error: --only-tools cannot be combined with --tools, --tool-tier, "
+            "--permissions, --read-only or --disabled-tools "
+            "(via CLI flag or WORKSPACE_MCP_* env var). "
+            "Omit a tool from --only-tools instead of disabling it.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     validate_streamable_http_auth(args.transport)
     resolve_callback_port_for_transport(args.transport)
@@ -826,7 +860,21 @@ def main():
 
     # Determine which tools to import based on arguments
     perms = None
-    if args.permissions:
+    if args.only_tools is not None:
+        requested = list(dict.fromkeys(args.only_tools))
+        loader = ToolTierLoader()
+        known_tools = set(loader.get_tools_up_to_tier("complete"))
+        unknown = [t for t in requested if t not in known_tools]
+        if unknown:
+            print(
+                f"Error: unknown tool name(s) for --only-tools: {', '.join(unknown)}. "
+                f"Each must be a tool name listed in core/tool_tiers.yaml.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        tools_to_import = sorted(loader.get_services_for_tools(requested))
+        set_enabled_tool_names(set(requested))
+    elif args.permissions:
         # Granular permissions mode — parse and activate before tool selection
         from auth.permissions import parse_permissions_arg, set_permissions
 
@@ -917,6 +965,35 @@ def main():
     for tool, exc in failed:
         ui.step(f"{tool.title()} failed to load", state="fail")
         ui.detail(str(exc))
+
+    if args.only_tools is not None:
+        components = get_tool_components(server)
+        missing = [name for name in requested if name not in components]
+        if missing:
+            hint = (
+                ["start_google_auth is removed when OAuth 2.1 is enabled"]
+                if "start_google_auth" in missing
+                else []
+            )
+            fatal(
+                ui,
+                f"--only-tools selected unavailable tool(s): {', '.join(missing)}",
+                *hint,
+            )
+        extra = sorted(set(components) - set(requested))
+        if extra:
+            fatal(ui, f"--only-tools left unselected tool(s): {', '.join(extra)}")
+        only_tools_scopes = {
+            scope
+            for name in requested
+            for scope in getattr(
+                getattr(components[name], "fn", components[name]),
+                "_required_google_scopes",
+                [],
+            )
+        }
+        set_explicit_scopes(only_tools_scopes)
+        ui.step(f"only-tools: {len(requested)} tools, {len(only_tools_scopes)} scopes")
 
     if perms:
         ui.blank()

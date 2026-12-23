@@ -32,6 +32,7 @@ These mirror the MCP server's own flags. **Default setup**: use stdio transport 
 | `--tool-tier extended` | Balanced set -- core + management tools |
 | `--permissions gmail:organize drive:readonly` | Per-service permission levels. Mutually exclusive with `--read-only` and `--tools` |
 | `--disabled-tools send_gmail_message` | Block individual tools by name. Composes with every option above |
+| `--only-tools send_gmail_message manage_drive_access` | Load exactly these tools and request only their scopes. Cannot be combined with any option above |
 
 Gmail permission levels: `readonly`, `organize`, `drafts`, `send`, `full` (cumulative).
 Tasks permission levels: `readonly`, `manage`, `full` (cumulative; `manage` allows create/update/move but excludes delete).
@@ -44,7 +45,7 @@ is legitimately absent when its service was not loaded by `--tools` or `--tool-t
 
 Note that blocking a tool does not narrow the OAuth scopes requested at consent -- scopes are derived from
 the loaded *services*, not from individual tools (the same is true of `--tool-tier`). Pair it with
-`--read-only` or `--permissions` when the goal is scope reduction rather than a smaller tool list.
+`--read-only` or `--permissions`, or use `--only-tools`, when the goal is scope reduction rather than a smaller tool list.
 
 ### Plugin users: env var overrides
 
