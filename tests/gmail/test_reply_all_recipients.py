@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from email.message import EmailMessage
 from email.utils import getaddresses
 from typing import Mapping
+
+import pytest
 
 from gmail.gmail_helpers import _derive_reply_all_recipients
 from gmail.gmail_web_mime import format_address_list
@@ -40,18 +43,54 @@ def test_leaves_non_ascii_addresses_bare() -> None:
     assert format_address_list(cc) == cc
 
 
-def test_drops_a_name_with_a_raw_encoded_word() -> None:
-    assert _derive({"from": "=?utf-8?q?Jos=C3=A9?= (Ops) <jose@example.com>"}) == (
-        "jose@example.com",
+def test_decodes_an_encoded_name() -> None:
+    to, _ = _derive({"from": "=?utf-8?q?N=C3=BA=C3=B1ez=2C_J?= <jose@example.com>"})
+
+    assert to == '"Núñez, J" <jose@example.com>'
+    assert format_address_list(to) == "=?utf-8?b?TsO6w7FleiwgSg==?= <jose@example.com>"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "=?bogus?q?abc?=",
+        "=?é?q?a?=",
+        "=?utf-8?q?=ff?=",
+        "=?utf-8?b?a?=",
+        "=?utf-8?q?=3D=3Futf-8=3Fq=3Fhi=3F=3D=2C_x?=",
+    ],
+)
+def test_drops_a_name_that_cannot_be_decoded_or_sent(name: str) -> None:
+    assert _derive({"from": f"{name} <jose@example.com>"}) == ("jose@example.com", None)
+
+
+@pytest.mark.parametrize(("encoded", "decoded"), [("a", "a"), ("=C3=A9", "é")])
+def test_strips_control_characters_an_encoded_name_decodes_to(
+    encoded: str, decoded: str
+) -> None:
+    name = f"=?utf-8?q?{encoded}=00=0D=0ABcc=3A_eve=40example.com?="
+
+    assert _derive({"from": f"{name} <jose@example.com>"}) == (
+        f'"{decoded}Bcc: eve@example.com" <jose@example.com>',
         None,
     )
 
 
-def test_keeps_a_name_that_only_looks_encoded() -> None:
-    assert _derive({"from": "Why =? now <alice@example.com>"}) == (
-        "Why =? now <alice@example.com>",
-        None,
-    )
+@pytest.mark.parametrize(
+    "name", ["Ann\u2028Lee", "Ann\x0bLee", "=?utf-8?q?Ann=E2=80=A8Lee?="]
+)
+def test_strips_line_separators_the_attachment_builder_rejects(name: str) -> None:
+    to, _ = _derive({"from": f"{name} <ann@example.com>"})
+    message = EmailMessage()
+    message["To"] = to
+
+    assert message["To"] == "AnnLee <ann@example.com>"
+
+
+@pytest.mark.parametrize("name", ["Why =? now", "Why =? now ?= later"])
+def test_keeps_a_name_that_only_looks_encoded(name: str) -> None:
+    sender = f"{name} <alice@example.com>"
+    assert _derive({"from": sender}) == (sender, None)
 
 
 def test_quotes_names_with_commas_and_quotes() -> None:
