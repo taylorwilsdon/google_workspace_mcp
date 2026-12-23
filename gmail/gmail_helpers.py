@@ -20,11 +20,12 @@ from datetime import datetime, timezone
 from email import message_from_bytes
 from email.errors import (
     CloseBoundaryNotFoundDefect,
+    MessageError,
     MissingHeaderBodySeparatorDefect,
     MultipartInvariantViolationDefect,
     StartBoundaryNotFoundDefect,
 )
-from email.header import Header
+from email.header import Header, decode_header, make_header
 from email.message import Message
 from email.parser import BytesParser
 from email.policy import SMTP
@@ -844,13 +845,21 @@ def _derive_reply_all_recipients(
 
 def _format_recipient(name: str, addr: str) -> str:
     """Return ``Name <addr>``, or the bare address when the send path would reject the name."""
-    if ("=?" in name and "?=" in name) or not addr.isascii():
+    if not addr.isascii():
         return addr
-    if name.isascii():
-        return formataddr((name, addr))
-    # formataddr would emit one unfolded RFC 2047 word; the send path encodes and folds.
-    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}" <{addr}>'
+    try:
+        decoded = str(make_header(decode_header(name)))
+        name = "".join(decoded.replace("\0", "").splitlines())
+        if name.isascii():
+            recipient = formataddr((name, addr))
+        else:
+            # formataddr would emit one unfolded RFC 2047 word; the send path encodes and folds.
+            escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+            recipient = f'"{escaped}" <{addr}>'
+        format_address_list(recipient)
+    except (MessageError, LookupError, ValueError):
+        return addr
+    return recipient
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:
