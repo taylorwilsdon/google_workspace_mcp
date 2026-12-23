@@ -1675,7 +1675,8 @@ class TestInlineComments:
         inline = format_comments_inline("Some text here.", [comment])
         appendix = format_comments_inline("No match.", [comment])
 
-        assert "[^c1]: **Alice**: Note." in inline
+        assert "[^c1]: **Alice**" in inline
+        assert ": Note." in inline
         assert "    - **Bob**: Done." in inline
         for result in (inline, appendix):
             assert ("*(Resolved)*" in result) is resolved
@@ -1683,12 +1684,16 @@ class TestInlineComments:
     def test_multiline_comment_stays_in_footnote(self) -> None:
         comment = {
             "author": "Alice",
-            "content": "First.\n\nSecond.",
+            "content": "First.\n\n\nSecond.",
+            "replies": [{"author": "Bob", "content": "Done.\n\n\nMore."}],
             "anchor_text": "text",
             "resolved": True,
         }
         result = format_comments_inline("Some text here.", [comment])
-        assert "[^c1]: **Alice**: First.\n\n    Second. *(Resolved)*" in result
+        assert (
+            "[^c1]: **Alice** *(Resolved)*: First.\n\n    Second.\n\n"
+            "    - **Bob**: Done.\n\n        More."
+        ) in result
 
     def test_unmatched_goes_to_appendix(self):
         md = "No match."
