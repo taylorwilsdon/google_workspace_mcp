@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from textwrap import indent
 from typing import Any
 from urllib.parse import quote
 
@@ -792,10 +793,19 @@ def format_comments_inline(markdown: str, comments: list[dict[str, Any]]) -> str
 
 def _format_footnote(num: int, comment: dict[str, Any]) -> str:
     """Format a single footnote."""
-    lines = [f"[^c{num}]: **{comment['author']}**: {comment['content']}"]
+
+    def continuation(text: str, prefix: str) -> str:
+        # Extra blank lines terminate a Markdown footnote, even before indented text.
+        text = re.sub(r"\n(?:[ \t]*\n)+", "\n\n", text.replace("\r\n", "\n"))
+        return indent(text.rstrip(), prefix).removeprefix(prefix)
+
+    resolved_tag = " *(Resolved)*" if comment.get("resolved") else ""
+    content = continuation(comment["content"], "    ")
+    lines = [f"[^c{num}]: **{comment['author']}**{resolved_tag}: {content}"]
     for reply in comment.get("replies", []):
-        lines.append(f"    - **{reply['author']}**: {reply['content']}")
-    return "\n".join(lines)
+        body = continuation(reply["content"], "        ")
+        lines.append(f"    - **{reply['author']}**: {body}")
+    return "\n\n".join(lines)
 
 
 def format_comments_appendix(
