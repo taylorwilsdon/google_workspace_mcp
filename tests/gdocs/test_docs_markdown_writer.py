@@ -730,6 +730,51 @@ def _replay(requests: list[dict]) -> list[tuple[bool, str]]:
     return list(zip(bullets, text.split("\n")[:-1], strict=True))[:-1]
 
 
+def _levels_and_lines(requests: list[dict]) -> list[tuple[int, str]]:
+    """Return (nesting level, text) per line as createParagraphBullets sees it."""
+    bullets_at = next(
+        i for i, r in enumerate(requests) if "createParagraphBullets" in r
+    )
+    units = [r["insertText"] for r in requests[:bullets_at] if "insertText" in r]
+    text = ""
+    for insert in units:
+        at = insert["location"]["index"] - 1
+        text = text[:at] + insert["text"] + text[at:]
+    rng = requests[bullets_at]["createParagraphBullets"]["range"]
+    assert rng["endIndex"] - 1 == len(text)
+    return [
+        (len(line) - len(line.lstrip("\t")), line.lstrip("\t"))
+        for line in text.split("\n")[:-1]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("- a\n  - b\n    - c\n- d", [(0, "a"), (1, "b"), (2, "c"), (0, "d")]),
+        ("1. a\n   1. b\n2. c", [(0, "a"), (1, "b"), (0, "c")]),
+        ("- a\n  - **b**  \n    c\n- d", [(0, "a"), (1, "b"), (1, "c"), (0, "d")]),
+        ("- a\n  - ```\n    x\n    y\n    ```", [(0, "a"), (1, "x"), (0, "y")]),
+        (
+            "- a\n  - | H |\n    |---|\n    | v |",
+            [(0, "a"), (1, "H"), (1, "v")],
+        ),
+    ],
+)
+def test_nested_list_items_get_one_tab_per_level(
+    markdown: str, expected: list[tuple[int, str]]
+) -> None:
+    requests = markdown_to_docs_requests(markdown)
+    assert _levels_and_lines(requests) == expected
+    # Once the bullets consume the tabs, only the text is left.
+    assert [line for _, line in _replay(requests)] == [line for _, line in expected]
+
+
+def test_ranges_after_a_nested_list_ignore_the_consumed_tabs() -> None:
+    requests = markdown_to_docs_requests("- a\n  - b\n\n**z**")
+    assert _styled_text(requests, "bold") == ["z"]
+
+
 def _styled_text(requests: list[dict], field: str) -> list[str]:
     """Return the text each updateTextStyle for ``field`` covers.
 
