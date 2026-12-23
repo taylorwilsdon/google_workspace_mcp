@@ -363,7 +363,7 @@ def build_drive_list_params(
         corpora: Optional corpus specification. Defaults to 'drive' when drive_id
                  is set, otherwise 'allDrives' when include_items_from_all_drives is True.
         page_token: Optional page token for pagination (from a previous nextPageToken)
-        detailed: Whether to request size, modifiedTime, and webViewLink fields.
+        detailed: Whether to request size, modifiedTime, description and webViewLink fields.
                   Defaults to True to preserve existing behavior.
         include_permissions: Whether detailed results should include file ACL fields.
         order_by: Optional sort order. Comma-separated list of sort keys.
@@ -380,7 +380,8 @@ def build_drive_list_params(
             ", permissions(id, type, role)" if include_permissions else ""
         )
         fields = (
-            "nextPageToken, incompleteSearch, files(id, name, mimeType, webViewLink, iconLink,"
+            "nextPageToken, incompleteSearch, files(id, name, mimeType, description,"
+            " webViewLink, iconLink,"
             " modifiedTime, createdTime, size, driveId,"
             " lastModifyingUser(displayName, emailAddress)"
             f"{permission_fields})"
@@ -421,6 +422,20 @@ INCOMPLETE_SEARCH_WARNING = (
     "results may be incomplete. Narrow the search (e.g. a specific shared drive or "
     "the 'user' corpus) to find the rest."
 )
+
+
+DESCRIPTION_RENDER_LIMIT = 1000
+
+
+def format_description_segment(item: Dict[str, Any]) -> str:
+    """Render a file's description as a single-line ", Description: ..." segment, or ""."""
+    description = " ".join((item.get("description") or "").split())
+    if len(description) > DESCRIPTION_RENDER_LIMIT:
+        description = (
+            f"{description[:DESCRIPTION_RENDER_LIMIT]}"
+            f"... [truncated, {len(description)} chars total]"
+        )
+    return f", Description: {description}" if description else ""
 
 
 def flag_incomplete_search(text: str, response: Dict[str, Any]) -> str:
