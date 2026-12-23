@@ -54,10 +54,12 @@ def test_decodes_an_encoded_name() -> None:
     "name",
     [
         "=?bogus?q?abc?=",
+        "\udce9x",
         "=?é?q?a?=",
         "=?utf-8?q?=ff?=",
         "=?utf-8?b?a?=",
         "=?utf-8?q?=3D=3Futf-8=3Fq=3Fhi=3F=3D=2C_x?=",
+        "=?utf-8?q?=3D=3Futf-8=3Fq=3Fhi=3F=3D?=",
     ],
 )
 def test_drops_a_name_that_cannot_be_decoded_or_sent(name: str) -> None:
@@ -71,7 +73,7 @@ def test_strips_control_characters_an_encoded_name_decodes_to(
     name = f"=?utf-8?q?{encoded}=00=0D=0ABcc=3A_eve=40example.com?="
 
     assert _derive({"from": f"{name} <jose@example.com>"}) == (
-        f'"{decoded}Bcc: eve@example.com" <jose@example.com>',
+        f'"{decoded} Bcc: eve@example.com" <jose@example.com>',
         None,
     )
 
@@ -84,7 +86,7 @@ def test_strips_line_separators_the_attachment_builder_rejects(name: str) -> Non
     message = EmailMessage()
     message["To"] = to
 
-    assert message["To"] == "AnnLee <ann@example.com>"
+    assert message["To"] == "Ann Lee <ann@example.com>"
 
 
 @pytest.mark.parametrize("name", ["Why =? now", "Why =? now ?= later"])
