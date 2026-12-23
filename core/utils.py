@@ -1330,6 +1330,11 @@ def _format_http_error_for_log(error: HttpError) -> str:
     return f"status={status}, request={request}"
 
 
+RATE_LIMIT_HINT = (
+    "Google API rate limit or quota exceeded (not an authentication failure). "
+    "LLM: Retry later with fewer concurrent requests."
+)
+
 _RATE_LIMIT_ERROR_REASONS = frozenset(
     {
         "rateLimitExceeded",
@@ -1476,8 +1481,7 @@ def handle_http_errors(
                     elif is_rate_limit_or_quota_error(error):
                         message = (
                             f"API error in {tool_name}: {error_summary}. "
-                            "Google API rate limit or quota exceeded (not an authentication failure). "
-                            "LLM: Retry later with fewer concurrent requests."
+                            f"{RATE_LIMIT_HINT}"
                         )
                     elif error.resp.status in [401, 403]:
                         # Authentication/authorization errors

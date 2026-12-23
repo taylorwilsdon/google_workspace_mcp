@@ -13,6 +13,8 @@ MCP tools for reading, writing, formatting, and managing Google Sheets. All tool
 - Comments: list_spreadsheet_comments, manage_spreadsheet_comment
 - Tips
 
+PDF export of a spreadsheet or one sheet, with page setup, is `export_doc_to_pdf`: see its `sheet_name`, `gid` and `page_setup` parameters in [docs.md](docs.md#export_doc_to_pdf).
+
 ---
 
 ## Search & Info
