@@ -8,6 +8,7 @@ from typing import Mapping
 
 import pytest
 
+from core.utils import UserInputError
 from gmail.gmail_helpers import _derive_reply_all_recipients
 from gmail.gmail_web_mime import format_address_list
 
@@ -169,3 +170,74 @@ def test_excludes_self_whatever_its_name_or_case() -> None:
 
     assert to == "Alice Example <alice@example.com>"
     assert cc == "Bob Builder <bob@example.com>"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "Bob (Sales, EU) <bob@example.com>",
+        "bob@example.com <bob@example.com>",
+        "Bob [EXT] <bob@example.com>",
+    ],
+)
+@pytest.mark.parametrize("field", ["to", "cc"])
+def test_raises_instead_of_dropping_an_unreadable_list(field: str, entry: str) -> None:
+    target = {
+        "from": "Alice <alice@example.com>",
+        "to": "dave@example.com",
+        "cc": "erin@example.com",
+        field: f"{entry}, carol@example.com",
+    }
+
+    with pytest.raises(UserInputError, match="Could not read the recipients"):
+        _derive(target)
+    # Explicit recipients need nothing from the original list.
+    assert _derive(target, cc="carol@example.com") == (
+        "Alice <alice@example.com>",
+        "carol@example.com",
+    )
+
+
+def test_keeps_recipients_before_a_trailing_comma() -> None:
+    _, cc = _derive({"from": "alice@example.com", "to": f"{ME}, bob@example.com, "})
+
+    assert cc == "bob@example.com"
+
+
+def test_keeps_the_sender_when_the_original_has_no_other_recipients() -> None:
+    target = {"from": "Alice <alice@example.com>", "to": "", "cc": ""}
+
+    assert _derive(target, to="dave@example.com") == (
+        "dave@example.com",
+        "Alice <alice@example.com>",
+    )
+
+
+def test_accepts_undisclosed_recipients() -> None:
+    target = {"from": "alice@example.com", "to": "undisclosed-recipients:;"}
+
+    assert _derive(target) == ("alice@example.com", None)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        f"{ME} <{ME}>",
+        f"'{ME}' <{ME}>",
+        f"{ME} <{ME}>, alice@example.com",
+    ],
+)
+def test_accepts_an_unreadable_list_without_anybody_else(header: str) -> None:
+    target = {"from": "Alice <alice@example.com>", "to": header}
+
+    assert _derive(target) == ("Alice <alice@example.com>", None)
+
+
+@pytest.mark.parametrize(
+    "other", ["bob@example.com", f"not{ME}", f"d'{ME}", "bob @ example.com"]
+)
+def test_raises_when_an_unreadable_list_has_somebody_else(other: str) -> None:
+    target = {"from": "alice@example.com", "to": f"{ME} <{ME}>, {other} <{other}>"}
+
+    with pytest.raises(UserInputError, match="Could not read the recipients"):
+        _derive(target)

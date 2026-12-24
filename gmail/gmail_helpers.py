@@ -821,7 +821,7 @@ def _derive_reply_all_recipients(
     if not derived_to:
         derived_to = ", ".join(
             _format_recipient(name, addr)
-            for name, addr in getaddresses([sender])
+            for name, addr in _parse_original_recipients(sender, excluded)
             if addr and addr.lower() not in excluded
         )
 
@@ -833,15 +833,33 @@ def _derive_reply_all_recipients(
         # The sender leads the Cc candidates so an explicit `to` that redirects the
         # reply still keeps the person being replied to on it. When To was derived
         # from the sender they are already in `seen`, so this is a no-op there.
-        for name, addr in getaddresses(
-            [sender, target.get("to", ""), target.get("cc", "")]
-        ):
-            if addr and addr.lower() not in seen:
-                seen.add(addr.lower())
-                others.append(_format_recipient(name, addr))
+        for header in (sender, target.get("to", ""), target.get("cc", "")):
+            for name, addr in _parse_original_recipients(header, seen):
+                if addr and addr.lower() not in seen:
+                    seen.add(addr.lower())
+                    others.append(_format_recipient(name, addr))
         derived_cc = ", ".join(others) or None
 
     return derived_to or None, derived_cc
+
+
+def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, str]]:
+    """Return the ``(name, addr)`` pairs of one header of the original message.
+
+    One malformed entry makes ``getaddresses`` return no address for the whole list,
+    so raise ``UserInputError`` instead of leaving people off the reply. A list with
+    only `known` addresses, already on the reply or excluded from it, is no error.
+    """
+    # A trailing comma alone is enough for getaddresses to give up.
+    recipients = getaddresses([header.strip(", \t\r\n")])
+    if not any(addr for _name, addr in recipients):
+        for part in re.split(r'[\s<>()\[\],;:"]+', header):
+            if "@" in part and part.strip("'").lower() not in known:
+                raise UserInputError(
+                    f"Could not read the recipients {header!r} of the original message. "
+                    "Pass 'to' and 'cc' explicitly without 'reply_all'."
+                )
+    return recipients
 
 
 def _format_recipient(name: str, addr: str) -> str:
