@@ -293,23 +293,42 @@ def test_directory_without_write_permission_fails_and_keeps_file(
 
 
 @posix_only
-def test_symlinked_credential_becomes_regular_file(
+def test_symlinked_credential_preserves_symlink_and_updates_target(
     cred_store: LocalDirectoryCredentialStore,
 ) -> None:
-    """A symlink at the credential path is replaced by a file; its target is unchanged."""
+    """Storing through a symlink inside base_dir updates the target atomically and keeps the symlink."""
     cred_path = cred_store._get_credential_path(EMAIL)
     target_path = os.path.join(cred_store.base_dir, ".target")
-    target_bytes = b'{"token": "target_tok", "refresh_token": "target_rtok"}'
-    with open(target_path, "wb") as f:
-        f.write(target_bytes)
+    with open(target_path, "w") as f:
+        json.dump({"token": "target_tok", "refresh_token": "target_rtok"}, f)
     os.symlink(".target", cred_path)
 
     assert cred_store.store_credential(EMAIL, _mock_creds("new_tok", "new_rtok"))
 
-    assert not os.path.islink(cred_path)
-    assert stat.S_ISREG(os.lstat(cred_path).st_mode)
-    with open(target_path, "rb") as f:
-        assert f.read() == target_bytes
-    assert cred_store.get_credential(EMAIL).refresh_token == "new_rtok"
+    assert os.path.islink(cred_path)
+    assert os.path.realpath(cred_path) == os.path.realpath(target_path)
+    with open(target_path) as f:
+        target_data = json.load(f)
+    assert target_data["token"] == "new_tok"
+    assert target_data["refresh_token"] == "new_rtok"
+    loaded = cred_store.get_credential(EMAIL)
+    assert loaded.token == "new_tok"
+    assert loaded.refresh_token == "new_rtok"
     assert sorted(os.listdir(cred_store.base_dir)) == [".target", FILENAME]
-    assert cred_store.list_users() == [EMAIL]
+
+
+@posix_only
+def test_symlinked_credential_escaping_base_dir_is_rejected(
+    cred_store: LocalDirectoryCredentialStore, tmp_path: Path
+) -> None:
+    """A symlink that resolves outside base_dir must not be followed for writes."""
+    cred_path = cred_store._get_credential_path(EMAIL)
+    outside_target = tmp_path / "outside.json"
+    outside_target.write_text('{"token": "old", "refresh_token": "old"}')
+    os.symlink(str(outside_target), cred_path)
+
+    with pytest.raises(ValueError, match="Invalid credential path"):
+        cred_store.store_credential(EMAIL, _mock_creds("new_tok", "new_rtok"))
+
+    assert json.loads(outside_target.read_text())["refresh_token"] == "old"
+    assert os.path.islink(cred_path)
