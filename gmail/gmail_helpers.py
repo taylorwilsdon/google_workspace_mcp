@@ -847,14 +847,18 @@ def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, 
     """Return the ``(name, addr)`` pairs of one header of the original message.
 
     One malformed entry makes ``getaddresses`` return no address for the whole list,
-    so raise ``UserInputError`` instead of leaving people off the reply. A list with
-    only `known` addresses, already on the reply or excluded from it, is no error.
+    or an empty one in its place, so raise ``UserInputError`` instead of leaving people
+    off the reply. A list whose other addresses are all `known`, already on the reply
+    or excluded from it, is no error.
     """
     # A trailing comma alone is enough for getaddresses to give up.
     recipients = getaddresses([header.strip(", \t\r\n")])
-    if not any(addr for _name, addr in recipients):
+    read = {addr.lower() for _name, addr in recipients}
+    # An "@" in a display name that was read comes back with it: nobody is lost there.
+    returned = sum(f"{name}{addr}".count("@") for name, addr in recipients)
+    if "" in read and header.count("@") > returned:
         for part in re.split(r'[\s<>()\[\],;:"]+', header):
-            if "@" in part and part.strip("'").lower() not in known:
+            if "@" in part and part.strip("'").lower() not in known | read:
                 raise UserInputError(
                     f"Could not read the recipients {header!r} of the original message. "
                     "Pass 'to' and 'cc' explicitly without 'reply_all'."
