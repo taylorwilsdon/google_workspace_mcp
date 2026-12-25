@@ -24,6 +24,8 @@ from typing import List, Literal, Optional, Tuple
 
 TextDirection = Literal["auto", "ltr", "rtl"]
 AddressGroup = Tuple[Optional[str], List[Tuple[str, str]]]
+# (start, end, markup): the slice of raw text that ``markup`` replaces.
+MarkupSpan = Tuple[int, int, str]
 
 # Gmail's byte-identical blockquote style string for quoted replies.
 BLOCKQUOTE_STYLE = (
@@ -37,6 +39,17 @@ _MON = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _ADDRESS_HEADER = HeaderRegistry()
 _PHRASE_SPECIALS = frozenset('()<>[]:;@\\,."')
 _FORWARD_SEPARATOR = "---------- Forwarded message ---------"
+
+# A bare URL ends at whitespace, at characters never valid in one, and at the
+# typographic quotes and CJK punctuation that prose puts right after it.
+_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])https?://(?=\w)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》]+",
+    re.IGNORECASE,
+)
+# A list line: marker, one space, text. Rules such as "* * *" are not items.
+_LIST_ITEM_RE = re.compile(
+    r"(?:[-*•]|(?P<number>0|[1-9][0-9]{0,2})[.)]) (?=\S)(?![-*• ]+$)"
+)
 
 
 def gmail_boundary() -> str:
@@ -138,25 +151,90 @@ def _escape_body(text: str) -> str:
     return escaped.replace("&#x27;", "&#39;")
 
 
-def plain_body_to_html(text: str) -> str:
-    """Convert a plain-text body to Gmail's per-line ``<div>`` HTML.
+def _trim_url(url: str) -> str:
+    """Drop sentence punctuation and unbalanced closers from the end of a URL."""
+    surplus = {
+        ")": url.count(")") - url.count("("),
+        "]": url.count("]") - url.count("["),
+        "'": url.count("'") % 2,
+    }
+    end = len(url)
+    while (char := url[end - 1]) in ".,;:!?" or surplus.get(char, 0) > 0:
+        if char in surplus:
+            surplus[char] -= 1
+        end -= 1
+    return url[:end]
+
+
+def _link_spans(text: str) -> List[MarkupSpan]:
+    """Locate the bare http(s) URLs in raw text, with the anchor for each."""
+    spans = []
+    for match in _URL_RE.finditer(text):
+        url = _trim_url(match.group())
+        safe_url = _escape_body(url)
+        anchor = f'<a href="{safe_url}">{safe_url}</a>'
+        spans.append((match.start(), match.start() + len(url), anchor))
+    return spans
+
+
+def _apply_markup(text: str, spans: List[MarkupSpan]) -> str:
+    """Escape raw text, substituting the ready-made markup of each span."""
+    parts = []
+    pos = 0
+    for start, end, markup in spans:
+        parts += [_escape_body(text[pos:start]), markup]
+        pos = end
+    parts.append(_escape_body(text[pos:]))
+    return "".join(parts)
+
+
+def _line_to_html(line: str) -> str:
+    """Convert the text of one line (or list item) to inline HTML."""
+    # HTML collapses ASCII spaces; preserve indentation and spacing. Markup never
+    # starts, ends or doubles a space, so this only touches the text.
+    return re.sub(
+        r"^ +| +$| {2,}",
+        lambda match: "&nbsp;" * len(match.group()),
+        _apply_markup(line, _link_spans(line)),
+    )
+
+
+def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
+    """Convert a plain-text body to the HTML Gmail's composer would produce.
 
     Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``.
+    Bare http(s) URLs become links, and consecutive ``- item`` or ``1. item``
+    lines become a list. ``verbatim`` leaves list markers as text: use it for
+    someone else's message, which a quote or forward must not restructure.
     Returned value is the inner HTML (caller wraps it in the ltr container).
     """
     lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs().split("\n")
     parts = []
+    open_tag = ""
+    last_number = 0
     for line in lines:
-        if line == "":
+        item = None if verbatim else _LIST_ITEM_RE.match(line)
+        number = int(item["number"] or 0) if item else 0
+        tag = "" if item is None else "ol" if item["number"] else "ul"
+        # A repeated number is the lazy "1. 1. 1." style; any other jump starts
+        # a new list so the displayed numbers match the text.
+        renumbered = tag == "ol" and number not in (last_number, last_number + 1)
+        if tag != open_tag or renumbered:
+            if open_tag:
+                parts.append(f"</{open_tag}>")
+            if tag:
+                start = f' start="{number}"' if tag == "ol" and number != 1 else ""
+                parts.append(f"<{tag}{start}>")
+            open_tag = tag
+        last_number = number
+        if item:
+            parts.append(f"<li>{_line_to_html(line[item.end() :])}</li>")
+        elif line == "":
             parts.append("<div><br></div>")
         else:
-            # HTML collapses ASCII spaces; preserve indentation and spacing.
-            escaped = re.sub(
-                r"^ +| +$| {2,}",
-                lambda match: "&nbsp;" * len(match.group()),
-                _escape_body(line),
-            )
-            parts.append(f"<div>{escaped}</div>")
+            parts.append(f"<div>{_line_to_html(line)}</div>")
+    if open_tag:
+        parts.append(f"</{open_tag}>")
     return "".join(parts)
 
 
