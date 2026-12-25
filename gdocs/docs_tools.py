@@ -1612,10 +1612,10 @@ async def batch_update_doc(
                                    page_number_start, use_first_page_header_footer,
                                    flip_page_orientation, content_direction,
                                    column_count, column_spacing,
-                                   column_separator_style
+                                   column_separator_style, tab_id
       create_header_footer
                        - required: section_type ('header'|'footer')
-                         optional: header_footer_type, section_break_index
+                         optional: header_footer_type, section_break_index, tab_id
                          Advanced only. For ordinary header/footer text, use
                          update_doc_headers_footers instead.
       insert_image     - required: image_uri (str)
