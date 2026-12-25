@@ -105,7 +105,7 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | to | string | conditional | | Recipient address. Required unless reply_all derives it; always required when forwarding |
 | subject | string | conditional | | Required for a new message. Optional when replying with thread_id (inherited, "Re:" added if absent) or forwarding (defaults to "Fwd: <original subject>") |
 | body | string | conditional | | Plain text or HTML content. Required unless forwarding, where it is an optional note prepended above the original |
-| body_format | string | no | "plain" | "plain" or "html" |
+| body_format | string | no | "plain" | "plain" or "html". A "plain" body is also sent as HTML in Gmail's own compose markup (paragraphs, links, simple lists, HTML signature), so prefer it unless you need custom markup |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
 | forward_message_id | string | no | | Gmail message ID to forward instead of composing; reply and signature options do not apply |
 | include_forwarded_attachments | boolean | no | true | Carry over the original's attachments; ignored unless forward_message_id is set |
@@ -141,7 +141,7 @@ Create, update, delete, or list drafts. Creating has the same capabilities as se
 | query | string | no | | list only: Gmail search query, e.g. `older_than:14d` |
 | subject | string | conditional | | Required for a new draft. Optional when replying with thread_id (inherited) or forwarding (defaults to "Fwd: <original subject>"). Omit on update to keep the stored value |
 | body | string | conditional | | Required for a new draft unless forwarding, where it is an optional note prepended above the original. On update, passing a body rebuilds the message with the new body |
-| body_format | string | no | "plain" | "plain" or "html" |
+| body_format | string | no | "plain" | "plain" or "html". A "plain" body is also sent as HTML in Gmail's own compose markup (paragraphs, links, simple lists, HTML signature), so prefer it unless you need custom markup |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
 | forward_message_id | string | no | | Gmail message ID to save a forward of as a draft; reply and signature options do not apply |
 | include_forwarded_attachments | boolean | no | true | Carry over the original's attachments; ignored unless forward_message_id is set |

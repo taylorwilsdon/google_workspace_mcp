@@ -1445,7 +1445,7 @@ def _derive_web_bodies(
 ) -> tuple[str, str]:
     """Derive the (text/plain, text/html) parts of a Gmail-web compose.
 
-    Plain text becomes Gmail's typed ``<div>`` structure inside the direction
+    Plain text becomes Gmail's typed structure inside the direction
     container; HTML is wrapped in that container unless it already starts with
     one, and its plain part keeps block breaks. The signature carries Gmail's
     marker in the HTML part. ``plain_quote`` is quoted text following a plain body.
@@ -1456,7 +1456,8 @@ def _derive_web_bodies(
         )
         if plain_quote:
             plain_part = f"{plain_part}\n\n{plain_quote}"
-            html_part = f"{html_part}<div><br></div>{plain_body_to_html(plain_quote)}"
+            quote_html = plain_body_to_html(plain_quote, verbatim=True)
+            html_part = f"{html_part}<div><br></div>{quote_html}"
         resolved = _resolve_direction(direction, plain_part)
         return plain_part, new_message_html(html_part, resolved)
     body = _append_html_signature(body, signature_html)
@@ -1497,7 +1498,7 @@ def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
     if not plain and html_body:
         plain = html_to_text_preserving_breaks(html_body).strip()
     if not html_body and plain:
-        html_body = plain_body_to_html(plain)
+        html_body = plain_body_to_html(plain, verbatim=True)
     return plain, html_body
 
 

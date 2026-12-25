@@ -13,6 +13,7 @@ from email.header import decode_header, make_header
 import pytest
 
 from gmail.gmail_helpers import (
+    _build_forward_content,
     _build_web_reply_bodies,
     _derive_web_bodies,
     _prepare_gmail_message_web,
@@ -37,6 +38,11 @@ from gmail.gmail_web_mime import (
 
 BOUNDARY_RE = re.compile(r"^0{12}[0-9a-f]{16}$")
 INJECTED = "ada@example.com\r\nBcc: evil@example.com"
+
+
+def _link(url: str) -> str:
+    """Return the anchor for an already HTML-escaped URL."""
+    return f'<a href="{url}">{url}</a>'
 
 
 def _build(**kwargs) -> str:
@@ -145,6 +151,209 @@ class TestNewMessageHtml:
     def test_plain_body_to_html_types_each_line(self):
         assert plain_body_to_html("Line one\n\nA & <b>") == (
             "<div>Line one</div><div><br></div><div>A &amp; &lt;b&gt;</div>"
+        )
+
+
+class TestPlainBodyLinks:
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            (
+                "See https://example.com/x now",
+                f"See {_link('https://example.com/x')} now",
+            ),
+            ("HTTP://EXAMPLE.COM", _link("HTTP://EXAMPLE.COM")),
+            (
+                "https://example.com/a?b=1&c=2",
+                _link("https://example.com/a?b=1&amp;c=2"),
+            ),
+            (
+                "https://a.example, https://b.example",
+                f"{_link('https://a.example')}, {_link('https://b.example')}",
+            ),
+            (
+                "(see https://example.com/a).",
+                f"(see {_link('https://example.com/a')}).",
+            ),
+            ("[https://example.com]", f"[{_link('https://example.com')}]"),
+            (
+                "https://example.com/A_(b) and",
+                f"{_link('https://example.com/A_(b)')} and",
+            ),
+            (
+                "(https://example.com/A_(b))",
+                f"({_link('https://example.com/A_(b)')})",
+            ),
+            (
+                "'https://example.com' \"https://example.org\"",
+                f"&#39;{_link('https://example.com')}&#39; "
+                f"&quot;{_link('https://example.org')}&quot;",
+            ),
+            ("<https://example.com>", f"&lt;{_link('https://example.com')}&gt;"),
+            ("“https://example.com”", f"“{_link('https://example.com')}”"),
+            ("见https://example.com。谢谢", f"见{_link('https://example.com')}。谢谢"),
+            ("https://example.com/café", _link("https://example.com/café")),
+            # An already escaped ampersand is literal text and is escaped as such.
+            (
+                "https://example.com/?a&amp;b",
+                _link("https://example.com/?a&amp;amp;b"),
+            ),
+            (
+                "  https://example.com  x",
+                f"&nbsp;&nbsp;{_link('https://example.com')}&nbsp;&nbsp;x",
+            ),
+        ],
+    )
+    def test_bare_url_becomes_link(self, text, expected):
+        assert plain_body_to_html(text) == f"<div>{expected}</div>"
+
+    @pytest.mark.parametrize("mark", list(".,;:!?)]'") + ["?!", ").", "..."])
+    def test_trailing_punctuation_stays_outside_link(self, mark):
+        expected = mark.replace("'", "&#39;")
+        assert plain_body_to_html(f"https://example.com/a{mark}") == (
+            f"<div>{_link('https://example.com/a')}{expected}</div>"
+        )
+
+    def test_markup_in_url_cannot_break_out_of_the_attribute(self):
+        html = plain_body_to_html("https://example.com/\"onclick='x'<script>&\"")
+        assert html == (
+            f"<div>{_link('https://example.com/')}&quot;onclick=&#39;x&#39;"
+            "&lt;script&gt;&amp;&quot;</div>"
+        )
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "www.example.com",
+            "ada@example.com",
+            "https://",
+            "https://...",
+            "nothttps://example.com",
+        ],
+    )
+    def test_other_text_is_not_linked(self, text):
+        assert plain_body_to_html(text) == f"<div>{text}</div>"
+
+
+class TestPlainBodyLists:
+    @pytest.mark.parametrize("marker", ["-", "*", "•"])
+    def test_bullets_become_ul(self, marker):
+        assert plain_body_to_html(f"{marker} one\n{marker} two") == (
+            "<ul><li>one</li><li>two</li></ul>"
+        )
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("1. one\n2. two", "<ol><li>one</li><li>two</li></ol>"),
+            ("1) one\r\n2) two", "<ol><li>one</li><li>two</li></ol>"),
+            ("3. three\n4. four", '<ol start="3"><li>three</li><li>four</li></ol>'),
+            ("1. lazy\n1. same", "<ol><li>lazy</li><li>same</li></ol>"),
+            (
+                "1. one\n5. five",
+                '<ol><li>one</li></ol><ol start="5"><li>five</li></ol>',
+            ),
+            (
+                "1. one\ndetail\n2. two",
+                '<ol><li>one</li></ol><div>detail</div><ol start="2"><li>two</li></ol>',
+            ),
+            ("1. alone", "<ol><li>alone</li></ol>"),
+            (
+                "- a\n- b\n1. one",
+                "<ul><li>a</li><li>b</li></ul><ol><li>one</li></ol>",
+            ),
+        ],
+    )
+    def test_numbers_become_ol(self, text, expected):
+        assert plain_body_to_html(text) == expected
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("Thanks,\n- Amin", "<div>Thanks,</div><div>- Amin</div>"),
+            ("a\n* note\nb", "<div>a</div><div>* note</div><div>b</div>"),
+            ("- a\n\n- b", "<div>- a</div><div><br></div><div>- b</div>"),
+            ("- a\n1. one", "<div>- a</div><ol><li>one</li></ol>"),
+            ("- https://example.com", f"<div>- {_link('https://example.com')}</div>"),
+            (
+                "- one\n- two\n\nThanks,\n- Amin",
+                "<ul><li>one</li><li>two</li></ul><div>Thanks,</div><div>- Amin</div>",
+            ),
+        ],
+    )
+    def test_lone_bullet_stays_text(self, text, expected):
+        assert plain_body_to_html(text) == expected
+
+    def test_text_around_a_list_keeps_its_lines(self):
+        assert plain_body_to_html("Things:\n\n- one\n- two\n\nBye") == (
+            "<div>Things:</div><div><br></div>"
+            "<ul><li>one</li><li>two</li></ul><div>Bye</div>"
+        )
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("1. a\n\nBye", "<ol><li>a</li></ol><div>Bye</div>"),
+            ("1. a\r\n\r\nBye", "<ol><li>a</li></ol><div>Bye</div>"),
+            ("1. a\n\n\nBye", "<ol><li>a</li></ol><div><br></div><div>Bye</div>"),
+            (
+                "1. a\nb\n\nc",
+                "<ol><li>a</li></ol><div>b</div><div><br></div><div>c</div>",
+            ),
+            ("1. a\n\n2. b", '<ol><li>a</li></ol><ol start="2"><li>b</li></ol>'),
+            ("1. a\n", "<ol><li>a</li></ol>"),
+        ],
+    )
+    def test_one_blank_line_after_a_list_is_its_margin(self, text, expected):
+        assert plain_body_to_html(text) == expected
+
+    def test_item_text_is_escaped_linked_and_spaced(self):
+        text = '- <b> & "q"  x https://example.com/?a=1&b=2.\n- café — 你好 🎉'
+        assert plain_body_to_html(text) == (
+            "<ul><li>&lt;b&gt; &amp; &quot;q&quot;&nbsp;&nbsp;x "
+            f"{_link('https://example.com/?a=1&amp;b=2')}.</li>"
+            "<li>café — 你好 🎉</li></ul>"
+        )
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "-",
+            "---",
+            "- - -",
+            "* * *",
+            "-5 degrees",
+            "*emphasis* here",
+            "**bold** here",
+            "– en dash",
+            "2026. Something",
+            "1.5 hours",
+            "01. padded",
+            "1.",
+            "a. letter",
+        ],
+    )
+    def test_look_alikes_stay_text(self, line):
+        assert plain_body_to_html(line) == f"<div>{line}</div>"
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("-- ", "--&nbsp;"),
+            ("- ", "-&nbsp;"),
+            ("-  two spaces", "-&nbsp;&nbsp;two spaces"),
+            ("  - indented", "&nbsp;&nbsp;- indented"),
+            ("> - quoted", "&gt; - quoted"),
+        ],
+    )
+    def test_spaced_look_alikes_stay_text(self, line, expected):
+        assert plain_body_to_html(line) == f"<div>{expected}</div>"
+
+    def test_verbatim_links_but_keeps_markers(self):
+        assert plain_body_to_html("- https://example.com\n1. x", verbatim=True) == (
+            f"<div>- {_link('https://example.com')}</div><div>1. x</div>"
         )
 
 
@@ -320,6 +529,22 @@ class TestDeriveWebBodies:
             "<div>Line three</div></div>"
         )
 
+    def test_plain_part_is_the_body_as_typed(self):
+        body = "Hi,\r\n- a  b\r\n- https://example.com/?a=1&b=2.\n1) <café>\n\n-- \nAda"
+        plain, html = _derive_web_bodies(body, "plain", "auto")
+        assert plain == body
+        assert "<ul><li>" in html and "<ol><li>" in html and "<a href=" in html
+
+    def test_plain_quote_keeps_its_markers(self):
+        quote = "Grace wrote:\n> - one\n1. https://example.com"
+        plain, html = _derive_web_bodies("1. mine", "plain", "auto", plain_quote=quote)
+        assert plain == f"1. mine\n\n{quote}"
+        assert html == (
+            '<div dir="ltr"><ol><li>mine</li></ol><div><br></div>'
+            "<div>Grace wrote:</div><div>&gt; - one</div>"
+            f"<div>1. {_link('https://example.com')}</div></div>"
+        )
+
     def test_html_body_gets_plain_part_with_block_breaks(self):
         plain, html = _derive_web_bodies("<p>One</p><p>Two</p>", "html", "auto")
         assert plain == "One\nTwo"
@@ -369,6 +594,22 @@ class TestDeriveWebBodies:
     def test_data_dir_attribute_is_not_a_dir_wrapper(self):
         _, html = _derive_web_bodies('<div data-dir="rtl">Hi</div>', "html", "ltr")
         assert html == '<div dir="ltr"><div data-dir="rtl">Hi</div></div>'
+
+
+class TestForwardContent:
+    def test_note_is_formatted_and_original_keeps_its_lines(self):
+        _, plain, html = _build_forward_content(
+            {"From": "Ada <ada@example.com>", "Subject": "Plan"},
+            {"text": "- original https://example.com\n- two"},
+            "- note\n- more",
+            "plain",
+            None,
+        )
+        assert plain.startswith("- note\n- more\n\n")
+        assert html.startswith(
+            '<div dir="ltr"><ul><li>note</li><li>more</li></ul><br><br>'
+        )
+        assert f"<div>- original {_link('https://example.com')}</div>" in html
 
 
 class TestWebReplyBodies:
