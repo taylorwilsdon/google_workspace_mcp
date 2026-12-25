@@ -279,8 +279,7 @@ class TestPlainBodyLists:
             ("- https://example.com", f"<div>- {_link('https://example.com')}</div>"),
             (
                 "- one\n- two\n\nThanks,\n- Amin",
-                "<ul><li>one</li><li>two</li></ul><div><br></div>"
-                "<div>Thanks,</div><div>- Amin</div>",
+                "<ul><li>one</li><li>two</li></ul><div>Thanks,</div><div>- Amin</div>",
             ),
         ],
     )
@@ -290,9 +289,25 @@ class TestPlainBodyLists:
     def test_text_around_a_list_keeps_its_lines(self):
         assert plain_body_to_html("Things:\n\n- one\n- two\n\nBye") == (
             "<div>Things:</div><div><br></div>"
-            "<ul><li>one</li><li>two</li></ul>"
-            "<div><br></div><div>Bye</div>"
+            "<ul><li>one</li><li>two</li></ul><div>Bye</div>"
         )
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("1. a\n\nBye", "<ol><li>a</li></ol><div>Bye</div>"),
+            ("1. a\r\n\r\nBye", "<ol><li>a</li></ol><div>Bye</div>"),
+            ("1. a\n\n\nBye", "<ol><li>a</li></ol><div><br></div><div>Bye</div>"),
+            (
+                "1. a\nb\n\nc",
+                "<ol><li>a</li></ol><div>b</div><div><br></div><div>c</div>",
+            ),
+            ("1. a\n\n2. b", '<ol><li>a</li></ol><ol start="2"><li>b</li></ol>'),
+            ("1. a\n", "<ol><li>a</li></ol>"),
+        ],
+    )
+    def test_one_blank_line_after_a_list_is_its_margin(self, text, expected):
+        assert plain_body_to_html(text) == expected
 
     def test_item_text_is_escaped_linked_and_spaced(self):
         text = '- <b> & "q"  x https://example.com/?a=1&b=2.\n- café — 你好 🎉'
