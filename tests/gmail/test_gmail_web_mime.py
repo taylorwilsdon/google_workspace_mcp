@@ -259,10 +259,32 @@ class TestPlainBodyLists:
                 "1. one\ndetail\n2. two",
                 '<ol><li>one</li></ol><div>detail</div><ol start="2"><li>two</li></ol>',
             ),
-            ("- dot\n1. one", "<ul><li>dot</li></ul><ol><li>one</li></ol>"),
+            ("1. alone", "<ol><li>alone</li></ol>"),
+            (
+                "- a\n- b\n1. one",
+                "<ul><li>a</li><li>b</li></ul><ol><li>one</li></ol>",
+            ),
         ],
     )
     def test_numbers_become_ol(self, text, expected):
+        assert plain_body_to_html(text) == expected
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("Thanks,\n- Amin", "<div>Thanks,</div><div>- Amin</div>"),
+            ("a\n* note\nb", "<div>a</div><div>* note</div><div>b</div>"),
+            ("- a\n\n- b", "<div>- a</div><div><br></div><div>- b</div>"),
+            ("- a\n1. one", "<div>- a</div><ol><li>one</li></ol>"),
+            ("- https://example.com", f"<div>- {_link('https://example.com')}</div>"),
+            (
+                "- one\n- two\n\nThanks,\n- Amin",
+                "<ul><li>one</li><li>two</li></ul><div><br></div>"
+                "<div>Thanks,</div><div>- Amin</div>",
+            ),
+        ],
+    )
+    def test_lone_bullet_stays_text(self, text, expected):
         assert plain_body_to_html(text) == expected
 
     def test_text_around_a_list_keeps_its_lines(self):
@@ -493,17 +515,17 @@ class TestDeriveWebBodies:
         )
 
     def test_plain_part_is_the_body_as_typed(self):
-        body = "Hi,\r\n- a  b https://example.com/?a=1&b=2.\n1) <café>\n\n-- \nAda"
+        body = "Hi,\r\n- a  b\r\n- https://example.com/?a=1&b=2.\n1) <café>\n\n-- \nAda"
         plain, html = _derive_web_bodies(body, "plain", "auto")
         assert plain == body
         assert "<ul><li>" in html and "<ol><li>" in html and "<a href=" in html
 
     def test_plain_quote_keeps_its_markers(self):
         quote = "Grace wrote:\n> - one\n1. https://example.com"
-        plain, html = _derive_web_bodies("- mine", "plain", "auto", plain_quote=quote)
-        assert plain == f"- mine\n\n{quote}"
+        plain, html = _derive_web_bodies("1. mine", "plain", "auto", plain_quote=quote)
+        assert plain == f"1. mine\n\n{quote}"
         assert html == (
-            '<div dir="ltr"><ul><li>mine</li></ul><div><br></div>'
+            '<div dir="ltr"><ol><li>mine</li></ol><div><br></div>'
             "<div>Grace wrote:</div><div>&gt; - one</div>"
             f"<div>1. {_link('https://example.com')}</div></div>"
         )
@@ -563,13 +585,15 @@ class TestForwardContent:
     def test_note_is_formatted_and_original_keeps_its_lines(self):
         _, plain, html = _build_forward_content(
             {"From": "Ada <ada@example.com>", "Subject": "Plan"},
-            {"text": "- original https://example.com"},
-            "- note",
+            {"text": "- original https://example.com\n- two"},
+            "- note\n- more",
             "plain",
             None,
         )
-        assert plain.startswith("- note\n\n")
-        assert html.startswith('<div dir="ltr"><ul><li>note</li></ul><br><br>')
+        assert plain.startswith("- note\n- more\n\n")
+        assert html.startswith(
+            '<div dir="ltr"><ul><li>note</li><li>more</li></ul><br><br>'
+        )
         assert f"<div>- original {_link('https://example.com')}</div>" in html
 
 

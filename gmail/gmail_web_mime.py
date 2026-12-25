@@ -199,21 +199,37 @@ def _line_to_html(line: str) -> str:
     )
 
 
+def _match_list_items(lines: List[str]) -> List[Optional[re.Match[str]]]:
+    """Match each line that is a list item; other lines are None.
+
+    A bullet needs another bullet next to it: alone, it is more likely a
+    sign-off such as ``- Ada`` than a list.
+    """
+    items = [_LIST_ITEM_RE.match(line) for line in lines]
+    bullets = [item is not None and not item["number"] for item in items]
+    before, after = [False, *bullets], [*bullets[1:], False]
+    return [
+        None if bullet and not (above or below) else item
+        for item, bullet, above, below in zip(items, bullets, before, after)
+    ]
+
+
 def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
     """Convert a plain-text body to the HTML Gmail's composer would produce.
 
     Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``.
     Bare http(s) URLs become links, and consecutive ``- item`` or ``1. item``
-    lines become a list. ``verbatim`` leaves list markers as text: use it for
-    someone else's message, which a quote or forward must not restructure.
+    lines become a list (a lone bullet stays text). ``verbatim`` leaves list
+    markers as text: use it for someone else's message, which a quote or
+    forward must not restructure.
     Returned value is the inner HTML (caller wraps it in the ltr container).
     """
     lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs().split("\n")
     parts = []
     open_tag = ""
     last_number = 0
-    for line in lines:
-        item = None if verbatim else _LIST_ITEM_RE.match(line)
+    items = [None] * len(lines) if verbatim else _match_list_items(lines)
+    for line, item in zip(lines, items):
         number = int(item["number"] or 0) if item else 0
         tag = "" if item is None else "ol" if item["number"] else "ul"
         # A repeated number is the lazy "1. 1. 1." style; any other jump starts
