@@ -867,8 +867,11 @@ def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, 
         entries = re.sub(r'"[^"]*"(?=\s*[<:])|\([^()]*\)', " ", masked)
         for part in re.split(r'[\s<>()\[\],;:"]+', entries):
             if "@" in part and part.strip("'").lower() not in known | read:
+                # Mailbox headers hold third-party PII; the error handler logs
+                # at warning, so the header stays at debug.
+                logger.debug("Unreadable recipients in original header: %r", header)
                 raise UserInputError(
-                    f"Could not read the recipients {header!r} of the original message. "
+                    "Could not read the recipients of the original message. "
                     "Pass 'to' and 'cc' explicitly without 'reply_all'."
                 )
     return recipients

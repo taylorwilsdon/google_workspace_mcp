@@ -285,3 +285,13 @@ def test_raises_when_quoted_parens_span_an_unreadable_address() -> None:
 
     with pytest.raises(UserInputError, match="Could not read the recipients"):
         _derive(target)
+
+
+def test_refusal_does_not_echo_the_unreadable_header() -> None:
+    target = {"from": "alice@example.com", "to": f"{ME}, bob@example.com["}
+
+    with pytest.raises(UserInputError) as exc_info:
+        _derive(target)
+
+    assert "Could not read the recipients" in str(exc_info.value)
+    assert "bob@example.com" not in str(exc_info.value)
