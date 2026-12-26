@@ -19,6 +19,7 @@ from mcp.types import ToolAnnotations
 from auth.service_decorator import require_google_service, require_multiple_services
 from core.file_limits import FileTooLargeError, download_http_url_bytes
 from core.gcs_attachment_storage import gcs_files_enabled
+from core.recipient_allowlist import enforce_recipients
 from core.server import server
 from core.utils import TransientNetworkError, UserInputError, handle_http_errors
 from gchat.chat_helpers import (
@@ -405,6 +406,7 @@ async def send_message(
 
     space_note = ""
     if create_space_name is not None:
+        enforce_recipients(member_emails, "send_message")
         space_id, space_note = await _setup_space(
             service, create_space_name, member_emails
         )

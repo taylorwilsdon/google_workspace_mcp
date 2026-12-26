@@ -47,6 +47,7 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
+from core.recipient_allowlist import enforce_recipients, get_recipient_allowlist
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     UserInputError,
@@ -2180,6 +2181,7 @@ async def update_gmail_filter(
         "criteria": dict(criteria) if criteria else old.get("criteria", {}),
         "action": dict(filter_action) if filter_action else old.get("action", {}),
     }
+    enforce_recipients([body["action"].get("forward")], "manage_gmail_filter")
     created = await asyncio.to_thread(filters.create(userId="me", body=body).execute)
     try:
         await asyncio.to_thread(filters.delete(userId="me", id=filter_id).execute)
@@ -2553,6 +2555,17 @@ def _patch_draft_addressing(
         ) from exc
 
 
+def _raw_draft_message(
+    raw_bytes: bytes, stored_message: Dict[str, Any], is_threaded: bool
+) -> Dict[str, Any]:
+    """Build a draft message resource from RFC 2822 bytes, keeping its thread."""
+    message = {"raw": base64.urlsafe_b64encode(raw_bytes).decode("ascii")}
+    # threadId is not a header, so it does not ride along in the raw bytes.
+    if stored_message.get("threadId") and is_threaded:
+        message["threadId"] = stored_message["threadId"]
+    return message
+
+
 async def _update_draft_addressing(
     service,
     draft_id: str,
@@ -2567,10 +2580,7 @@ async def _update_draft_addressing(
     patched_bytes, is_threaded = _patch_draft_addressing(
         raw_bytes, to=to, cc=cc, bcc=bcc, subject=subject
     )
-    message = {"raw": base64.urlsafe_b64encode(patched_bytes).decode("ascii")}
-    # threadId is not a header, so it does not ride along in the raw bytes.
-    if stored_message.get("threadId") and is_threaded:
-        message["threadId"] = stored_message["threadId"]
+    message = _raw_draft_message(patched_bytes, stored_message, is_threaded)
     return await _execute_draft_request(
         service.users()
         .drafts()
@@ -2579,11 +2589,46 @@ async def _update_draft_addressing(
     )
 
 
+_RECIPIENT_HEADERS = frozenset(
+    {"to", "cc", "bcc", "resent-to", "resent-cc", "resent-bcc"}
+)
+
+
+async def _allowlisted_draft_message(service, draft_id: str) -> Dict[str, Any]:
+    """Return a draft's content for sending once its recipients pass the allowlist."""
+    try:
+        raw_bytes, stored = await _fetch_draft_raw(service, draft_id)
+        checked, is_threaded = _patch_draft_addressing(
+            raw_bytes, to=None, cc=None, bcc=None, subject=None
+        )
+    except UserInputError as exc:
+        raise UserInputError(
+            f"Draft '{draft_id}' was not sent because its recipients could not be "
+            f"checked against the allowlist: {exc}"
+        ) from exc
+    enforce_recipients(
+        [
+            _unfold_header(value)
+            for name, value in message_from_bytes(checked).raw_items()
+            if name.lower() in _RECIPIENT_HEADERS
+        ],
+        "send_gmail_message",
+    )
+    return _raw_draft_message(checked, stored, is_threaded)
+
+
 async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
-    """Send a stored draft via drafts.send, without retries."""
+    """Send a stored draft via drafts.send, without retries.
+
+    With an allowlist the checked bytes are sent, so a concurrent edit to the
+    draft cannot change its recipients after the check.
+    """
+    body: Dict[str, Any] = {"id": draft_id}
+    if get_recipient_allowlist() is not None:
+        body["message"] = await _allowlisted_draft_message(service, draft_id)
     try:
         return await send_message_once(
-            service.users().drafts().send(userId="me", body={"id": draft_id})
+            service.users().drafts().send(userId="me", body=body)
         )
     except HttpError as exc:
         if _http_error_status(exc) == 404:

@@ -14,6 +14,7 @@ import pytz
 from googleapiclient.errors import HttpError
 
 from auth.service_decorator import require_google_service
+from core.recipient_allowlist import enforce_event_attendees, get_recipient_allowlist
 from core.utils import handle_http_errors, StringList, StringOrDictList, UserInputError
 from gcalendar.calendar_helpers import (
     _apply_event_list_order_and_types,
@@ -379,6 +380,7 @@ async def _create_event_impl(
     end_timezone: Optional[str] = None,
 ) -> str:
     """Internal implementation for creating a calendar event."""
+    enforce_event_attendees(attendees, "create_event", self_email=user_google_email)
     logger.info(
         f"[create_event] Invoked. Email: '{user_google_email}', summary_len={len(summary) if summary else 0}"
     )
@@ -693,7 +695,7 @@ async def _modify_event_impl(
 
     if this_and_following:
         new_series = await _split_recurring_event(
-            service, calendar_id, event_id, event_body, send_updates
+            service, user_google_email, calendar_id, event_id, event_body, send_updates
         )
         return (
             f"Successfully modified '{new_series.get('summary', summary)}' from "
@@ -735,6 +737,10 @@ async def _modify_event_impl(
             },
         )
 
+        enforce_event_attendees(
+            event_body.get("attendees"), "modify_event", self_email=user_google_email
+        )
+
         if add_google_meet is None and "conferenceData" in existing_event:
             logger.info(
                 "[modify_event] Existing conference data preserved via patch (not copied)"
@@ -748,6 +754,8 @@ async def _modify_event_impl(
             message = f"Event not found during verification. The event with ID '{event_id}' could not be found in calendar '{calendar_id}'. This may be due to incorrect ID format or the event no longer exists."
             raise Exception(message)
         else:
+            if get_recipient_allowlist() is not None:
+                raise
             logger.warning(
                 f"[modify_event] Error during pre-update verification, but proceeding with update: {get_error}"
             )
@@ -876,6 +884,13 @@ async def _rsvp_event_impl(
     existing_event = await asyncio.to_thread(
         lambda: service.events().get(calendarId=calendar_id, eventId=event_id).execute()
     )
+
+    if comment:
+        enforce_event_attendees(
+            [existing_event.get("organizer")],
+            "rsvp_event",
+            self_email=user_google_email,
+        )
 
     attendees = existing_event.get("attendees")
     if not attendees:

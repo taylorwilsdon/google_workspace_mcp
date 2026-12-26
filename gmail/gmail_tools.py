@@ -44,6 +44,7 @@ from core.file_limits import (
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.config import get_transport_mode
 from core.http_utils import ssrf_safe_stream
+from core.recipient_allowlist import enforce_recipients
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     handle_http_errors,
@@ -2934,6 +2935,8 @@ async def send_gmail_message(
             include_forwarded_attachments=False
         )
     """
+    enforce_recipients([to, cc, bcc], "send_gmail_message")
+
     if draft_id:
         supplied = sorted(
             name
@@ -3095,6 +3098,8 @@ async def send_gmail_message(
         )
     if thread_id and not (subject or "").strip():
         subject = _inherit_reply_subject(thread_id, target_reply)
+
+    enforce_recipients([to, cc, bcc], "send_gmail_message")
 
     if body_format == "html":
         # Bare newlines between text are invisible to HTML renderers; callers
@@ -4930,6 +4935,7 @@ async def manage_gmail_filter(
             raise ValueError(
                 "criteria and filter_action are required for create action"
             )
+        enforce_recipients([filter_action.get("forward")], "manage_gmail_filter")
         logger.info("[manage_gmail_filter] Creating filter")
         filter_body = {"criteria": criteria, "action": filter_action}
         created_filter = await asyncio.to_thread(

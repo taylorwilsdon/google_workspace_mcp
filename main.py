@@ -636,11 +636,13 @@ def main():
     # configured limit.
     from core.config import get_calendar_max_send_updates, get_gmail_timezone
     from core.file_limits import validate_file_limit_settings
+    from core.recipient_allowlist import validate_recipient_policy_settings
 
     try:
         validate_file_limit_settings()
         get_gmail_timezone()
         get_calendar_max_send_updates()
+        validate_recipient_policy_settings()
     except ValueError as exc:
         parser.error(str(exc))
 

@@ -12,6 +12,7 @@ from httplib2 import Response
 
 import auth.service_decorator as service_decorator
 from auth.scopes import CHAT_SPACES_SCOPE, CHAT_WRITE_SCOPE
+from core.recipient_allowlist import ALLOWLIST_ENV, RecipientNotAllowedError
 from core.utils import UserInputError
 from gchat.chat_tools import send_message
 
@@ -98,6 +99,19 @@ async def test_create_space_with_members_then_send(chat_service):
         "list_spaces(space_id='spaces/NEW')."
     ) in result
     assert "Message sent to space 'spaces/NEW'" in result
+
+
+@pytest.mark.asyncio
+async def test_create_space_refuses_members_off_the_allowlist(
+    chat_service, monkeypatch
+):
+    monkeypatch.setenv(ALLOWLIST_ENV, "a@example.com")
+    with pytest.raises(RecipientNotAllowedError, match="b@other.com"):
+        await _send(
+            create_space_name="Project 8542",
+            member_emails=["a@example.com", "b@other.com"],
+        )
+    chat_service.spaces.return_value.setup.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,7 @@ from googleapiclient.discovery import Resource, build
 from googleapiclient.errors import HttpError
 
 from core.config import SEND_UPDATES_LEVELS, get_calendar_max_send_updates
+from core.recipient_allowlist import enforce_event_attendees, enforce_share
 from core.utils import UserInputError
 
 logger = logging.getLogger(__name__)
@@ -1007,6 +1008,7 @@ def _truncate_recurrence(recurrence: List[str], split_at: EventBoundary) -> List
 
 async def _split_recurring_event(
     service,
+    user_google_email: str,
     calendar_id: str,
     instance_id: str,
     changes: Dict[str, Any],
@@ -1071,6 +1073,9 @@ async def _split_recurring_event(
         zone = series[key].get("timeZone")
         if zone and "dateTime" in new_series[key]:
             new_series[key] = {"timeZone": zone, **new_series[key]}
+    enforce_event_attendees(
+        new_series.get("attendees"), "modify_event", self_email=user_google_email
+    )
 
     def set_recurrence(rules: List[str]) -> None:
         events.patch(
@@ -1313,10 +1318,9 @@ async def _manage_calendar_acl(
         return "\n".join(lines)
 
     if action == "share":
-        body = {
-            "role": _resolve_acl_role(role, action),
-            "scope": _build_acl_scope(scope_type, scope_value),
-        }
+        scope = _build_acl_scope(scope_type, scope_value)
+        enforce_share(scope["type"], scope.get("value"), "manage_calendar")
+        body = {"role": _resolve_acl_role(role, action), "scope": scope}
         rule = await asyncio.to_thread(
             lambda: acl.insert(
                 calendarId=calendar_id,
@@ -1343,6 +1347,8 @@ async def _manage_calendar_acl(
             "cannot be changed or removed."
         )
     if action == "update_sharing":
+        scope, _, value = rule_id.partition(":")
+        enforce_share(scope.lower(), value, "manage_calendar")
         request = acl.patch(
             calendarId=calendar_id,
             ruleId=rule_id,
