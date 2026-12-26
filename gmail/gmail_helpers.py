@@ -39,6 +39,7 @@ from urllib.parse import quote
 
 import httplib2
 from fastmcp.exceptions import ToolError as ToolExecutionError
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from core.config import get_gmail_timezone
@@ -1949,6 +1950,8 @@ async def _get_send_as_entries(service) -> List[Dict[str, Any]]:
             return []
         logger.error(f"Failed to fetch Gmail send-as settings: {e}", exc_info=True)
         raise _signature_fetch_tool_error(e) from e
+    except RefreshError:
+        raise
     except Exception as e:
         logger.error(f"Failed to fetch Gmail send-as settings: {e}", exc_info=True)
         raise _signature_fetch_tool_error(e) from e

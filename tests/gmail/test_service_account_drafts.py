@@ -13,6 +13,7 @@ import httplib2
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from google.auth.exceptions import RefreshError
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build_from_document
 from googleapiclient.discovery_cache import get_static_doc
@@ -22,6 +23,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 import auth.permissions as permissions
 import auth.service_decorator as service_decorator
+from auth.google_auth import GoogleAuthenticationError
 from auth.oauth_config import reload_oauth_config
 from auth.scopes import GMAIL_COMPOSE_SCOPE, GMAIL_READONLY_SCOPE
 from gmail.gmail_tools import draft_gmail_message
@@ -131,7 +133,7 @@ def oauth20_env(monkeypatch):
         "GOOGLE_SERVICE_ACCOUNT_KEY_JSON",
         "DWD_ALLOWED_DOMAINS",
         "MCP_ENABLE_OAUTH21",
-        "MCP_TRUST_GATEWAY_IDENTITY",
+        "TRUST_GATEWAY_IDENTITY",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("USER_GOOGLE_EMAIL", USER)
@@ -204,6 +206,25 @@ async def test_permissions_excluding_read_still_draft_without_it(gmail, monkeypa
     assert gmail.token_scopes == [GMAIL_COMPOSE_SCOPE]
     [draft] = gmail.drafts
     assert draft["From"] == USER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unauthorized_client", "invalid_grant"])
+async def test_refused_token_points_at_the_admin_console(gmail, monkeypatch, reason):
+    def refuse(*_args):
+        raise RefreshError(reason)
+
+    monkeypatch.setattr(gmail, "_execute", refuse)
+
+    with pytest.raises(GoogleAuthenticationError) as excinfo:
+        await draft_gmail_message(
+            user_google_email=USER, to="r@example.com", subject="Hello", body="Hi"
+        )
+
+    message = str(excinfo.value)
+    assert reason in message
+    assert "domain-wide delegation" in message
+    assert "start_google_auth" not in message
 
 
 @pytest.mark.asyncio
