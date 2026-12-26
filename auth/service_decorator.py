@@ -711,7 +711,6 @@ def _handle_token_refresh_error(
         A user-friendly error message with instructions for reauthentication
     """
     if is_service_account_enabled():
-        logger.error(f"Service-account token refused for {user_email}: {error}")
         return (
             f"Google refused the service-account token for {user_email}: {error}. "
             "Check that the user exists in the Workspace domain and that every scope "
