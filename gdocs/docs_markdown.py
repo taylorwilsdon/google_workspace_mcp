@@ -643,6 +643,14 @@ def _apply_text_style(
     italic = style.get("italic", False)
     strikethrough = style.get("strikethrough", False)
 
+    # Markdown shows the markers literally when whitespace follows the opening or
+    # precedes the closing one, so keep edge whitespace outside: "**Note:** ".
+    core = text.strip()
+    if not core:
+        return text
+    leading, trailing = text.split(core, 1)
+    text = core
+
     if bold and italic:
         text = f"***{text}***"
     elif bold:
@@ -653,7 +661,7 @@ def _apply_text_style(
     if strikethrough and not skip_strikethrough:
         text = f"~~{text}~~"
 
-    return text
+    return f"{leading}{text}{trailing}"
 
 
 def _text_run_color(elements: list[dict[str, Any]], index: int) -> str | None:
