@@ -41,12 +41,14 @@ _FORWARD_SEPARATOR = "---------- Forwarded message ---------"
 # A bare URL ends at whitespace, at characters never valid in one, at the
 # typographic quotes and CJK punctuation that prose puts right after it, at an
 # unpaired square bracket, and at a separator followed by another URL.
-_URL_CHAR = r"(?:(?!['*]{0,2}[,;]['*]{0,2}https?://)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》\[\]])"
+_URL_CHAR = r"(?:(?![,;]['*]{0,2}https?://)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》\[\]])"
 _URL_RE = re.compile(
     r"(?<![A-Za-z0-9_])https?://(?=\w|\[[0-9a-f]*:[0-9a-f:.]+\])"
     rf"(?:{_URL_CHAR}|\[{_URL_CHAR}*\])+",
     re.IGNORECASE,
 )
+# A run of asterisks that can open or close Markdown emphasis.
+_EMPHASIS_RE = re.compile(r"\*+(?![\s*])|(?<=[^\s*])\*+")
 # A list line: marker, one space, text. Rules such as "* * *" are not items.
 _LIST_ITEM_RE = re.compile(
     r"(?:[-*•]|(?P<number>0|[1-9][0-9]{0,2})[.)]) (?=\S)(?![-*• ]+$)"
@@ -152,17 +154,19 @@ def _escape_body(text: str) -> str:
     return escaped.replace("&#x27;", "&#39;")
 
 
-def _trim_url(url: str, quoted: bool) -> str:
+def _trim_url(url: str, quoted: bool, emphasis: int) -> str:
     """Drop sentence punctuation and unbalanced closers from the end of a URL.
 
-    ``quoted`` means an apostrophe opens right before the URL.
+    ``quoted`` means an apostrophe opens right before the URL; ``emphasis`` is
+    the number of asterisks still open there.
     """
     surplus = {
         ")": url.count(")") - url.count("("),
         "'": 1 if quoted else url.count("'") % 2,
+        "*": emphasis,
     }
     end = len(url)
-    while (char := url[end - 1]) in ".,;:!?*…" or surplus.get(char, 0) > 0:
+    while (char := url[end - 1]) in ".,;:!?…" or surplus.get(char, 0) > 0:
         if char in surplus:
             surplus[char] -= 1
         end -= 1
@@ -172,10 +176,16 @@ def _trim_url(url: str, quoted: bool) -> str:
 def _link_urls(text: str) -> str:
     """Escape raw text, turning its bare http(s) URLs into anchors."""
     parts = []
-    pos = 0
+    pos = emphasis = 0
     for match in _URL_RE.finditer(text):
         start = match.start()
-        url = _trim_url(match.group(), quoted=text.endswith("'", 0, start))
+        for run in _EMPHASIS_RE.finditer(text, pos, start):
+            if emphasis and not text[run.start() - 1].isspace():
+                emphasis = max(0, emphasis - len(run.group()))
+            elif not text[run.end()].isspace():
+                emphasis += len(run.group())
+        quoted = text.endswith("'", 0, start)
+        url = _trim_url(match.group(), quoted, emphasis)
         safe_url = _escape_body(url)
         parts += [
             _escape_body(text[pos:start]),

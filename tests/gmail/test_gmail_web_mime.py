@@ -219,6 +219,35 @@ class TestPlainBodyLinks:
                 "**https://a.example**,**https://b.example**",
                 f"**{_link('https://a.example')}**,**{_link('https://b.example')}**",
             ),
+            (
+                "https://example.com/?q=foo*",
+                _link("https://example.com/?q=foo*"),
+            ),
+            (
+                "* see *this* https://example.com/*",
+                f"* see *this* {_link('https://example.com/*')}",
+            ),
+            (
+                "https://a.example/*,https://b.example/*",
+                f"{_link('https://a.example/*')},{_link('https://b.example/*')}",
+            ),
+            (
+                "**See https://a.example/x**. https://b.example/*",
+                f"**See {_link('https://a.example/x')}**. "
+                f"{_link('https://b.example/*')}",
+            ),
+            (
+                "**bold *it https://example.com/x***",
+                f"**bold *it {_link('https://example.com/x')}***",
+            ),
+            (
+                "**a *b* https://example.com/x**",
+                f"**a *b* {_link('https://example.com/x')}**",
+            ),
+            (
+                "5* rating https://example.com/x*",
+                f"5* rating {_link('https://example.com/x*')}",
+            ),
             ("**https://example.com**", f"**{_link('https://example.com')}**"),
             # An already escaped ampersand is literal text and is escaped as such.
             (
