@@ -44,7 +44,7 @@ from core.file_limits import (
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.config import get_transport_mode
 from core.http_utils import ssrf_safe_stream
-from core.recipient_allowlist import enforce_recipients, get_recipient_allowlist
+from core.recipient_allowlist import enforce_recipients
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     handle_http_errors,
@@ -2970,11 +2970,6 @@ async def send_gmail_message(
             raise UserInputError(
                 "Sending a draft uses drafts.send, which needs the gmail.compose "
                 "scope, and this credential was not granted it."
-            )
-        if get_recipient_allowlist() is not None:
-            meta = await _fetch_draft_metadata(service, draft_id)
-            enforce_recipients(
-                [meta["to"], meta["cc"], meta["bcc"]], "send_gmail_message"
             )
         sent = await _send_existing_draft(service, draft_id)
         return f"Draft {draft_id} sent! Message ID: {sent.get('id')}"

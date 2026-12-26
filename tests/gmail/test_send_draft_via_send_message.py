@@ -6,6 +6,7 @@ The draft already carries its content, so combining draft_id with any content
 or addressing argument is rejected by name before any API call.
 """
 
+import base64
 import os
 import sys
 from unittest.mock import Mock
@@ -169,30 +170,73 @@ class TestSendDraft:
         service.users.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("allowlist", "refused"), [("mum@example.com", True), ("*@example.com", False)]
-)
-async def test_draft_recipients_are_allowlisted(monkeypatch, allowlist, refused):
-    """Sending a draft by ID checks the draft's own To, Cc and Bcc."""
-    monkeypatch.setenv(ALLOWLIST_ENV, allowlist)
+def _draft_service(headers: str):
+    """A Gmail mock holding one draft in thread t-1 with the given headers."""
+    raw = f"{headers}\r\nSubject: Hi\r\n\r\nBody\r\n".encode()
     service = Mock()
-    service.users().drafts().get().execute.return_value = {
+    drafts = service.users().drafts()
+    drafts.get().execute.return_value = {
         "message": {
-            "payload": {
-                "headers": [
-                    {"name": "To", "value": "mum@example.com"},
-                    {"name": "Bcc", "value": "Stranger <stranger@example.com>"},
-                ]
-            }
+            "raw": base64.urlsafe_b64encode(raw).decode(),
+            "threadId": "t-1",
         }
     }
-    service.users().drafts().send().execute.return_value = {"id": "m-1"}
-    service.users().drafts().send.reset_mock()
-    if refused:
-        with pytest.raises(RecipientNotAllowedError, match="stranger@example.com"):
-            await _send(service, draft_id="r-1")
-        service.users().drafts().send.assert_not_called()
-    else:
+    drafts.send().execute.return_value = {"id": "m-1"}
+    drafts.send.reset_mock()
+    return service, drafts, raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        "To: mum@example.com\r\nBcc: Stranger <stranger@x.com>",
+        "To: mum@example.com\r\nTo: stranger@x.com",
+        "To: mum@example.com,\r\n stranger@x.com",
+        "To: mum@example.com\r\nResent-To: stranger@x.com",
+    ],
+)
+async def test_draft_with_an_unlisted_recipient_is_not_sent(monkeypatch, headers):
+    """Every recipient header of the stored draft is checked."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "*@example.com")
+    service, drafts, _ = _draft_service(headers)
+    with pytest.raises(RecipientNotAllowedError, match="stranger@x.com"):
         await _send(service, draft_id="r-1")
-        service.users().drafts().send.assert_called_once()
+    drafts.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply_header", "thread"),
+    [("", {}), ("\r\nIn-Reply-To: <a@b>", {"threadId": "t-1"})],
+)
+async def test_the_checked_draft_bytes_are_sent(monkeypatch, reply_header, thread):
+    """The send carries the checked content, not just the draft ID."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "*@example.com")
+    service, drafts, raw = _draft_service(f"To: mum@example.com{reply_header}")
+    await _send(service, draft_id="r-1")
+    message = drafts.send.call_args.kwargs["body"]["message"]
+    assert base64.urlsafe_b64decode(message.pop("raw")) == raw
+    assert message == thread
+
+
+@pytest.mark.asyncio
+async def test_an_uncheckable_draft_is_not_sent(monkeypatch):
+    """A draft whose content cannot be read is refused."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "*@example.com")
+    service, drafts, _ = _draft_service("To: mum@example.com")
+    drafts.get().execute.return_value = {"message": {}}
+    with pytest.raises(UserInputError, match="was not sent"):
+        await _send(service, draft_id="r-1")
+    drafts.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_draft_is_sent_by_id_without_an_allowlist(monkeypatch):
+    """With the feature off the draft is neither fetched nor resent."""
+    monkeypatch.delenv(ALLOWLIST_ENV, raising=False)
+    service, drafts, _ = _draft_service("To: stranger@x.com")
+    drafts.get.reset_mock()
+    await _send(service, draft_id="r-1")
+    drafts.get.assert_not_called()
+    drafts.send.assert_called_once_with(userId="me", body={"id": "r-1"})

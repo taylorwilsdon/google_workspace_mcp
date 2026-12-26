@@ -143,6 +143,22 @@ async def test_split_checks_attendees_carried_into_new_series(
         events.insert.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_split_can_drop_an_unlisted_guest(monkeypatch):
+    """The original series only gets a recurrence change, so its guest is not a refusal."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "mum@example.com")
+    service = Mock()
+    events = service.events.return_value
+    events.get.return_value.execute.side_effect = [_INSTANCE, _SERIES]
+    events.insert.return_value.execute.return_value = {"id": "series2"}
+    await _modify(
+        service, summary="New", attendees=["mum@example.com"], this_and_following=True
+    )
+    assert list(events.patch.call_args.kwargs["body"]) == ["recurrence"]
+    invited = events.insert.call_args.kwargs["body"]["attendees"]
+    assert [guest["email"] for guest in invited] == ["mum@example.com"]
+
+
 async def _share(service, scope_type, scope_value=None):
     """Call the calendar sharing helper's share action."""
     return await _manage_calendar_acl(

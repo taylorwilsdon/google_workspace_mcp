@@ -3123,7 +3123,7 @@ async def test_reply_all_refuses_escaped_quotes_hiding_a_recipient(tool: Any) ->
     "to",
     [
         "ok@allowed.com, evil@x.com[",
-        "=?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>",
+        "=?utf-8?b?ZXZpbEB4LmNvbSw=?= ok@allowed.com",
     ],
 )
 async def test_send_gmail_message_hidden_recipient_is_refused(monkeypatch, to):

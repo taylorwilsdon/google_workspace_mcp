@@ -23,10 +23,10 @@ ALLOWLIST_ENV = "WORKSPACE_MCP_ALLOWED_RECIPIENTS"
 PUBLIC_SHARING_ENV = "WORKSPACE_MCP_ALLOW_PUBLIC_SHARING"
 RESOURCE_CALENDAR_SUFFIX = "@resource.calendar.google.com"
 
-_ADDRESS_PUNCTUATION = '<>()[]:;,"\\@'
-_ATOM = r"[^\s<>()\[\]:;,\"\\?*@]+"
-_ADDRESS_RE = re.compile(rf"{_ATOM}@{_ATOM}")
-_ENTRY_RE = re.compile(rf"(?:\*|{_ATOM})?@{_ATOM}")
+_NOT_ATOM = r"\s<>()\[\]:;,\"\\@"
+_DOMAIN = rf"[^{_NOT_ATOM}?*]+"
+_ADDRESS_RE = re.compile(rf"(?!.*=\?)[^{_NOT_ATOM}]+@{_DOMAIN}")
+_ENTRY_RE = re.compile(rf"(?!.*=\?)(?:\*|[^{_NOT_ATOM}*]+)?@{_DOMAIN}")
 
 Recipient = Union[str, dict, None]
 
@@ -81,19 +81,19 @@ def validate_recipient_policy_settings() -> None:
 
 
 def _as_written(text: str) -> str:
-    """Return *text* as EmailMessage serializes it, or "" when that is not safe.
+    """Return *text* as EmailMessage writes and reads it, or "" when it cannot.
 
-    Serializing decodes RFC 2047 names without requoting them, so a name can
-    add address punctuation, and with it a recipient, that *text* did not have.
+    Writing can decode RFC 2047 names without requoting them, which turns part
+    of a display name into a recipient.
     """
     message = EmailMessage(policy=SMTP)
     try:
         message["To"] = text
         written = message.as_string().partition(":")[2].replace("\r\n", "").strip()
-    except (ValueError, IndexError, HeaderParseError):
+        read = [address.addr_spec for address in message["To"].addresses]
+    except (AttributeError, ValueError, IndexError, HeaderParseError):
         return ""
-    added = any(written.count(c) > text.count(c) for c in _ADDRESS_PUNCTUATION)
-    return "" if added else written
+    return ", ".join([written, *read])
 
 
 def _extract_addresses(values: Iterable[Recipient], operation: str) -> List[str]:

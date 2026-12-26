@@ -1,5 +1,9 @@
 """Tests for the outbound recipient allowlist in core/recipient_allowlist.py."""
 
+from email.message import EmailMessage
+from email.policy import SMTP
+from email.utils import getaddresses
+
 import pytest
 
 from core.recipient_allowlist import (
@@ -390,6 +394,7 @@ class TestSettingsParsers:
             "*@x.com>",
             "*@x .com",
             "a@b@c.com",
+            "=?x@c.com",
         ],
     )
     def test_malformed_allowlist_fails_startup(self, monkeypatch, raw):
@@ -429,6 +434,9 @@ class TestUnparseableRecipients:
             "<ok@allowed.com>,evil@x.com\t[",
             '"<evil@x.com>ok@allowed.com"',
             '"evil@x.com" ok@allowed.com',
+            "undisclosed:a@allowed.com;evil@x.com;",
+            "=?utf-8?q?ok?=@allowed.com",
+            "\\=?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>",
         ],
     )
     def test_unparseable_entry_is_refused(self, monkeypatch, value):
@@ -442,11 +450,10 @@ class TestUnparseableRecipients:
     @pytest.mark.parametrize(
         "value",
         [
-            "=?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>",
             "=?utf-8?b?ZXZpbEB4LmNvbSw=?= ok@allowed.com",
             '=?utf-8?q?=22?= <ok@allowed.com>, "evil@x.com," <ok@allowed.com>, '
             '" ok@allowed.com',
-            '"é@," <ok@allowed.com>, =?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>',
+            '"é@," <ok@allowed.com>, =?utf-8?b?ZXZpbEB4LmNvbSw=?= ok@allowed.com',
         ],
     )
     def test_encoded_name_cannot_become_a_recipient(self, monkeypatch, value):
@@ -458,10 +465,32 @@ class TestUnparseableRecipients:
     @pytest.mark.parametrize(
         "value",
         [
+            "=?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>",
+            '"é@," <ok@allowed.com>, =?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>',
+        ],
+    )
+    def test_encoded_name_is_refused_or_written_intact(self, monkeypatch, value):
+        """Python patch releases differ on whether writing decodes these names."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        message = EmailMessage(policy=SMTP)
+        message["To"] = value
+        written = message.as_string().partition(":")[2].replace("\r\n", "")
+        recipients = {address for _, address in getaddresses([written])}
+        if recipients == {"ok@allowed.com"}:
+            enforce_recipients([value], "send")
+        else:
+            with pytest.raises(RecipientNotAllowedError):
+                enforce_recipients([value], "send")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
             "Jürgen <ok@allowed.com>",
             "=?utf-8?q?J=C3=BCrgen?= <ok@allowed.com>",
             '"Doe, John" <ok@allowed.com>',
             '"Müller, Jürgen" <ok@allowed.com>',
+            "sales?@allowed.com",
+            "sales*@allowed.com",
             ", ".join(f"Person {i} <p{i}@allowed.com>" for i in range(40)),
         ],
     )
@@ -476,6 +505,12 @@ class TestUnparseableRecipients:
         monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
         with pytest.raises(RecipientNotAllowedError, match="evil@x.com"):
             enforce_recipients([value], "send")
+
+    def test_long_unparseable_value_is_refused_quickly(self, monkeypatch):
+        """A long value without a domain does not trigger regex backtracking."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        with pytest.raises(RecipientNotAllowedError, match="could not parse"):
+            enforce_recipients(["a?" * 5000], "send")
 
     def test_trailing_comma_keeps_an_allowed_recipient(self, monkeypatch):
         """A trailing comma after an allowed address is not a refusal."""
