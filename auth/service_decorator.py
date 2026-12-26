@@ -251,19 +251,9 @@ def _override_oauth21_user_email(
 def _get_service_account_credentials(
     scopes: List[str], subject: str
 ) -> google_service_account.Credentials:
-    """
-    Build service account credentials, impersonating subject via domain-wide
-    delegation unless subject is the key's own client_email.
-
-    Args:
-        scopes: OAuth scopes to request
-        subject: Email of the domain user to impersonate, or the key's client_email
-
-    Returns:
-        google.oauth2.service_account.Credentials instance
-
-    Raises:
-        GoogleAuthenticationError: If credentials cannot be built
+    """Build service account credentials, impersonating subject via domain-wide
+    delegation unless subject is the key's own client_email. Raises
+    GoogleAuthenticationError if credentials cannot be built.
     """
     config = get_oauth_config()
     try:

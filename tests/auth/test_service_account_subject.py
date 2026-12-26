@@ -1,6 +1,7 @@
 """Service-account credentials only carry a DWD subject for other users."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,11 +10,13 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import auth.service_decorator as service_decorator
 
-SERVICE_ACCOUNT_EMAIL = "mcp-bot@example-project.iam.gserviceaccount.com"
+SERVICE_ACCOUNT_EMAIL = "MCP-Bot@example-project.iam.gserviceaccount.com"
 
 
-@pytest.fixture
-def service_account_key(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(params=["key_json", "key_file"])
+def service_account_key(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = private_key.private_bytes(
         serialization.Encoding.PEM,
@@ -27,12 +30,16 @@ def service_account_key(monkeypatch: pytest.MonkeyPatch) -> None:
         "private_key_id": "key-id",
         "token_uri": "https://oauth2.googleapis.com/token",
     }
+    key_json = json.dumps(info)
+    key_file = tmp_path / "key.json"
+    key_file.write_text(key_json)
+    from_file = request.param == "key_file"
     monkeypatch.setattr(
         service_decorator,
         "get_oauth_config",
         lambda: SimpleNamespace(
-            service_account_key_file=None,
-            service_account_key_json=json.dumps(info),
+            service_account_key_file=str(key_file) if from_file else None,
+            service_account_key_json=None if from_file else key_json,
         ),
     )
 
