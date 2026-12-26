@@ -157,7 +157,7 @@ Change rows and columns on one tab in a single batch: pixel sizes, auto-fit, fre
 |-----------|------|----------|---------|-------|
 | user_google_email | string | yes | | |
 | spreadsheet_id | string | yes | | |
-| sheet_name | string | no | first sheet | Exact tab title |
+| sheet_name | string | no | first visible sheet | Exact tab title |
 | column_sizes | object or string | no | | Column letter to pixel width, e.g. `{"A": 200, "C": 300}` |
 | row_sizes | object or string | no | | Row number to pixel height, e.g. `{"1": 40}` |
 | auto_resize_columns | array or string | no | | Column letters to fit to content, e.g. `["A", "B"]` |
@@ -244,7 +244,7 @@ Add, update, or delete conditional formatting rules.
 | text_color | string | no | | Hex `#RRGGBB` applied when condition matches |
 | rule_index | integer | for update/delete | | 0-based index of the rule |
 | gradient_points | array or string | no | | List of gradient point dicts for color-scale rules. Overrides boolean rule parameters |
-| sheet_name | string | no | first sheet | Sheet name for locating the rule (used by update/delete) |
+| sheet_name | string | no | first visible sheet | Sheet name for locating the rule (used by update/delete) |
 
 ---
 
@@ -293,7 +293,7 @@ Create, reply to, resolve, edit, or delete a comment.
 
 ## Tips
 
-**Range notation**: Use A1 notation throughout. Include the sheet name for multi-sheet spreadsheets (e.g. `Sheet2!A1:C10`). If no sheet name is given, the first sheet is used.
+**Range notation**: Use A1 notation throughout. Include the sheet name for multi-sheet spreadsheets (e.g. `Sheet2!A1:C10`). If no sheet name is given, the first visible sheet is used.
 
 **USER_ENTERED vs RAW**: `USER_ENTERED` (default) parses values as if typed into the Sheets UI -- formulas are evaluated, dates parsed, numbers formatted. `RAW` stores exact strings without interpretation.
 

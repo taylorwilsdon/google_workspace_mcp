@@ -188,11 +188,22 @@ def _clamp_a1_read_rows(
     return clamped_range, note
 
 
+def _first_visible_sheet(sheets: List[dict]) -> dict:
+    """
+    Return the sheet the Sheets API uses for a range without a sheet name.
+
+    ``sheets`` must be fetched with ``properties.hidden``.
+    """
+    return next(
+        (s for s in sheets if not s.get("properties", {}).get("hidden")), sheets[0]
+    )
+
+
 def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
     """
     Convert an A1-style range (with optional sheet name) into a GridRange.
 
-    Falls back to the first sheet if none is provided.
+    Falls back to the first visible sheet if none is provided.
     """
     sheet_name, a1_range = _split_sheet_and_range(range_name)
 
@@ -214,7 +225,7 @@ def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
                 f"Sheet '{sheet_name}' not found in spreadsheet. Available sheets: {available_list}."
             )
     else:
-        target_sheet = sheets[0]
+        target_sheet = _first_visible_sheet(sheets)
 
     props = target_sheet.get("properties", {})
     sheet_id = props.get("sheetId")
@@ -1099,7 +1110,7 @@ async def _fetch_sheets_with_rules(
         service.spreadsheets()
         .get(
             spreadsheetId=spreadsheet_id,
-            fields="sheets(properties(sheetId,title),conditionalFormats)",
+            fields="sheets(properties(sheetId,title,hidden),conditionalFormats)",
         )
         .execute
     )
@@ -1115,13 +1126,13 @@ async def _fetch_sheets_with_rules(
 
 def _select_sheet(sheets: List[dict], sheet_name: Optional[str]) -> dict:
     """
-    Select a sheet by name, or default to the first sheet if name is not provided.
+    Select a sheet by name, or default to the first visible sheet if name is not provided.
     """
     if not sheets:
         raise UserInputError("Spreadsheet has no sheets.")
 
     if sheet_name is None:
-        return sheets[0]
+        return _first_visible_sheet(sheets)
 
     for sheet in sheets:
         if sheet.get("properties", {}).get("title") == sheet_name:
@@ -1155,10 +1166,7 @@ async def _copy_paste_range(
         )
         .execute
     )
-    sheets = sorted(
-        metadata.get("sheets", []),
-        key=lambda sheet: sheet.get("properties", {}).get("hidden", False),
-    )
+    sheets = metadata.get("sheets", [])
     destination = _parse_a1_range(destination_range, sheets)
     if set(destination) == {"sheetId"}:
         raise UserInputError("range_name must include a row or column to paste into.")
@@ -2222,7 +2230,10 @@ async def _insert_cell_comment(
     """Create a comment anchored to a cell via the Sheets API; return its ID."""
     metadata = await asyncio.to_thread(
         sheets_service.spreadsheets()
-        .get(spreadsheetId=spreadsheet_id, fields="sheets(properties(sheetId,title))")
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title,hidden))",
+        )
         .execute
     )
     request = _build_insert_comment_request(
