@@ -66,7 +66,7 @@ def _build_mock_service(
 
 
 @pytest.fixture
-def message_with_two_attachments():
+def message_with_two_attachments() -> Mock:
     service = _build_mock_service(b"approved file")
     message = service.users().messages().get().execute.return_value
     message["payload"]["headers"] = [
@@ -101,7 +101,7 @@ def message_with_two_attachments():
 @pytest.mark.asyncio
 async def test_preview_returns_only_selected_attachment_metadata(
     message_with_two_attachments,
-):
+) -> None:
     service = message_with_two_attachments
     response = await _unwrap(get_gmail_message_content)(
         service,
@@ -132,7 +132,7 @@ async def test_preview_returns_only_selected_attachment_metadata(
 @pytest.mark.asyncio
 async def test_download_uses_same_mime_part_as_preview(
     message_with_two_attachments, isolated_attachment_env
-):
+) -> None:
     service = message_with_two_attachments
     response = await _unwrap(get_gmail_attachment_content)(
         service,
@@ -150,7 +150,7 @@ async def test_download_uses_same_mime_part_as_preview(
 @pytest.mark.asyncio
 async def test_missing_mime_part_fails_without_downloading_another_file(
     message_with_two_attachments,
-):
+) -> None:
     service = message_with_two_attachments
     with pytest.raises(UserInputError, match="not a downloadable attachment"):
         await _unwrap(get_gmail_attachment_content)(
@@ -166,14 +166,14 @@ async def test_missing_mime_part_fails_without_downloading_another_file(
 @pytest.mark.asyncio
 async def test_deep_attachment_metadata_expands_projection_for_preview_and_download(
     message_with_two_attachments, isolated_attachment_env
-):
+) -> None:
     service = message_with_two_attachments
     messages = service.users().messages()
     original_payload = messages.get().execute.return_value["payload"]
     cover, container = original_payload["parts"]
     selected = container["parts"][0]
 
-    def nested(part, wrappers):
+    def nested(part: dict, wrappers: int) -> dict:
         for _ in range(wrappers):
             part = {"mimeType": "multipart/mixed", "parts": [part]}
         return {"payload": {**original_payload, "parts": [cover, part]}}
@@ -183,7 +183,7 @@ async def test_deep_attachment_metadata_expands_projection_for_preview_and_downl
     shallow = nested({"mimeType": "multipart/mixed"}, 6)
     deep = nested(selected, 7)
 
-    def get_projected_message(**kwargs):
+    def get_projected_message(**kwargs: Any) -> Mock:
         fields = kwargs["fields"]
         assert "data" not in fields
         assert "parts(mimeType)" in fields
@@ -220,8 +220,11 @@ async def test_deep_attachment_metadata_expands_projection_for_preview_and_downl
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit, expected_downloads", [(12, 0), (13, 1)])
 async def test_size_limit_errors_name_resolved_part_attachment(
-    message_with_two_attachments, monkeypatch, limit, expected_downloads
-):
+    message_with_two_attachments,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    expected_downloads: int,
+) -> None:
     service = message_with_two_attachments
     monkeypatch.setenv("WORKSPACE_MCP_MAX_FILE_BYTES", str(limit))
     download = service.users().messages().attachments().get
