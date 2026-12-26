@@ -3057,3 +3057,32 @@ async def test_send_forward_unreadable_send_as_leaves_from_bare(include_signatur
     )
 
     assert _sent_or_drafted_from(service, send_gmail_message) == "user@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [send_gmail_message, draft_gmail_message])
+async def test_reply_all_refuses_escaped_quotes_hiding_a_recipient(tool: Any) -> None:
+    service = _mock_gmail_service()
+    users = service.users()
+    users.threads().get().execute.return_value = {
+        "messages": [
+            _thread_message(
+                "<msg1@example.com>",
+                from_value="alice@example.com",
+                to_value=r'"Alice \" (" alice@example.com, carol@example.com[, "Me )"',
+            )
+        ]
+    }
+    users.reset_mock()
+    with pytest.raises(UserInputError, match="Could not read the recipients"):
+        await _unwrap(tool)(
+            service=service,
+            user_google_email="user@example.com",
+            subject="Re: Meeting",
+            body="Thanks",
+            thread_id="thread123",
+            reply_all=True,
+            include_signature=False,
+        )
+    users.messages().send.assert_not_called()
+    users.drafts().create.assert_not_called()

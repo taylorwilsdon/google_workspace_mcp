@@ -1,6 +1,6 @@
 {
   "name": "google-workspace-mcp",
-  "version": "2.10.0",
+  "version": "2.11.2",
   "description": "Gmail, Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts, Chat, Apps Script and Custom Search for Gemini CLI.",
   "mcpServers": {
     "workspace-mcp": {

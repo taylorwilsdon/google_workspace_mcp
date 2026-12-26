@@ -8,17 +8,21 @@ import logging
 import asyncio
 import io
 import re
+from contextlib import closing
 from typing import List, Any, Literal, Optional, Union
 from urllib.parse import parse_qs, urlsplit
 
 from typing_extensions import TypedDict
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 from mcp.types import ToolAnnotations
 
 # Auth & server utilities
+from auth.google_auth import get_google_api_timeout
 from auth.service_decorator import require_google_service, require_multiple_services
 from core.file_limits import (
     FileTooLargeError,
@@ -79,6 +83,7 @@ from gdocs.docs_markdown import (
     convert_doc_to_markdown,
     format_comments_inline,
     format_comments_appendix,
+    parse_checklist_states,
     parse_drive_comments,
 )
 from gdocs.docs_markdown_writer import (
@@ -1612,10 +1617,10 @@ async def batch_update_doc(
                                    page_number_start, use_first_page_header_footer,
                                    flip_page_orientation, content_direction,
                                    column_count, column_spacing,
-                                   column_separator_style
+                                   column_separator_style, tab_id
       create_header_footer
                        - required: section_type ('header'|'footer')
-                         optional: header_footer_type, section_break_index
+                         optional: header_footer_type, section_break_index, tab_id
                          Advanced only. For ordinary header/footer text, use
                          update_doc_headers_footers instead.
       insert_image     - required: image_uri (str)
@@ -2825,6 +2830,24 @@ async def update_paragraph_style(
     return f"Applied paragraph formatting ({', '.join(summary_parts)}) to range {start_index}-{end_index} in document {document_id}. Link: {link}"
 
 
+async def _download_checklist_export(request: Any, document_id: str) -> bytes | None:
+    # A timed-out worker must never share its connection with Drive comments.
+    try:
+        with closing(
+            google_auth_httplib2.AuthorizedHttp(
+                request.http.credentials,
+                http=httplib2.Http(timeout=get_google_api_timeout()),
+            )
+        ) as transport:
+            request.http = transport
+            return await download_media_bytes(request, file_id=document_id)
+    except Exception as exc:
+        logger.warning(
+            "Markdown export failed (%s), using strikethrough", type(exc).__name__
+        )
+        return None
+
+
 @server.tool(
     title="Get Doc as Markdown",
     annotations=ToolAnnotations(
@@ -2960,6 +2983,27 @@ async def get_doc_as_markdown(
         doc = {**doc, "tabs": [{k: v for k, v in tab.items() if k != "childTabs"}]}
 
     markdown = convert_doc_to_markdown(doc, include_colors=include_colors)
+    # Only the Drive markdown export knows which native checkboxes are ticked.
+    if re.search(r"^\s*- \[[ x]\] ", markdown, re.MULTILINE):
+        try:
+            request = drive_service.files().export_media(
+                fileId=document_id, mimeType="text/markdown"
+            )
+            # Let the worker close its transport after the last read, even on timeout.
+            exported = await asyncio.wait_for(
+                asyncio.shield(_download_checklist_export(request, document_id)),
+                timeout=30,
+            )
+            if exported is not None:
+                markdown = convert_doc_to_markdown(
+                    doc,
+                    include_colors=include_colors,
+                    checklist_states=parse_checklist_states(exported.decode("utf-8")),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Markdown export failed (%s), using strikethrough", type(exc).__name__
+            )
     if notice:
         markdown = f"*{notice}*\n\n{markdown}"
 
