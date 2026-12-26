@@ -9,6 +9,7 @@ This module now imports from there for backward compatibility.
 
 import os
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from auth.oauth_config import (
     get_oauth_base_url,
@@ -43,6 +44,41 @@ def __getattr__(name: str) -> int:
 USER_GOOGLE_EMAIL = (
     None if is_oauth21_enabled() else os.getenv("USER_GOOGLE_EMAIL", None)
 )
+
+CALENDAR_MAX_SEND_UPDATES_ENV = "WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES"
+# Calendar notification levels, least to most email.
+SEND_UPDATES_LEVELS = ("none", "externalOnly", "all")
+
+
+def get_calendar_max_send_updates() -> str | None:
+    """Parse WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES; None when unset, ValueError when invalid."""
+    raw = os.getenv(CALENDAR_MAX_SEND_UPDATES_ENV, "").strip()
+    if not raw:
+        return None
+    if raw not in SEND_UPDATES_LEVELS:
+        raise ValueError(
+            f"{CALENDAR_MAX_SEND_UPDATES_ENV} must be one of "
+            f"{', '.join(SEND_UPDATES_LEVELS)}, got {raw!r}"
+        )
+    return raw
+
+
+GMAIL_TIMEZONE_ENV = "WORKSPACE_MCP_GMAIL_TIMEZONE"
+
+
+def get_gmail_timezone() -> ZoneInfo | None:
+    """Parse WORKSPACE_MCP_GMAIL_TIMEZONE; None when unset, ValueError when invalid."""
+    raw = os.getenv(GMAIL_TIMEZONE_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        return ZoneInfo(raw)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ValueError(
+            f"{GMAIL_TIMEZONE_ENV} must be an IANA time zone such as "
+            f"Europe/London, got {raw!r}"
+        ) from exc
+
 
 # Re-export OAuth functions for backward compatibility
 __all__ = [

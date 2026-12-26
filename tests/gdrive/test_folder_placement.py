@@ -139,7 +139,7 @@ async def test_place_file_in_folder_sends_no_remove_when_already_in_place():
 def _patch_placement(**mock_kwargs):
     return patch(
         "gdrive.drive_helpers.place_created_file_in_folder",
-        new=AsyncMock(**mock_kwargs),
+        new=AsyncMock(**{"return_value": None, **mock_kwargs}),
     )
 
 
@@ -157,7 +157,7 @@ async def test_move_new_file_skips_drive_for_root(folder_id):
 
 @pytest.mark.asyncio
 async def test_move_new_file_names_destination():
-    with _patch_placement(return_value="resolved-folder") as place:
+    with _patch_placement() as place:
         note = await move_new_file_to_folder(
             "user@example.com", "file-1", "folder-abc", "create_doc"
         )
@@ -184,6 +184,19 @@ async def test_move_new_file_reports_failure_instead_of_raising():
     assert "Placed in folder" not in note
 
 
+@pytest.mark.asyncio
+async def test_move_new_file_reports_missing_scope_message() -> None:
+    scope_message = "Permission required for Google Drive: missing drive.file."
+    with _patch_placement(return_value=scope_message):
+        note = await move_new_file_to_folder(
+            "user@example.com", "file-1", "folder-abc", "create_doc"
+        )
+
+    assert scope_message in note
+    assert "My Drive root" in note
+    assert "Placed in folder" not in note
+
+
 def test_placement_still_requires_drive_file_scope():
     """The create tools do not declare drive.file, so this helper must."""
     assert place_created_file_in_folder._required_google_scopes == [DRIVE_FILE_SCOPE]
@@ -195,7 +208,7 @@ async def test_place_created_file_in_folder_delegates_to_the_move():
     service = _drive_mock(parents=["root"])
 
     with _patch_resolve("resolved-folder"):
-        resolved = await place_created_file_in_folder.__wrapped__(
+        result = await place_created_file_in_folder.__wrapped__(
             service,
             user_google_email="user@example.com",
             file_id="file-1",
@@ -203,5 +216,5 @@ async def test_place_created_file_in_folder_delegates_to_the_move():
             tool_name="create_doc",
         )
 
-    assert resolved == "resolved-folder"
+    assert result is None
     assert service.files().update.call_args.kwargs["addParents"] == "resolved-folder"

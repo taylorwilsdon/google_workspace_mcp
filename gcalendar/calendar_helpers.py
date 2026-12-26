@@ -20,6 +20,7 @@ import pytz
 from googleapiclient.discovery import Resource, build
 from googleapiclient.errors import HttpError
 
+from core.config import SEND_UPDATES_LEVELS, get_calendar_max_send_updates
 from core.utils import UserInputError
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,21 @@ _RFC3339_DATETIME = re.compile(
     r"(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
 )
 _GOOGLE_ALL_DAY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def resolve_send_updates(requested: Optional[str], action_default: str) -> str:
+    """Notification level for a calendar write, capped by WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES.
+
+    The caller's value (or the action's default) is lowered to the operator's cap
+    when it would send more email; a stricter value is kept.
+    """
+    value = requested or action_default
+    cap = get_calendar_max_send_updates()
+    if cap is not None and SEND_UPDATES_LEVELS.index(value) > SEND_UPDATES_LEVELS.index(
+        cap
+    ):
+        return cap
+    return value
 
 
 @dataclass(frozen=True)
@@ -1347,3 +1363,35 @@ async def _manage_calendar_acl(
     if action == "update_sharing":
         return f"Updated sharing on calendar '{calendar_id}':\n{_format_acl_rule(rule)}"
     return f"Removed sharing rule '{rule_id}' from calendar '{calendar_id}'."
+
+
+EVENT_TYPES = (
+    "default",
+    "birthday",
+    "focusTime",
+    "fromGmail",
+    "outOfOffice",
+    "workingLocation",
+)
+
+
+def _apply_event_list_order_and_types(
+    request_params: Dict[str, Any],
+    single_events: bool,
+    order_by: Optional[str],
+    event_types: Optional[List[str]],
+) -> None:
+    """Set orderBy and eventTypes on an events.list request."""
+    if order_by == "startTime" and not single_events:
+        raise UserInputError("order_by='startTime' requires single_events=True.")
+    invalid_types = sorted(set(event_types or ()) - set(EVENT_TYPES))
+    if invalid_types:
+        raise UserInputError(
+            f"Invalid event_types {invalid_types}; expected any of {list(EVENT_TYPES)}."
+        )
+    if order_by:
+        request_params["orderBy"] = order_by
+    elif single_events:
+        request_params["orderBy"] = "startTime"
+    if event_types:
+        request_params["eventTypes"] = list(dict.fromkeys(event_types))

@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from textwrap import indent
 from typing import Any
 from urllib.parse import quote
 
@@ -52,7 +53,27 @@ _SUGGESTION_KEYS = (
 )
 
 
-def convert_doc_to_markdown(doc: dict[str, Any], include_colors: bool = False) -> str:
+def parse_checklist_states(exported_markdown: str) -> dict[str, set[bool]]:
+    """Map checklist item text to its checked state(s) in a Drive markdown export."""
+    states: dict[str, set[bool]] = {}
+    for mark, text in re.findall(
+        r"^\s*[-*+] \[([ xX])\] (.*)$", exported_markdown, re.MULTILINE
+    ):
+        states.setdefault(_checklist_key(text), set()).add(mark != " ")
+    return states
+
+
+def _checklist_key(markdown: str) -> str:
+    """Reduce item markdown to its words, so both renderings of an item compare equal."""
+    markdown = re.sub(r"\]\([^)]*\)|\[color: #[0-9a-f]{6}\]", "", markdown)
+    return re.sub(r"[\W_]+", "", markdown)
+
+
+def convert_doc_to_markdown(
+    doc: dict[str, Any],
+    include_colors: bool = False,
+    checklist_states: dict[str, set[bool]] | None = None,
+) -> str:
     """Convert a Google Docs API document response to markdown.
 
     Supports both legacy (top-level body) and tab-aware responses
@@ -64,6 +85,8 @@ def convert_doc_to_markdown(doc: dict[str, Any], include_colors: bool = False) -
     Args:
         doc: The document JSON from docs.documents.get()
         include_colors: Mark text with an explicit RGB color as ``[color: #rrggbb]``
+        checklist_states: Checked states from parse_checklist_states(); items
+            it cannot resolve are inferred from strikethrough
 
     Returns:
         Markdown string
@@ -71,10 +94,14 @@ def convert_doc_to_markdown(doc: dict[str, Any], include_colors: bool = False) -
     tabs = doc.get("tabs", [])
 
     if tabs:
-        markdown = _convert_tabs_to_markdown(tabs, include_colors=include_colors)
+        markdown = _convert_tabs_to_markdown(
+            tabs, include_colors=include_colors, checklist_states=checklist_states
+        )
     else:
         # Legacy: no tabs, use top-level body/lists/footnotes/inlineObjects
-        markdown = _convert_body_to_markdown(doc, include_colors=include_colors)
+        markdown = _convert_body_to_markdown(
+            doc, include_colors=include_colors, checklist_states=checklist_states
+        )
 
     rendered: list[tuple[str, dict[str, Any]]] = []
     _collect_tabs(tabs, rendered)
@@ -98,7 +125,9 @@ def _has_pending_suggestions(node: Any) -> bool:
 
 
 def _convert_tabs_to_markdown(
-    tabs: list[dict[str, Any]], include_colors: bool = False
+    tabs: list[dict[str, Any]],
+    include_colors: bool = False,
+    checklist_states: dict[str, set[bool]] | None = None,
 ) -> str:
     """Convert a list of document tabs to markdown, recursing into child tabs."""
     all_tab_docs: list[tuple[str, dict[str, Any]]] = []
@@ -106,11 +135,15 @@ def _convert_tabs_to_markdown(
 
     if len(all_tab_docs) == 1:
         _, tab_doc = all_tab_docs[0]
-        return _convert_body_to_markdown(tab_doc, include_colors=include_colors)
+        return _convert_body_to_markdown(
+            tab_doc, include_colors=include_colors, checklist_states=checklist_states
+        )
 
     sections: list[str] = []
     for title, tab_doc in all_tab_docs:
-        tab_md = _convert_body_to_markdown(tab_doc, include_colors=include_colors)
+        tab_md = _convert_body_to_markdown(
+            tab_doc, include_colors=include_colors, checklist_states=checklist_states
+        )
         sections.append(f"# {title}\n\n{tab_md}")
 
     return "\n".join(sections).rstrip("\n") + "\n"
@@ -131,7 +164,11 @@ def _collect_tabs(
             _collect_tabs([child], result)
 
 
-def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False) -> str:
+def _convert_body_to_markdown(
+    doc: dict[str, Any],
+    include_colors: bool = False,
+    checklist_states: dict[str, set[bool]] | None = None,
+) -> str:
     """Convert a single document body (or documentTab) to markdown."""
     body = doc.get("body", {})
     content = body.get("content", [])
@@ -174,7 +211,12 @@ def _convert_body_to_markdown(doc: dict[str, Any], include_colors: bool = False)
 
             if bullet:
                 if _is_checklist(lists_meta, list_id, nesting):
-                    checked = _is_checked(para)
+                    # Same words in both checked states are ambiguous; fall back
+                    # to strikethrough.
+                    exported = (checklist_states or {}).get(_checklist_key(text), ())
+                    checked = (
+                        True in exported if len(exported) == 1 else _is_checked(para)
+                    )
                     checkbox = "[x]" if checked else "[ ]"
                     default_indent = "  " * nesting
                     cb_text = (
@@ -681,8 +723,8 @@ def _is_checklist(lists_meta: dict[str, Any], list_id: str, nesting: int) -> boo
 def _is_checked(para: dict[str, Any]) -> bool:
     """Check if a checklist item is checked.
 
-    Google Docs marks checked checklist items by applying strikethrough
-    formatting to the paragraph text.
+    Fallback guess from strikethrough formatting: the Docs API has no checked
+    state, and checked items do not always carry strikethrough.
     """
     for elem in para.get("elements", []):
         if "textRun" in elem:
@@ -792,10 +834,19 @@ def format_comments_inline(markdown: str, comments: list[dict[str, Any]]) -> str
 
 def _format_footnote(num: int, comment: dict[str, Any]) -> str:
     """Format a single footnote."""
-    lines = [f"[^c{num}]: **{comment['author']}**: {comment['content']}"]
+
+    def continuation(text: str, prefix: str) -> str:
+        # Extra blank lines terminate a Markdown footnote, even before indented text.
+        text = re.sub(r"\n(?:[ \t]*\n)+", "\n\n", text.replace("\r\n", "\n"))
+        return indent(text.rstrip(), prefix).removeprefix(prefix)
+
+    resolved_tag = " *(Resolved)*" if comment.get("resolved") else ""
+    content = continuation(comment["content"], "    ")
+    lines = [f"[^c{num}]: **{comment['author']}**{resolved_tag}: {content}"]
     for reply in comment.get("replies", []):
-        lines.append(f"    - **{reply['author']}**: {reply['content']}")
-    return "\n".join(lines)
+        body = continuation(reply["content"], "        ")
+        lines.append(f"    - **{reply['author']}**: {body}")
+    return "\n\n".join(lines)
 
 
 def format_comments_appendix(

@@ -75,6 +75,57 @@ def test_fastmcp_entrypoint_rejects_invalid_file_limits_at_startup():
     assert "WORKSPACE_MCP_MAX_OFFICE_XML_BYTES" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("WORKSPACE_MCP_GMAIL_TIMEZONE", "Not/AZone"),
+        ("WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES", "everyone"),
+    ],
+)
+def test_main_rejects_invalid_setting_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sys, "argv", ["main.py"])
+    monkeypatch.setattr(main, "configure_safe_logging", lambda: None)
+    monkeypatch.setattr("core.telemetry.configure_telemetry", lambda: None)
+
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+
+    assert exc.value.code == 2
+    assert name in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("WORKSPACE_MCP_GMAIL_TIMEZONE", "Not/AZone"),
+        ("WORKSPACE_MCP_CALENDAR_MAX_SEND_UPDATES", "everyone"),
+    ],
+)
+def test_fastmcp_entrypoint_rejects_invalid_setting_at_startup(
+    name: str, value: str
+) -> None:
+    env = os.environ.copy()
+    env[name] = value
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import fastmcp_server"],
+        cwd=os.path.dirname(os.path.dirname(__file__)),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert name in result.stderr
+
+
 def test_resolve_permissions_mode_selection_without_tier():
     services = ["gmail", "drive"]
     resolved_services, tier_tool_filter = main.resolve_permissions_mode_selection(

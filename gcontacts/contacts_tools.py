@@ -19,18 +19,23 @@ from auth.oauth_config import is_service_account_enabled
 from auth.service_decorator import require_google_service
 from core.server import server
 from core.utils import (
+    JsonDict,
     StringList,
     UserInputError,
     handle_http_errors,
     hide_local_file_args,
 )
 from gcontacts.contacts_helpers import (
+    ALL_PERSON_FIELDS,
     DEFAULT_PERSON_FIELDS,
     OTHER_CONTACT_FIELDS,
+    _combine_person_body,
     _contact_group_resource_name,
     _format_contact,
+    _format_raw,
     _list_contacts,
     _manage_contact_photo,
+    _member_labels,
     _merge_emails,
     _merge_names,
     _merge_nicknames,
@@ -41,6 +46,7 @@ from gcontacts.contacts_helpers import (
     _merge_user_defined,
     _parse_birthday,
     _people_resource_name,
+    _raw_person_fields,
     _search_request,
 )
 
@@ -626,6 +632,7 @@ async def get_contact(
     service: Resource,
     user_google_email: str,
     contact_id: str,
+    raw: bool = False,
 ) -> str:
     """
     Get detailed information about a specific contact.
@@ -633,6 +640,7 @@ async def get_contact(
     Args:
         user_google_email (str): The user's Google email address. Required.
         contact_id (str): The contact ID (e.g., "c1234567890" or full resource name "people/c1234567890").
+        raw (bool): Return the People API person JSON with every field (phonetic names, events, external IDs, metadata and the rest) instead of the text summary. Its writable fields can be edited and passed back as manage_contact's person.
 
     Returns:
         str: Detailed contact information.
@@ -645,14 +653,19 @@ async def get_contact(
 
     person = await asyncio.to_thread(
         service.people()
-        .get(resourceName=resource_name, personFields=DETAILED_PERSON_FIELDS)
+        .get(
+            resourceName=resource_name,
+            personFields=ALL_PERSON_FIELDS if raw else DETAILED_PERSON_FIELDS,
+        )
         .execute
     )
 
+    logger.info(f"Retrieved contact {resource_name} for {user_google_email}")
+    if raw:
+        return _format_raw(person)
+
     response = f"Contact Details for {user_google_email}:\n\n"
     response += _format_contact(person, detailed=True)
-
-    logger.info(f"Retrieved contact {resource_name} for {user_google_email}")
     return response
 
 
@@ -758,6 +771,7 @@ async def manage_contact(
     notes: Optional[str] = None,
     address: Optional[str] = None,
     birthday: Optional[str] = None,
+    person: Optional[JsonDict] = None,
     # Merge modes for update action
     phones_mode: Literal["merge", "replace", "remove"] = "merge",
     emails_mode: Literal["merge", "replace", "remove"] = "merge",
@@ -803,6 +817,12 @@ async def manage_contact(
         notes (Optional[str]): Additional notes (for create/update).
         address (Optional[str]): Street address, replacing any existing addresses. "" clears them (for create/update).
         birthday (Optional[str]): Birthday as 'YYYY-MM-DD', 'MM-DD' (no year), or 'clear'/'' to remove.
+        person (Optional[Dict]): Writable People API person fields, in the shape get_contact(raw=True) returns:
+            names (with phonetic parts), events, externalIds, imClients, genders, locations and the rest.
+            Read-only fields such as photos are rejected, as is memberships (use manage_contact_group);
+            resourceName, etag and metadata are ignored. Each field given replaces that field whole, e.g.
+            {"names": [{"givenName": "Dana", "phoneticGivenName": "DAH-na"}]}; [] clears it. A field can't also
+            be set through a named parameter. When given, the result is the raw person JSON.
         phones_mode (str): How to update phones on "update": "merge" (default), "replace", or "remove".
             merge = read-modify-write with dedup by canonicalForm/normalized value.
             replace = overwrite all phones with provided list.
@@ -854,6 +874,10 @@ async def manage_contact(
         f"[manage_contact] Invoked. Action: '{action}', Email: '{user_google_email}'"
     )
 
+    raw = person is not None
+    raw_fields = _raw_person_fields(person)
+    result_fields = ALL_PERSON_FIELDS if raw else DETAILED_PERSON_FIELDS
+
     if action == "create":
         body = _build_person_body(
             given_name=given_name,
@@ -873,6 +897,7 @@ async def manage_contact(
             organization=organization,
             job_title=job_title,
         )
+        body = _combine_person_body(body, raw_fields)
 
         if not body:
             raise UserInputError(
@@ -881,15 +906,17 @@ async def manage_contact(
 
         result = await asyncio.to_thread(
             service.people()
-            .createContact(body=body, personFields=DETAILED_PERSON_FIELDS)
+            .createContact(body=body, personFields=result_fields)
             .execute
         )
 
-        response = f"Contact Created for {user_google_email}:\n\n"
-        response += _format_contact(result, detailed=True)
-
         created_id = result.get("resourceName", "").replace("people/", "")
         logger.info(f"Created contact {created_id} for {user_google_email}")
+        if raw:
+            return _format_raw(result)
+
+        response = f"Contact Created for {user_google_email}:\n\n"
+        response += _format_contact(result, detailed=True)
         return response
 
     if not contact_id:
@@ -903,6 +930,32 @@ async def manage_contact(
         )
 
     if action == "update":
+        # Build body from provided params (returns new values only)
+        new_body = _build_person_body(
+            given_name=given_name,
+            family_name=family_name,
+            phones=phones,
+            emails=emails,
+            organizations=organizations,
+            nicknames=nicknames,
+            urls=urls,
+            user_defined=user_defined,
+            relations=relations,
+            notes=notes,
+            address=address,
+            birthday=birthday,
+            phone=phone,
+            email=email,
+            organization=organization,
+            job_title=job_title,
+        )
+        body = _combine_person_body(new_body, raw_fields)
+
+        if not body:
+            raise UserInputError(
+                "At least one field (name, email, phone, etc.) must be provided."
+            )
+
         # Retry loop for etag conflicts (412 Precondition Failed)
         max_retries = 3
         for attempt in range(max_retries):
@@ -917,34 +970,9 @@ async def manage_contact(
             if not etag:
                 raise Exception("Unable to get contact etag for update.")
 
-            # Build body from provided params (returns new values only)
-            new_body = _build_person_body(
-                given_name=given_name,
-                family_name=family_name,
-                phones=phones,
-                emails=emails,
-                organizations=organizations,
-                nicknames=nicknames,
-                urls=urls,
-                user_defined=user_defined,
-                relations=relations,
-                notes=notes,
-                address=address,
-                birthday=birthday,
-                phone=phone,
-                email=email,
-                organization=organization,
-                job_title=job_title,
-            )
-
-            if not new_body:
-                raise UserInputError(
-                    "At least one field (name, email, phone, etc.) must be provided."
-                )
+            merged_body = dict(body)
 
             # Apply merge modes for array fields
-            merged_body: Dict[str, Any] = dict(new_body)
-
             if "names" in new_body:
                 merged_body["names"] = _merge_names(
                     current.get("names", []), new_body["names"]
@@ -1024,6 +1052,9 @@ async def manage_contact(
                 update_person_fields.append("addresses")
             if "birthdays" in merged_body:
                 update_person_fields.append("birthdays")
+            update_person_fields.extend(
+                key for key in raw_fields if key not in update_person_fields
+            )
 
             try:
                 result = await asyncio.to_thread(
@@ -1032,15 +1063,17 @@ async def manage_contact(
                         resourceName=resource_name,
                         body=merged_body,
                         updatePersonFields=",".join(update_person_fields),
-                        personFields=DETAILED_PERSON_FIELDS,
+                        personFields=result_fields,
                     )
                     .execute
                 )
 
+                logger.info(f"Updated contact {resource_name} for {user_google_email}")
+                if raw:
+                    return _format_raw(result)
+
                 response = f"Contact Updated for {user_google_email}:\n\n"
                 response += _format_contact(result, detailed=True)
-
-                logger.info(f"Updated contact {resource_name} for {user_google_email}")
                 return response
 
             except HttpError as e:
@@ -1163,7 +1196,7 @@ async def get_contact_group(
         max_members (int): Maximum number of members to return (default: 100, max: 1000).
 
     Returns:
-        str: Contact group details including members.
+        str: Contact group details including each member's ID, name and email.
     """
     resource_name = _contact_group_resource_name(group_id)
 
@@ -1197,10 +1230,14 @@ async def get_contact_group(
     response += f"Total Members: {member_count}\n"
 
     if member_resource_names:
+        labels = await _member_labels(service, member_resource_names)
         response += f"\nMembers ({len(member_resource_names)} shown):\n"
         for member in member_resource_names:
             contact_id = member.replace("people/", "")
-            response += f"  - {contact_id}\n"
+            label = labels.get(member)
+            response += (
+                f"  - {contact_id}: {label}\n" if label else f"  - {contact_id}\n"
+            )
 
     logger.info(f"Retrieved contact group {resource_name} for {user_google_email}")
     return response

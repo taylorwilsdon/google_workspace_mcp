@@ -8,17 +8,21 @@ import logging
 import asyncio
 import io
 import re
+from contextlib import closing
 from typing import List, Any, Literal, Optional, Union
 from urllib.parse import parse_qs, urlsplit
 
 from typing_extensions import TypedDict
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 from mcp.types import ToolAnnotations
 
 # Auth & server utilities
+from auth.google_auth import get_google_api_timeout
 from auth.service_decorator import require_google_service, require_multiple_services
 from core.file_limits import (
     FileTooLargeError,
@@ -58,6 +62,8 @@ from gdocs.docs_helpers import (
     create_update_paragraph_style_request,
     extract_text_from_elements,
     process_tab_hierarchy,
+    utf16_length,
+    _normalize_body_start_index,
 )
 
 # Import document structure and table utilities
@@ -67,6 +73,8 @@ from gdocs.docs_structure import (
     analyze_document_complexity,
     summarize_paragraph_layout,
     truncate_preview,
+    find_text_ranges,
+    validate_find_text,
     find_heading_section,
     heading_section_document,
 )
@@ -75,6 +83,7 @@ from gdocs.docs_markdown import (
     convert_doc_to_markdown,
     format_comments_inline,
     format_comments_appendix,
+    parse_checklist_states,
     parse_drive_comments,
 )
 from gdocs.docs_markdown_writer import (
@@ -910,10 +919,11 @@ async def modify_doc_text(
                 requests.append(
                     create_insert_text_request(1, text, tab_id, segment_id=segment_id)
                 )
-                adjusted_end = end_index + len(text)
+                text_utf16_len = utf16_length(text)
+                adjusted_end = end_index + text_utf16_len
                 requests.append(
                     create_delete_range_request(
-                        1 + len(text), adjusted_end, tab_id, segment_id=segment_id
+                        1 + text_utf16_len, adjusted_end, tab_id, segment_id=segment_id
                     )
                 )
                 operations.append(
@@ -962,24 +972,9 @@ async def modify_doc_text(
 
     # Handle formatting
     if any(p is not None for p in formatting_params):
-        # Adjust range for formatting based on text operations
-        format_start = start_index
-        format_end = end_index
-
-        if text is not None:
-            if end_index is not None and end_index > start_index:
-                # Text was replaced - format the new text
-                format_end = start_index + len(text)
-            else:
-                # Text was inserted - format the inserted text
-                actual_index = 1 if start_index == 0 else start_index
-                format_start = actual_index
-                format_end = actual_index + len(text)
-
-        # Handle special case for formatting at index 0
-        if format_start == 0 and segment_id is None and tab_id is None:
-            format_start = 1
-        if format_end is not None and format_end <= format_start:
+        format_start = _normalize_body_start_index(start_index, tab_id, segment_id)
+        format_end = end_index if text is None else format_start + utf16_length(text)
+        if format_end <= format_start:
             format_end = format_start + 1
 
         requests.append(
@@ -1201,11 +1196,9 @@ async def insert_doc_elements(
             text = "List item"
 
         # Insert text first, then create list
+        requests.append(create_insert_text_request(index, text + "\n"))
         requests.extend(
-            [
-                create_insert_text_request(index, text + "\n"),
-                create_bullet_list_request(index, index + len(text), list_type),
-            ]
+            create_bullet_list_request(index, index + utf16_length(text), list_type)
         )
         description = f"{list_type.lower()} list"
 
@@ -1624,10 +1617,10 @@ async def batch_update_doc(
                                    page_number_start, use_first_page_header_footer,
                                    flip_page_orientation, content_direction,
                                    column_count, column_spacing,
-                                   column_separator_style
+                                   column_separator_style, tab_id
       create_header_footer
                        - required: section_type ('header'|'footer')
-                         optional: header_footer_type, section_break_index
+                         optional: header_footer_type, section_break_index, tab_id
                          Advanced only. For ordinary header/footer text, use
                          update_doc_headers_footers instead.
       insert_image     - required: image_uri (str)
@@ -1781,6 +1774,7 @@ async def inspect_doc_structure(
     detailed: bool = False,
     tab_id: Optional[str] = None,
     preview_chars: Optional[int] = 100,
+    find_text: Optional[str] = None,
 ) -> str:
     """
     Essential tool for finding safe insertion points and understanding document structure.
@@ -1837,10 +1831,11 @@ async def inspect_doc_structure(
     ranges to format.
 
     SUB-PARAGRAPH FORMATTING:
-    text_preview is truncated to 100 characters by default. To compute the index
-    of a token inside a longer paragraph, pass preview_chars=0 or None for untruncated
-    text, then add the token's UTF-16 offset within that text to the paragraph's
-    start_index (non-BMP characters such as emoji occupy two UTF-16 units).
+    Pass find_text to get text_matches: the start_index and end_index of each
+    occurrence in the inspected tab's body paragraphs and table cells, ready for
+    format_text, update_paragraph_style or delete_text. For delete_text, keep the
+    final newline of a body or table cell and any newline before a table, table of
+    contents or section break.
 
     Args:
         user_google_email: User's Google email address
@@ -1850,13 +1845,20 @@ async def inspect_doc_structure(
         preview_chars: Maximum characters of paragraph, header and footer text
             preview. Pass 0 or None for the full text, needed to locate a token inside a
             paragraph longer than the default 100 characters.
+        find_text: Optional literal text to locate; adds text_matches with an exact
+            count and at most 50 matches.
 
     Returns:
         str: JSON string containing document structure and safe insertion indices
     """
+    find_text = find_text or None
+    find_text_error = validate_find_text(find_text)
+    if find_text_error:
+        return find_text_error
+
     logger.debug(
         f"[inspect_doc_structure] Doc={document_id}, detailed={detailed}, "
-        f"tab_id={tab_id}, preview_chars={preview_chars}"
+        f"tab_id={tab_id}, preview_chars={preview_chars}, find_text={find_text!r}"
     )
 
     # Get the document. The field mask keeps this summary call from paying to
@@ -2013,6 +2015,9 @@ async def inspect_doc_structure(
                         "end_index": table["end_index"],
                     }
                 )
+
+    if find_text is not None:
+        result["text_matches"] = find_text_ranges(analysis_doc, find_text)
 
     if structure["headers"]:
         result["headers"] = _build_segment_inspection_entries(
@@ -2825,6 +2830,24 @@ async def update_paragraph_style(
     return f"Applied paragraph formatting ({', '.join(summary_parts)}) to range {start_index}-{end_index} in document {document_id}. Link: {link}"
 
 
+async def _download_checklist_export(request: Any, document_id: str) -> bytes | None:
+    # A timed-out worker must never share its connection with Drive comments.
+    try:
+        with closing(
+            google_auth_httplib2.AuthorizedHttp(
+                request.http.credentials,
+                http=httplib2.Http(timeout=get_google_api_timeout()),
+            )
+        ) as transport:
+            request.http = transport
+            return await download_media_bytes(request, file_id=document_id)
+    except Exception as exc:
+        logger.warning(
+            "Markdown export failed (%s), using strikethrough", type(exc).__name__
+        )
+        return None
+
+
 @server.tool(
     title="Get Doc as Markdown",
     annotations=ToolAnnotations(
@@ -2960,6 +2983,27 @@ async def get_doc_as_markdown(
         doc = {**doc, "tabs": [{k: v for k, v in tab.items() if k != "childTabs"}]}
 
     markdown = convert_doc_to_markdown(doc, include_colors=include_colors)
+    # Only the Drive markdown export knows which native checkboxes are ticked.
+    if re.search(r"^\s*- \[[ x]\] ", markdown, re.MULTILINE):
+        try:
+            request = drive_service.files().export_media(
+                fileId=document_id, mimeType="text/markdown"
+            )
+            # Let the worker close its transport after the last read, even on timeout.
+            exported = await asyncio.wait_for(
+                asyncio.shield(_download_checklist_export(request, document_id)),
+                timeout=30,
+            )
+            if exported is not None:
+                markdown = convert_doc_to_markdown(
+                    doc,
+                    include_colors=include_colors,
+                    checklist_states=parse_checklist_states(exported.decode("utf-8")),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Markdown export failed (%s), using strikethrough", type(exc).__name__
+            )
     if notice:
         markdown = f"*{notice}*\n\n{markdown}"
 

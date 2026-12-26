@@ -233,21 +233,21 @@ class _PlainTextRenderer:
     ) -> str:
         """Preserve text runs and annotate chips, breaks, and anchored objects."""
         parts: list[str] = []
+        run_text = ""
         elements = paragraph.get("elements", [])
         for position, element in enumerate(elements):
             if "textRun" in element:
                 text_run = element.get("textRun", {})
-                content = text_run.get("content", "").replace(
+                run_text += text_run.get("content", "").replace(
                     "\ue907", "[Smart Chip: details unavailable from Docs API]"
                 )
                 link = text_run.get("textStyle", {}).get("link")
                 # Annotate a link split across runs once, after its final run.
-                if link and text_run_link(elements, position + 1) == link:
-                    parts.append(content)
-                else:
+                if not link or text_run_link(elements, position + 1) != link:
                     parts.append(
-                        self._render_linked_text(content, link, current_tab_id)
+                        self._render_linked_text(run_text, link, current_tab_id)
                     )
+                    run_text = ""
             elif "person" in element:
                 parts.append(self._render_person(element.get("person", {})))
             elif "richLink" in element:

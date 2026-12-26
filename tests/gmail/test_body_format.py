@@ -14,6 +14,7 @@ import gmail.gmail_tools as gmail_tools
 from core.attachment_storage import AttachmentStorage
 from core.utils import UserInputError
 from gmail.gmail_helpers import (
+    _append_html_signature,
     _signature_html_to_text,
     _wrap_signature_html,
     html_to_text_preserving_breaks,
@@ -373,22 +374,31 @@ class TestHtmlSignatureSeparator:
         ],
     )
     def test_appended_signature_gets_one_blank_line(self, body, separator):
-        result = gmail_tools._append_signature_to_body(body, "html", self.SIGNATURE)
+        result = _append_html_signature(body, self.SIGNATURE)
 
         assert result == f"{body}{separator}{self.WRAPPED}"
 
     @pytest.mark.parametrize("body", ["Hello", "<div>Hello</div>", "<p>Hello</p>"])
     def test_plain_alternative_keeps_blank_line_before_signature(self, body):
-        result = gmail_tools._append_signature_to_body(body, "html", self.SIGNATURE)
+        result = _append_html_signature(body, self.SIGNATURE)
 
         assert html_to_text_preserving_breaks(result) == "Hello\n\nJane"
 
     def test_quoted_reply_signature_follows_block_body(self):
-        result = gmail_tools._build_quoted_reply_body(
-            "<p>Thanks</p>", "html", self.SIGNATURE, {"html_body": "<p>Hi</p>"}
+        raw, *_ = _prepare_gmail_message(
+            subject="Re: Hi",
+            body="<p>Thanks</p>",
+            body_format="html",
+            signature_html=self.SIGNATURE,
+            quote_target={"html_body": "<p>Hi</p>"},
         )
+        message = message_from_bytes(base64.urlsafe_b64decode(raw), policy=SMTP)
+        result = message.get_body(preferencelist=("html",)).get_content()
 
-        assert result.startswith(f"<p>Thanks</p>{self.WRAPPED}")
+        assert result.startswith(
+            f'<p>Thanks</p>{self.WRAPPED}<br><br><div class="gmail_quote">'
+        )
+        assert "<p>Hi</p>" in result
 
 
 class TestHtmlPlainTextAlternative:

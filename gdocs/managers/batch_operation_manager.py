@@ -80,6 +80,14 @@ def _find_document_tab(tabs: list, target_tab_id: str) -> dict | None:
     return None
 
 
+def _target_document_tab(doc: dict[str, Any], tab_id: str | None) -> dict | None:
+    """documentTab for tab_id, else the first tab, else a doc without tabs."""
+    tabs = doc.get("tabs", [])
+    if tab_id:
+        return _find_document_tab(tabs, tab_id)
+    return _first_document_tab(tabs) if tabs else doc
+
+
 class BatchOperationManager:
     """
     High-level manager for Google Docs batch operations.
@@ -339,13 +347,7 @@ class BatchOperationManager:
         doc: dict[str, Any], tab_id: str | None, segment_id: str | None = None
     ) -> dict[str, Any] | None:
         """Select one tab and its body, header, footer or footnote coordinate space."""
-        tabs = doc.get("tabs", [])
-        if tab_id:
-            tab = _find_document_tab(tabs, tab_id)
-        elif tabs:
-            tab = _first_document_tab(tabs)
-        else:
-            tab = doc
+        tab = _target_document_tab(doc, tab_id)
         if tab is None:
             return None
         if not segment_id:
@@ -441,7 +443,9 @@ class BatchOperationManager:
             return None
 
         doc = await asyncio.to_thread(
-            self.service.documents().get(documentId=document_id).execute
+            self.service.documents()
+            .get(documentId=document_id, includeTabsContent=True)
+            .execute
         )
 
         style_field_map = {
@@ -457,19 +461,22 @@ class BatchOperationManager:
             },
         }
 
-        section_breaks: dict[int, dict[str, Any]] = {}
-        for element in doc.get("body", {}).get("content", []):
-            if "sectionBreak" in element:
-                section_breaks[element.get("startIndex", 0)] = element["sectionBreak"]
-
         for op in create_ops:
+            tab = _target_document_tab(doc, op.get("tab_id"))
+            if tab is None:
+                return f"Tab '{op.get('tab_id')}' not found in document {document_id}."
+            section_breaks: dict[int, dict[str, Any]] = {
+                element.get("startIndex", 0): element["sectionBreak"]
+                for element in tab.get("body", {}).get("content", [])
+                if "sectionBreak" in element
+            }
             section_type = op["section_type"]
             header_footer_type = op.get("header_footer_type", "DEFAULT")
             style_field = style_field_map[section_type][header_footer_type]
             section_break_index = op.get("section_break_index")
 
             if section_break_index is None:
-                if doc.get("documentStyle", {}).get(style_field):
+                if tab.get("documentStyle", {}).get(style_field):
                     return (
                         "Batch operation failed: the requested header/footer already exists. "
                         "For normal header or footer text, use update_doc_headers_footers "
@@ -962,6 +969,7 @@ class BatchOperationManager:
             request = create_update_section_style_request(
                 op["start_index"],
                 op["end_index"],
+                tab_id=tab_id,
                 margin_top=op.get("margin_top"),
                 margin_bottom=op.get("margin_bottom"),
                 margin_left=op.get("margin_left"),
@@ -985,6 +993,7 @@ class BatchOperationManager:
                 op["section_type"],
                 op.get("header_footer_type", "DEFAULT"),
                 op.get("section_break_index"),
+                tab_id,
             )
             description = f"create {op['section_type']} ({op.get('header_footer_type', 'DEFAULT')})"
 

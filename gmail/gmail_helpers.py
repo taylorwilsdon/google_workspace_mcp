@@ -20,16 +20,17 @@ from datetime import datetime, timezone
 from email import message_from_bytes
 from email.errors import (
     CloseBoundaryNotFoundDefect,
+    MessageError,
     MissingHeaderBodySeparatorDefect,
     MultipartInvariantViolationDefect,
     StartBoundaryNotFoundDefect,
 )
-from email.header import Header
+from email.header import Header, decode_header, make_header
 from email.message import Message
 from email.parser import BytesParser
 from email.policy import SMTP
 from email.policy import default as default_email_policy
-from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from email.utils import formataddr, getaddresses, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
 from threading import Lock
 from time import monotonic
@@ -40,12 +41,17 @@ import httplib2
 from fastmcp.exceptions import ToolError as ToolExecutionError
 from googleapiclient.errors import HttpError
 
+from core.config import get_gmail_timezone
 from core.file_limits import (
     FileTooLargeError,
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
-from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
+from core.utils import (
+    GOOGLE_API_WRITE_RETRIES,
+    UserInputError,
+    is_rate_limit_or_quota_error,
+)
 from gmail.gmail_web_mime import (
     TextDirection,
     assemble_alternative,
@@ -62,12 +68,15 @@ from gmail.gmail_web_mime import (
     format_gmail_date,
     gmail_boundary,
     new_message_html,
+    parse_address_list,
     plain_body_to_html,
 )
 
 logger = logging.getLogger(__name__)
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
+DEFAULT_BINARY_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_BINARY_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_ENTRIES = 128
@@ -418,6 +427,43 @@ async def read_gmail_message_page(
         "body_sha256": digest,
         "scope": "Decoded outer message body, excluding attachments and attached messages.",
     }
+
+
+def format_binary_range(
+    content: bytes, offset: Optional[int], length: Optional[int]
+) -> Dict[str, Any]:
+    """Return one base64 byte range of content with a whole-content sha256."""
+    start = offset or 0
+    total = len(content)
+    if start > total:
+        raise UserInputError(f"offset exceeds total_size ({total} bytes).")
+    chunk = content[start : start + (length or DEFAULT_BINARY_CHUNK_BYTES)]
+    end = start + len(chunk)
+    return {
+        "content_base64": base64.b64encode(chunk).decode("ascii"),
+        "total_size": total,
+        "offset": start,
+        "length": len(chunk),
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "next_offset": end if end < total else None,
+        "complete": end == total,
+    }
+
+
+def attachment_binary_range(
+    encoded: str, offset: Optional[int], length: Optional[int]
+) -> Dict[str, Any]:
+    """Decode Gmail's URL-safe attachment data and return one byte range of it."""
+    try:
+        content = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+    except (binascii.Error, ValueError) as exc:
+        raise UserInputError(
+            "Invalid base64 attachment data returned by Gmail."
+        ) from exc
+    ensure_within_file_size_limit(len(content), kind="attachment")
+    return format_binary_range(content, offset, length)
 
 
 def _validate_label_color(field: str, value: str) -> str:
@@ -795,7 +841,9 @@ def _derive_reply_all_recipients(
 
     To = whoever sent it (Reply-To when set, else From). Cc = every other
     participant, minus `exclude` and minus anyone already in To. Caller-supplied
-    values win, mirroring _derive_reply_headers.
+    values win, mirroring _derive_reply_headers. Derived entries keep the display
+    name from the original header (`Name <addr>`); when an address repeats, the
+    first occurrence's name wins.
 
     `exclude` applies to To as well as Cc, so replying to a message the account
     sent itself derives no recipient rather than addressing the account; the
@@ -811,8 +859,8 @@ def _derive_reply_all_recipients(
     derived_to = to
     if not derived_to:
         derived_to = ", ".join(
-            addr
-            for _name, addr in getaddresses([sender])
+            _format_recipient(name, addr)
+            for name, addr in _parse_original_recipients(sender, excluded)
             if addr and addr.lower() not in excluded
         )
 
@@ -824,15 +872,66 @@ def _derive_reply_all_recipients(
         # The sender leads the Cc candidates so an explicit `to` that redirects the
         # reply still keeps the person being replied to on it. When To was derived
         # from the sender they are already in `seen`, so this is a no-op there.
-        for _name, addr in getaddresses(
-            [sender, target.get("to", ""), target.get("cc", "")]
-        ):
-            if addr and addr.lower() not in seen:
-                seen.add(addr.lower())
-                others.append(addr)
+        for header in (sender, target.get("to", ""), target.get("cc", "")):
+            for name, addr in _parse_original_recipients(header, seen):
+                if addr and addr.lower() not in seen:
+                    seen.add(addr.lower())
+                    others.append(_format_recipient(name, addr))
         derived_cc = ", ".join(others) or None
 
     return derived_to or None, derived_cc
+
+
+def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, str]]:
+    """Return the ``(name, addr)`` pairs of one header of the original message.
+
+    One malformed entry makes ``getaddresses`` return no address for the whole list,
+    or an empty one in its place, so raise ``UserInputError`` instead of leaving people
+    off the reply. A list whose other addresses are all `known`, already on the reply
+    or excluded from it, is no error.
+    """
+    # A trailing comma alone is enough for getaddresses to give up.
+    recipients = getaddresses([header.strip(", \t\r\n")])
+    read = {addr.lower() for _name, addr in recipients}
+    # An "@" in a display name that was read comes back with it: nobody is lost there.
+    returned = sum(f"{name}{addr}".count("@") for name, addr in recipients)
+    if "" in read and header.count("@") > returned:
+        # Quoted names, group names and comments address nobody. Mask the
+        # parens inside quoted strings so comment removal cannot span two of them.
+        quoted = r'"(?:[^"\\]|\\.)*"'
+        masked = re.sub(
+            quoted,
+            lambda m: m.group(0).replace("(", "\x00").replace(")", "\x01"),
+            header,
+        )
+        entries = re.sub(quoted + r"(?=\s*[<:])|\([^()]*\)", " ", masked)
+        for part in re.split(r'[\s<>()\[\],;:"]+', entries):
+            if "@" in part and part.strip("'").lower() not in known | read:
+                raise UserInputError(
+                    "Could not read the recipients of the original message. "
+                    "Pass 'to' and 'cc' explicitly without 'reply_all'."
+                )
+    return recipients
+
+
+def _format_recipient(name: str, addr: str) -> str:
+    """Return ``Name <addr>``, or the bare address when the send path would reject the name."""
+    if not addr.isascii():
+        return addr
+    try:
+        decoded = str(make_header(decode_header(name)))
+        name = " ".join(decoded.replace("\0", "").split())
+        if name.isascii():
+            recipient = formataddr((name, addr))
+        else:
+            # formataddr would emit one unfolded RFC 2047 word; the send path encodes and folds.
+            escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+            recipient = f'"{escaped}" <{addr}>'
+        format_address_list(recipient)
+        survives = parse_address_list(recipient) == [(None, [(name, addr)])]
+    except (MessageError, LookupError, ValueError):
+        return addr
+    return recipient if survives else addr
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:
@@ -1408,17 +1507,30 @@ def _resolve_direction(direction: TextDirection, text: str) -> str:
 
 
 def _derive_web_bodies(
-    body: str, body_format: Literal["plain", "html"], direction: TextDirection
+    body: str,
+    body_format: Literal["plain", "html"],
+    direction: TextDirection,
+    signature_html: str = "",
+    plain_quote: str = "",
 ) -> tuple[str, str]:
     """Derive the (text/plain, text/html) parts of a Gmail-web compose.
 
-    Plain text becomes Gmail's typed ``<div>`` structure inside the direction
+    Plain text becomes Gmail's typed structure inside the direction
     container; HTML is wrapped in that container unless it already starts with
-    one, and its plain part keeps block breaks.
+    one, and its plain part keeps block breaks. The signature carries Gmail's
+    marker in the HTML part. ``plain_quote`` is quoted text following a plain body.
     """
     if body_format == "plain":
-        html_part = plain_body_to_html(body)
-        return body, new_message_html(html_part, _resolve_direction(direction, body))
+        plain_part, html_part = _append_plain_signature(
+            body, plain_body_to_html(body), signature_html
+        )
+        if plain_quote:
+            plain_part = f"{plain_part}\n\n{plain_quote}"
+            quote_html = plain_body_to_html(plain_quote, verbatim=True)
+            html_part = f"{html_part}<div><br></div>{quote_html}"
+        resolved = _resolve_direction(direction, plain_part)
+        return plain_part, new_message_html(html_part, resolved)
+    body = _append_html_signature(body, signature_html)
     plain_part = html_to_text_preserving_breaks(body).strip()
     if _LEADING_DIR_DIV_RE.match(body) is None:
         resolved = _resolve_direction(direction, plain_part)
@@ -1430,14 +1542,25 @@ def _derive_web_bodies(
 
 
 def _parse_message_date(value: str) -> Optional[datetime]:
-    """Parse a Date header in the sender's own offset, or return None.
+    """Parse a Date header for display, or return None.
 
-    Gmail shows the sender's wall-clock time, not UTC.
+    Like Gmail web, the time is shown in the reader's zone, ``get_gmail_timezone()``;
+    unset, or when converting leaves datetime's range, the sender's offset is kept.
     """
     try:
-        return parsedate_to_datetime(value)
+        parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return None
+    display_tz = get_gmail_timezone()
+    if display_tz is None:
+        return parsed
+    if parsed.tzinfo is None:
+        # RFC 5322 "-0000" parses naive and means UTC.
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone(display_tz)
+    except OverflowError:
+        return parsed
 
 
 def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
@@ -1445,7 +1568,7 @@ def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
     if not plain and html_body:
         plain = html_to_text_preserving_breaks(html_body).strip()
     if not html_body and plain:
-        html_body = plain_body_to_html(plain)
+        html_body = plain_body_to_html(plain, verbatim=True)
     return plain, html_body
 
 
@@ -1695,14 +1818,17 @@ def _build_web_compose_raw(
     reply_target: Optional[Mapping[str, Any]],
     priority: MessagePriority,
     prefix_reply_subject: bool = True,
+    signature_html: str = "",
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
 
-    Both body parts are derived from ``body``; when ``reply_target`` (the
-    parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them.
+    Both body parts are derived from ``body`` and ``signature_html``; when
+    ``reply_target`` (the parent from the thread reply context) is given,
+    Gmail's reply trail is appended to them.
     """
-    plain_part, html_part = _derive_web_bodies(body, body_format, direction)
+    plain_part, html_part = _derive_web_bodies(
+        body, body_format, direction, signature_html
+    )
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
             plain_part, html_part, reply_target
@@ -1780,6 +1906,32 @@ def _wrap_signature_html(signature_html: str) -> str:
         '<div data-smartmail="gmail_signature">'
         f'<div dir="ltr">{signature_html}</div></div>'
     )
+
+
+def _append_html_signature(body: str, signature_html: str) -> str:
+    """Append signature HTML to an HTML body, inside Gmail's signature marker."""
+    if not signature_html.strip():
+        return body
+    separator = _html_signature_separator(body)
+    return f"{body}{separator}{_wrap_signature_html(signature_html)}"
+
+
+def _append_plain_signature(
+    plain_part: str, html_part: str, signature_html: str
+) -> tuple[str, str]:
+    """Append a signature to a plain body and its HTML conversion.
+
+    A signature with no text, such as an image, leaves the text part unchanged.
+    """
+    if not signature_html.strip():
+        return plain_part, html_part
+    has_body = bool(plain_part.strip())
+    signature_text = _signature_html_to_text(signature_html).strip()
+    if signature_text:
+        separator = "\n\n" if has_body else ""
+        plain_part = f"{plain_part}{separator}{signature_text}"
+    separator = "<div><br></div>" if has_body else ""
+    return plain_part, f"{html_part}{separator}{_wrap_signature_html(signature_html)}"
 
 
 async def _get_send_as_entries(service) -> List[Dict[str, Any]]:
@@ -2437,3 +2589,93 @@ async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
         if _http_error_status(exc) == 404:
             raise _draft_not_found(draft_id) from exc
         raise
+
+
+_THREAD_SEARCH_HEADERS = ["Subject", "From", "Date"]
+_UNDELIVERED_LABELS = frozenset({"DRAFT", "TRASH", "SPAM"})
+
+
+def _thread_summary_lines(messages: List[Dict[str, Any]]) -> List[str]:
+    """Summarise a thread from its sent and received messages."""
+    delivered = [
+        msg
+        for msg in messages
+        if not _UNDELIVERED_LABELS.intersection(msg.get("labelIds") or ())
+    ] or messages
+    first = _extract_headers(delivered[0].get("payload") or {}, _THREAD_SEARCH_HEADERS)
+    last = _extract_headers(delivered[-1].get("payload") or {}, _THREAD_SEARCH_HEADERS)
+    labels = sorted({label for msg in messages for label in msg.get("labelIds") or ()})
+    lines = [
+        f"     Messages: {len(delivered)}",
+        f"     Subject: {first.get('Subject', '(no subject)')}",
+        f"     Last From: {last.get('From', 'unknown')}",
+        f"     Last Date: {last.get('Date', 'unknown')}",
+        f"     Last Message ID: {delivered[-1].get('id')}",
+    ]
+    if labels:
+        lines.append(f"     Labels: {', '.join(labels)}")
+    return lines
+
+
+async def search_gmail_threads_page(
+    service: Any,
+    query: str,
+    page_size: int,
+    page_token: Optional[str],
+    include_headers: bool,
+    user_google_email: Optional[str],
+) -> str:
+    """Search Gmail conversations (users.threads.list) and format one page."""
+    params: Dict[str, Any] = {"userId": "me", "q": query, "maxResults": page_size}
+    if page_token:
+        params["pageToken"] = page_token
+    response = (
+        await asyncio.to_thread(service.users().threads().list(**params).execute) or {}
+    )
+    threads = response.get("threads") or []
+    next_page_token = response.get("nextPageToken")
+    if not threads:
+        lines = [f"No threads found for query: '{query}'"]
+        if next_page_token:
+            lines.append(f"Next page token: {next_page_token}")
+        return "\n".join(lines)
+
+    lines = [f"Found {len(threads)} threads matching '{query}':", "", "THREADS:"]
+    throttled = False
+    for index, thread in enumerate(threads, 1):
+        thread_id = thread["id"]
+        lines.append(f"  {index}. Thread ID: {thread_id}")
+        if include_headers:
+            messages: List[Dict[str, Any]] = []
+            if not throttled:
+                _, detail, error = await _fetch_with_retry(
+                    lambda: (
+                        service.users()
+                        .threads()
+                        .get(
+                            userId="me",
+                            id=thread_id,
+                            format="metadata",
+                            metadataHeaders=_THREAD_SEARCH_HEADERS,
+                        )
+                    ),
+                    thread_id,
+                    "thread",
+                    "search_gmail_messages",
+                )
+                messages = (detail or {}).get("messages") or []
+                throttled = isinstance(
+                    error, HttpError
+                ) and is_rate_limit_or_quota_error(error)
+            if messages:
+                lines.extend(_thread_summary_lines(messages))
+            else:
+                lines.append("     Headers: unavailable (metadata fetch failed)")
+        if snippet := _clean_gmail_snippet(thread.get("snippet")):
+            lines.append(f"     Snippet: {snippet}")
+        url = _generate_gmail_web_url(thread_id, user_google_email=user_google_email)
+        lines.append(f"     Thread Link: {url}")
+        lines.append("")
+    if next_page_token:
+        lines.append(f"Next page token: {next_page_token}")
+    return "\n".join(lines).rstrip()

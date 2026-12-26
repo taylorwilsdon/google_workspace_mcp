@@ -10,6 +10,7 @@ import asyncio
 import base64
 import binascii
 import datetime
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional
@@ -28,6 +29,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PERSON_FIELDS = "names,nicknames,emailAddresses,phoneNumbers,organizations"
 OTHER_CONTACT_FIELDS = "names,emailAddresses,phoneNumbers"
+
+# Every person field the People API returns, for raw reads.
+ALL_PERSON_FIELDS = (
+    "addresses,ageRanges,biographies,birthdays,calendarUrls,clientData,"
+    "coverPhotos,emailAddresses,events,externalIds,genders,imClients,interests,"
+    "locales,locations,memberships,metadata,miscKeywords,names,nicknames,"
+    "occupations,organizations,phoneNumbers,photos,relations,sipAddresses,"
+    "skills,urls,userDefined"
+)
+
+# The person fields createContact and updateContact accept (updatePersonFields).
+WRITABLE_PERSON_FIELDS = frozenset(
+    (
+        "addresses,biographies,birthdays,calendarUrls,clientData,emailAddresses,"
+        "events,externalIds,genders,imClients,interests,locales,locations,"
+        "miscKeywords,names,nicknames,occupations,organizations,phoneNumbers,"
+        "relations,sipAddresses,urls,userDefined"
+    ).split(",")
+)
+
+_PERSON_IDENTITY_FIELDS = frozenset(("resourceName", "etag", "metadata"))
 
 
 def _resource_name(value: str, collection: str, label: str) -> str:
@@ -155,6 +177,45 @@ def _search_request(service: Any, source: str, **params: Any) -> Any:
     return service.people().searchContacts(**params)
 
 
+def _raw_person_fields(person: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Validate a raw People API person given for a write; return its fields."""
+    if person is None:
+        return {}
+    if not isinstance(person, dict):
+        raise UserInputError("person must be an object of People API person fields.")
+    fields = {k: v for k, v in person.items() if k not in _PERSON_IDENTITY_FIELDS}
+    unknown = sorted(set(fields) - WRITABLE_PERSON_FIELDS)
+    if unknown:
+        raise UserInputError(
+            f"person fields that cannot be written: {', '.join(unknown)}. "
+            f"Writable fields: {', '.join(sorted(WRITABLE_PERSON_FIELDS))}."
+        )
+    for key, value in fields.items():
+        if not isinstance(value, list):
+            raise UserInputError(
+                f"person.{key} must be a list, as the People API stores it."
+            )
+    return fields
+
+
+def _combine_person_body(
+    body: Dict[str, Any], raw_fields: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Add raw person fields to a body built from the named parameters."""
+    overlap = sorted(set(body) & set(raw_fields))
+    if overlap:
+        raise UserInputError(
+            f"{', '.join(overlap)} given both in person and through named "
+            "parameters; set each field one way."
+        )
+    return {**body, **raw_fields}
+
+
+def _format_raw(data: Dict[str, Any]) -> str:
+    """Render People API data as JSON, keeping non-Latin text readable."""
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
 async def _list_contacts(
     service: Any,
     user_google_email: str,
@@ -212,6 +273,43 @@ async def _list_contacts(
     if result.get("nextSyncToken"):
         response += f"Next sync token: {result['nextSyncToken']}"
     return response
+
+
+_PEOPLE_BATCH_SIZE = 200  # people.getBatchGet limit
+
+
+async def _member_labels(service: Any, resource_names: List[str]) -> Dict[str, str]:
+    """Map member resource names to "Name <email>" or whichever of the two exists; a failed read keeps the labels read so far."""
+    labels: Dict[str, str] = {}
+    for start in range(0, len(resource_names), _PEOPLE_BATCH_SIZE):
+        try:
+            result = await asyncio.to_thread(
+                service.people()
+                .getBatchGet(
+                    resourceNames=resource_names[start : start + _PEOPLE_BATCH_SIZE],
+                    personFields="names,emailAddresses",
+                )
+                .execute
+            )
+        except Exception as e:
+            reason = (
+                f"HTTP {e.resp.status}"
+                if isinstance(e, HttpError)
+                else type(e).__name__
+            )
+            logger.warning(f"Could not read contact group member names: {reason}")
+            break
+        for resp in result.get("responses", []):
+            person = resp.get("person") or {}
+            names = person.get("names") or [{}]
+            emails = person.get("emailAddresses") or [{}]
+            # Collapse newlines so a name can't add lines to the member list.
+            name = " ".join(names[0].get("displayName", "").split())
+            email = " ".join(emails[0].get("value", "").split())
+            labels[resp.get("requestedResourceName", "")] = (
+                f"{name} <{email}>" if name and email else name or email
+            )
+    return labels
 
 
 # Name fields the People API derives from the structured parts. Sending them

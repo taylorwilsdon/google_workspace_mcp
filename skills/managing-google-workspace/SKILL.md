@@ -82,15 +82,17 @@ For server options, transport, auth modes, tool filtering, and deployment: [refe
 | Task | Tool |
 |------|------|
 | Search/find emails | `search_gmail_messages` |
-| Read one email, or page a long body | `get_gmail_message_content` (`page_offset`, `page_size`, `expected_sha256`) |
+| Search conversations (one result per thread) | `search_gmail_messages` (`group_by_thread`) |
+| Read one email, page a long body, or read raw .eml byte ranges | `get_gmail_message_content` (`page_offset`, `page_size`, `expected_sha256`, `return_base64`, `offset`, `length`) |
 | Read multiple emails | `get_gmail_messages_content_batch` |
 | Read a thread | `get_gmail_thread_content` |
+| List a thread's message IDs and headers | `get_gmail_thread_content` (`format="metadata"`) |
 | Read multiple threads | `get_gmail_threads_content_batch` |
 | Send email (new or reply) | `send_gmail_message` |
 | Send a reviewed draft as-is | `send_gmail_message` (`draft_id`) |
 | Create draft | `draft_gmail_message` |
 | Revise, delete, or list drafts | `draft_gmail_message` (`action`) |
-| Download attachment | `get_gmail_attachment_content` |
+| Download attachment, or read inline byte ranges | `get_gmail_attachment_content` (`return_base64`, `offset`, `length`) |
 | Add/remove labels (one) | `modify_gmail_message_labels` |
 | Add/remove labels (batch) | `batch_modify_gmail_message_labels` |
 | Manage labels | `manage_gmail_label` |
@@ -171,6 +173,7 @@ For parameters: [references/docs.md](references/docs.md)
 |------|------|
 | Read cell values | `read_sheet_values` |
 | Write/append/clear values | `modify_sheet_values` |
+| Append rows below existing data | `modify_sheet_values` (`append`) |
 | Insert smart chips | `modify_sheet_values` (`chips`) |
 | Copy/paste a range with formulas and formatting | `modify_sheet_values` (`source_range`) |
 | Load rows from a local CSV/TSV file into an existing sheet | `modify_sheet_values` (`file_path`) |
@@ -253,9 +256,12 @@ For parameters: [references/contacts.md](references/contacts.md)
 | List spaces | `list_spaces` (`page_token`) |
 | List a space's members | `list_spaces` (`space_id`) |
 | Get messages | `get_messages` |
+| Read a message's cards or buttons | `get_messages` (`message_id`) |
 | Search messages | `search_messages` |
 | Send message | `send_message` |
 | Edit a message already sent | `send_message` (`message_name`) |
+| Create a space and post to it | `send_message` (`create_space_name`, `member_emails`) |
+| Pin a message | `send_message` (`pin=true`) |
 | React to message | `create_reaction` |
 | Download attachment | `download_chat_attachment` |
 

@@ -10,12 +10,16 @@ from collections.abc import Iterator
 from typing import Any, Optional
 
 from core.utils import UserInputError
+from gdocs.docs_anchors import iter_paragraphs
+from gdocs.docs_helpers import utf16_length
 
 logger = logging.getLogger(__name__)
 
 # Limit returned ranges; the count remains exact.
 EMPTY_PARAGRAPH_RANGE_LIMIT = 100
 HEADING_LIST_LIMIT = 50
+TEXT_MATCH_LIMIT = 50
+TEXT_MATCH_CONTEXT_CHARS = 40
 
 
 def truncate_preview(text: str, preview_chars: Optional[int]) -> str:
@@ -224,6 +228,44 @@ def _parse_segment(
         "text_preview": truncate_preview("".join(text_parts), preview_chars),
         "element_count": len(content),
     }
+
+
+def validate_find_text(find_text: Optional[str]) -> Optional[str]:
+    """Return an error message when find_text is given but blank, else None."""
+    if find_text is not None and not find_text.strip():
+        return "Error: find_text must not be empty."
+    return None
+
+
+def find_text_ranges(
+    doc_data: dict[str, Any],
+    needle: str,
+    limit: int = TEXT_MATCH_LIMIT,
+    context_chars: int = TEXT_MATCH_CONTEXT_CHARS,
+) -> dict[str, Any]:
+    """Locate needle per paragraph in the body and its table cells."""
+    matches: list[dict[str, Any]] = []
+    count = 0
+    for paragraph_start, _end, text, _style in iter_paragraphs(
+        doc_data.get("body", {}), include_tables=True
+    ):
+        offset = text.find(needle)
+        while offset != -1:
+            count += 1
+            if len(matches) < limit:
+                start = paragraph_start + utf16_length(text[:offset])
+                context_end = offset + len(needle) + context_chars
+                matches.append(
+                    {
+                        "start_index": start,
+                        "end_index": start + utf16_length(needle),
+                        "context": text[
+                            max(offset - context_chars, 0) : context_end
+                        ].rstrip("\n"),
+                    }
+                )
+            offset = text.find(needle, offset + 1)
+    return {"count": count, "matches": matches, "truncated": count > len(matches)}
 
 
 def find_tables(doc_data: dict[str, Any]) -> list[dict[str, Any]]:

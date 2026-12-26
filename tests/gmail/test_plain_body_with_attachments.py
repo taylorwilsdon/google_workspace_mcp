@@ -14,7 +14,11 @@ from gmail.gmail_tools import (
     draft_gmail_message,
     send_gmail_message,
 )
-from tests.gmail.test_draft_gmail_message import _mock_gmail_service, _unwrap
+from tests.gmail.test_draft_gmail_message import (
+    _mock_gmail_service,
+    _thread_message,
+    _unwrap,
+)
 
 LONG_LINE = (
     "Thanks for your message. I am happy to move forward and I attach the "
@@ -108,3 +112,58 @@ async def test_send_and_draft_pass_direction_to_attachment_path(as_draft: bool) 
         raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
     html = _parse(raw).get_body(preferencelist=("html",)).get_content()
     assert html.startswith('<div dir="rtl">')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_draft", [False, True])
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_signature_is_marked_in_html_part(as_draft: bool, quoted: bool) -> None:
+    """Plain bodies with attachments keep the marked signature above any quote."""
+    service = _mock_gmail_service()
+    users = service.users.return_value
+    users.settings().sendAs().list().execute.return_value = {
+        "sendAs": [
+            {
+                "sendAsEmail": "user@example.com",
+                "isPrimary": True,
+                "signature": "<b>Alex</b>",
+            }
+        ]
+    }
+    reply_fields = {}
+    if quoted:
+        users.threads().get().execute.return_value = {
+            "messages": [
+                _thread_message("<parent@example.com>", date="unknown", text="Original")
+            ]
+        }
+        reply_fields = {"thread_id": "thread123", "quote_original": True}
+
+    await _unwrap(draft_gmail_message if as_draft else send_gmail_message)(
+        service=service,
+        user_google_email="user@example.com",
+        to="jane@example.com",
+        subject="Agreement",
+        body="Hi Jane",
+        attachments=[ATTACHMENT],
+        **reply_fields,
+    )
+
+    if as_draft:
+        raw = users.drafts().create.call_args.kwargs["body"]["message"]["raw"]
+    else:
+        raw = users.messages().send.call_args.kwargs["body"]["raw"]
+    message = _parse(raw)
+    plain = message.get_body(preferencelist=("plain",)).get_content()
+    markup = message.get_body(preferencelist=("html",)).get_content()
+    signed = (
+        '<div dir="ltr"><div>Hi Jane</div><div><br></div>'
+        '<div data-smartmail="gmail_signature"><div dir="ltr"><b>Alex</b></div></div>'
+    )
+    assert plain.replace("\r\n", "\n").startswith("Hi Jane\n\nAlex\n")
+    assert markup.count("gmail_signature") == 1
+    if quoted:
+        assert markup.startswith(f"{signed}<div><br></div><div>")
+        assert "> Original" in plain and "<div>&gt; Original</div>" in markup
+    else:
+        assert markup.rstrip() == f"{signed}</div>"

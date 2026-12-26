@@ -8,7 +8,7 @@ import datetime
 import logging
 import asyncio
 import uuid
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Literal, Optional, Dict, Any, Union
 
 import pytz
 from googleapiclient.errors import HttpError
@@ -17,6 +17,7 @@ from auth.service_decorator import require_google_service
 from core.recipient_allowlist import allowlist_active, enforce_event_attendees
 from core.utils import handle_http_errors, StringList, StringOrDictList, UserInputError
 from gcalendar.calendar_helpers import (
+    _apply_event_list_order_and_types,
     _apply_transparency_if_valid,
     _apply_visibility_if_valid,
     _build_attachment_entries,
@@ -39,6 +40,7 @@ from gcalendar.calendar_helpers import (
     _status_event_time_entry,
     _validate_auto_decline_mode,
     _validate_chat_status,
+    resolve_send_updates,
 )
 
 from mcp.types import ToolAnnotations
@@ -140,6 +142,8 @@ async def get_events(
     include_attachments: bool = False,
     single_events: bool = True,
     page_token: Optional[str] = None,
+    event_types: Optional[StringList] = None,
+    order_by: Optional[Literal["startTime", "updated"]] = None,
 ) -> str:
     """
     Retrieves events from a specified Google Calendar. Can retrieve a single event by ID or multiple events within a time range.
@@ -156,6 +160,8 @@ async def get_events(
         query (Optional[str]): A keyword to search for within event fields (summary, description, location). Ignored if event_id is provided.
         detailed (bool): Whether to return detailed event information including description, location, colour (colorId), attendees, and attendee details (response status, organizer, optional flags). Recurring instances also report the parent series ID needed to edit the whole series; recurring masters report their raw RFC5545 recurrence rules; and events that are not ordinary confirmed meetings report their event type (outOfOffice, workingLocation, focusTime) and status. Custom reminders in prose ('popup 10 min before', or 'none' when there are no overrides), non-default visibility and transparency are reported too; events using the calendar's default reminders omit the Reminders line. Defaults to False.
         include_attachments (bool): Whether to include attachment information in detailed event output. When True, shows attachment details (fileId, fileUrl, mimeType, title) for events that have attachments. Only applies when detailed=True. Set this to True when you need to view or access files that have been attached to calendar events, such as meeting documents, presentations, or other shared files. Defaults to False.
+        event_types (Optional[List[str]]): Only return events of these types: 'default', 'birthday', 'focusTime', 'fromGmail', 'outOfOffice', 'workingLocation'. Omit for every type. Ignored if event_id is provided.
+        order_by (Optional[str]): 'startTime' (the default when single_events=True; requires single_events=True) or 'updated' (last modification time, ascending). Ignored if event_id is provided.
         single_events (bool): Whether to expand recurring series into individual instances. Defaults to True for backwards compatibility. Set to False with detailed=True to retrieve recurring master events and their exact RFC5545 recurrence rules instead of inferring cadence from expanded instances.
 
     Returns:
@@ -230,11 +236,9 @@ async def get_events(
         if effective_time_min:
             request_params["timeMin"] = effective_time_min
 
-        # The Calendar API only permits start-time ordering when recurring
-        # series are expanded. Unexpanded results retain the API's stable
-        # default ordering and expose the master event's recurrence array.
-        if single_events:
-            request_params["orderBy"] = "startTime"
+        _apply_event_list_order_and_types(
+            request_params, single_events, order_by, event_types
+        )
 
         if query:
             request_params["q"] = query
@@ -1044,7 +1048,7 @@ async def manage_event(
         guests_can_see_other_guests (Optional[bool]): Whether attendees can see other guests.
         response (Optional[str]): RSVP response — "accepted", "declined", "tentative", or "needsAction" (rsvp action only).
         rsvp_comment (Optional[str]): Optional message to include with the RSVP response (rsvp action only).
-        send_updates (Optional[str]): Notification behavior: "all", "externalOnly", or "none".
+        send_updates (Optional[str]): Notification behavior: "all", "externalOnly", or "none". The server may cap it.
             Defaults to "none" for move and "all" for other actions.
         this_and_following (bool): Update only. With event_id set to a recurring instance ID,
             applies the change to that instance and every later one by ending the original
@@ -1120,7 +1124,7 @@ async def manage_event(
             guests_can_invite_others=guests_can_invite_others,
             guests_can_see_other_guests=guests_can_see_other_guests,
             recurrence=recurrence,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
         )
     elif action_lower == "update":
         if not event_id:
@@ -1151,7 +1155,7 @@ async def manage_event(
             guests_can_invite_others=guests_can_invite_others,
             guests_can_see_other_guests=guests_can_see_other_guests,
             attachments=attachments,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
             this_and_following=this_and_following,
         )
     elif action_lower == "delete":
@@ -1162,7 +1166,7 @@ async def manage_event(
             user_google_email=user_google_email,
             event_id=event_id,
             calendar_id=calendar_id,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
             only_if_no_attendees=only_if_no_attendees,
         )
     elif action_lower == "move":
@@ -1175,7 +1179,7 @@ async def manage_event(
             calendar_id=calendar_id,
             event_id=event_id,
             destination_calendar_id=destination_calendar_id,
-            send_updates=send_updates or "none",
+            send_updates=resolve_send_updates(send_updates, "none"),
         )
     elif action_lower == "rsvp":
         if not event_id:
@@ -1189,7 +1193,7 @@ async def manage_event(
             response=response,
             calendar_id=calendar_id,
             comment=rsvp_comment,
-            send_updates=send_updates or "all",
+            send_updates=resolve_send_updates(send_updates, "all"),
         )
     else:
         raise UserInputError(

@@ -9,8 +9,10 @@ RUN apt-get update \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install uv for faster dependency management
-RUN pip install --no-cache-dir uv
+# Copy standalone uv binary instead of bootstrapping via system pip,
+# and remove unused system pip to avoid retaining vendored CVEs in the base image.
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /usr/local/bin/uv
+RUN python -m pip uninstall -y pip && rm -rf /usr/local/lib/python*/site-packages/pip* /usr/local/bin/pip*
 
 COPY . .
 

@@ -446,6 +446,19 @@
         "default": null,
         "description": "Birthday as 'YYYY-MM-DD', 'MM-DD' (no year), or 'clear'/'' to remove."
       },
+      "person": {
+        "anyOf": [
+          {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Writable People API person fields, in the shape get_contact(raw=True) returns:\nnames (with phonetic parts), events, externalIds, imClients, genders, locations and the rest.\nRead-only fields such as photos are rejected, as is memberships (use manage_contact_group);\nresourceName, etag and metadata are ignored. Each field given replaces that field whole, e.g.\n{\"names\": [{\"givenName\": \"Dana\", \"phoneticGivenName\": \"DAH-na\"}]}; [] clears it. A field can't also\nbe set through a named parameter. When given, the result is the raw person JSON."
+      },
       "phones_mode": {
         "default": "merge",
         "enum": [

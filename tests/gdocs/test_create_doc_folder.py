@@ -24,7 +24,7 @@ def _patch_placement(**mock_kwargs):
     """Stand in for the on-demand Drive move; its mechanics are tested separately."""
     return patch(
         "gdrive.drive_helpers.place_created_file_in_folder",
-        new=AsyncMock(**mock_kwargs),
+        new=AsyncMock(**{"return_value": None, **mock_kwargs}),
     )
 
 
@@ -93,7 +93,7 @@ async def test_create_doc_skips_the_move_for_root_folder_ids(folder_id):
 async def test_create_doc_moves_new_doc_into_requested_folder():
     docs_service = _docs_mock()
 
-    with _patch_placement(return_value="resolved-folder") as place:
+    with _patch_placement() as place:
         result = await _call_create_doc(docs_service, folder_id="folder-abc")
 
     place.assert_awaited_once_with(

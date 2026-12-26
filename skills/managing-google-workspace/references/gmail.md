@@ -23,6 +23,7 @@ Search messages by query. Returns message IDs, thread IDs, and Gmail web links.
 | page_size | integer | no | 10 | Max results per page |
 | page_token | any | no | | Pagination token |
 | include_headers | boolean | no | false | Also return Subject, From, Date, label IDs and Gmail's preview text (Snippet) per result; costs one metadata read per result |
+| group_by_thread | boolean | no | false | One result per conversation (threads.list); with `include_headers`, adds message count, subject, last sender, last date, labels. page_size and page_token then count threads |
 
 ### get_gmail_message_content
 Get full content of a single message (subject, sender, recipients, date, Message-ID, body).
@@ -39,6 +40,9 @@ Get full content of a single message (subject, sender, recipients, date, Message
 | page_offset | integer | no | null | Start at 0 to return JSON body pages; follow next_offset until complete=true. Character offsets, not bytes. Requires format="full", full=false, body_format="text" or "html" |
 | page_size | integer | no | 20000 | Body characters per page, 1 to 20,000; requires page_offset |
 | expected_sha256 | string | no | null | Previous body_sha256; rejects a changed representation. Requires page_offset |
+| return_base64 | boolean | no | false | Return the raw .eml as JSON base64 byte ranges instead of a file; requires full=true and body_format="raw" |
+| offset | integer | no | null | Zero-based byte offset for return_base64=true; defaults to 0 |
+| length | integer | no | null | Bytes per range for return_base64=true; default 4194304 (4 MiB), maximum 8388608 (8 MiB) |
 
 Keep body_format and include_links unchanged while paging. The JSON includes body,
 page_offset, next_offset, total_chars, complete, and body_sha256, plus a headers object
@@ -67,9 +71,10 @@ Get all messages in a conversation thread.
 |-----------|------|----------|---------|-------|
 | thread_id | string | yes | | |
 | user_google_email | string | yes | | |
-| body_format | string | no | "text" | "text" (plaintext, HTML converted as fallback), "html" (raw HTML body) or "raw" (decoded MIME) |
+| body_format | string | no | "text" | "text" (plaintext, HTML converted as fallback), "html" (raw HTML body) or "raw" (decoded MIME); "html" and "raw" require format="full" |
 | include_analysis | boolean | no | false | Return a dict with the thread content plus ownership analysis (last sender, ball-in-court verdict, per-sender counts, participants) instead of a string |
-| include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text" |
+| include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text"; requires format="full" |
+| format | string | no | "full" | "full" (with bodies and attachments) or "metadata" (each message's Gmail message ID, Subject, From, To, Cc and Date, received time, labels and snippet, no bodies) |
 
 ### get_gmail_threads_content_batch
 Get content of multiple threads in one request. Auto-batches in chunks of 25.
@@ -91,6 +96,16 @@ Download an attachment to local disk (stdio mode) or get a temporary URL (HTTP m
 | user_google_email | string | yes | | |
 | attachment_index | integer | no | | Zero-based position from the message-content listing; lets the server re-resolve Gmail's refreshed attachment IDs before downloading |
 | return_base64 | boolean | no | false | Also include the attachment as standard base64 in the response, for clients that cannot reach the file path or URL |
+| offset | integer | no | null | With return_base64=true, return JSON byte ranges from this offset instead of a file |
+| length | integer | no | null | Bytes per range with return_base64=true; default 4194304 (4 MiB), maximum 8388608 (8 MiB) |
+
+With return_base64=true, offset or length on an attachment (and return_base64=true on a
+raw .eml export) returns JSON byte ranges: content_base64 (standard alphabet), total_size,
+offset, length, next_offset, complete, and a whole-file sha256. Decode each chunk, concatenate
+in offset order, follow next_offset until complete=true, then check the bytes against sha256.
+Every range re-downloads the whole object from Gmail, and WORKSPACE_MCP_MAX_FILE_BYTES still
+applies to it. A 4 MiB chunk is about 5.3 MiB of base64; pass a smaller length for tighter
+response limits.
 
 ---
 
@@ -104,7 +119,7 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | to | string | conditional | | Recipient address. Required unless reply_all derives it; always required when forwarding |
 | subject | string | conditional | | Required for a new message. Optional when replying with thread_id (inherited, "Re:" added if absent) or forwarding (defaults to "Fwd: <original subject>") |
 | body | string | conditional | | Plain text or HTML content. Required unless forwarding, where it is an optional note prepended above the original |
-| body_format | string | no | "plain" | "plain" or "html" |
+| body_format | string | no | "plain" | "plain" or "html". A "plain" body is also sent as HTML in Gmail's own compose markup (paragraphs, links, simple lists, HTML signature), so prefer it unless you need custom markup; other Markdown such as `**bold**` is not rendered |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
 | forward_message_id | string | no | | Gmail message ID to forward instead of composing; reply and signature options do not apply |
 | include_forwarded_attachments | boolean | no | true | Carry over the original's attachments; ignored unless forward_message_id is set |
@@ -140,7 +155,7 @@ Create, update, delete, or list drafts. Creating has the same capabilities as se
 | query | string | no | | list only: Gmail search query, e.g. `older_than:14d` |
 | subject | string | conditional | | Required for a new draft. Optional when replying with thread_id (inherited) or forwarding (defaults to "Fwd: <original subject>"). Omit on update to keep the stored value |
 | body | string | conditional | | Required for a new draft unless forwarding, where it is an optional note prepended above the original. On update, passing a body rebuilds the message with the new body |
-| body_format | string | no | "plain" | "plain" or "html" |
+| body_format | string | no | "plain" | "plain" or "html". A "plain" body is also sent as HTML in Gmail's own compose markup (paragraphs, links, simple lists, HTML signature), so prefer it unless you need custom markup; other Markdown such as `**bold**` is not rendered |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
 | forward_message_id | string | no | | Gmail message ID to save a forward of as a draft; reply and signature options do not apply |
 | include_forwarded_attachments | boolean | no | true | Carry over the original's attachments; ignored unless forward_message_id is set |
@@ -264,6 +279,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 - For a normal reply, pass `thread_id` and omit `in_reply_to` and `references`. The server targets the latest non-draft, non-trash message with an RFC `Message-ID` and derives both RFC reply headers through it.
 - Set `in_reply_to` only when deliberately replying to a specific older message. Use that message's RFC `Message-ID` header, not its Gmail API message ID; `references` can still be omitted and derived automatically.
 - Keep the subject consistent with the thread, normally prefixed with `Re: `.
+- The "On <date>, X wrote:" time of a reply without attachments, and a forward's `Date:` line, are shown in the server's `WORKSPACE_MCP_GMAIL_TIMEZONE` when it is set, otherwise in the sender's own offset.
 
 ### Pagination
 - `search_gmail_messages` returns a `next_page_token` when more results exist. Pass it as `page_token` in the next call.

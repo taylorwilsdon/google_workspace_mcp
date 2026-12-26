@@ -318,7 +318,9 @@ def normalize_drive_query_v2_compat(query: str) -> str:
 
 # Precompiled regex patterns for Drive query detection
 DRIVE_QUERY_PATTERNS = [
-    re.compile(r'\b\w+\s*(=|!=|>|<)\s*[\'"].*?[\'"]', re.IGNORECASE),  # field = 'value'
+    re.compile(
+        r'\b\w+\s*(=|!=|[<>]=?)\s*[\'"].*?[\'"]', re.IGNORECASE
+    ),  # field = 'value'
     re.compile(r"\b\w+\s*(=|!=|>|<)\s*\d+", re.IGNORECASE),  # field = number
     re.compile(r"\bcontains\b", re.IGNORECASE),  # contains operator
     re.compile(r"\bin\s+parents\b", re.IGNORECASE),  # in parents
@@ -326,8 +328,19 @@ DRIVE_QUERY_PATTERNS = [
     TRASHED_CLAUSE_PATTERN,  # trashed =/!= true/false
     re.compile(r"\bstarred\s*=\s*(true|false)\b", re.IGNORECASE),  # starred=true/false
     re.compile(
+        r"(?:^|\(|\b(?:and|or|not)\s)\s*(?:starred\s*!=|sharedWithMe\s*!?=)"
+        r"\s*(?:true|false)\s*(?:$|\)|\b(?:and|or)\b)",
+        re.IGNORECASE,
+    ),  # starred != or sharedWithMe =/!= true/false as a whole clause
+    re.compile(r"^\s*sharedWithMe\s*$", re.IGNORECASE),  # sharedWithMe on its own
+    re.compile(
         r'[\'"][^\'"]+[\'"]\s+in\s+parents', re.IGNORECASE
     ),  # 'parentId' in parents
+    re.compile(
+        rf"(?:^|\(|\b(?:and|or|not)\s)\s*(?:{QUERY_STRING_LITERAL_PATTERN.pattern})"
+        r"\s+in\s+(?:owners|writers|readers)\s*(?:$|\)|\b(?:and|or)\b)",
+        re.IGNORECASE,
+    ),  # 'me' in owners as a whole clause
     re.compile(r"\bfullText\s+contains\b", re.IGNORECASE),  # fullText contains
     re.compile(r"\bname\s*(=|contains)\b", re.IGNORECASE),  # name = or name contains
     re.compile(r"\bmimeType\s*(=|!=)\b", re.IGNORECASE),  # mimeType operators
@@ -629,14 +642,16 @@ async def place_created_file_in_folder(
     file_id: str,
     folder_id: str,
     tool_name: str = "place_created_file_in_folder",
-) -> str:
+) -> None:
     """
     Authenticate Drive on demand, then run ``place_file_in_folder``.
 
     Kept off the calling tool's decorator so the ``folder_id="root"`` default
     needs no Drive scope (and no full-Drive scope under domain-wide delegation).
+    Returns nothing on success; the decorator returns a message when the
+    Drive scope is missing.
     """
-    return await place_file_in_folder(service, file_id, folder_id, tool_name=tool_name)
+    await place_file_in_folder(service, file_id, folder_id, tool_name=tool_name)
 
 
 async def move_new_file_to_folder(
@@ -654,20 +669,22 @@ async def move_new_file_to_folder(
     if not folder_id or folder_id == "root":
         return ""
     try:
-        await place_created_file_in_folder(
+        error = await place_created_file_in_folder(
             user_google_email=user_google_email,
             file_id=file_id,
             folder_id=folder_id,
             tool_name=tool_name,
         )
     except Exception as e:
+        error = e
+    if error:
         logger.warning(
             f"[{tool_name}] Created file {file_id} but could not move it into "
-            f"folder '{folder_id}': {e}"
+            f"folder '{folder_id}': {error}"
         )
         return (
             f" WARNING: left in My Drive root - could not move it into folder "
-            f"'{folder_id}': {e}"
+            f"'{folder_id}': {error}"
         )
     return f" Placed in folder '{folder_id}'."
 
