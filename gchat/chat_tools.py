@@ -20,8 +20,16 @@ from auth.service_decorator import require_google_service, require_multiple_serv
 from core.file_limits import FileTooLargeError, download_http_url_bytes
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.server import server
-from core.utils import TransientNetworkError, UserInputError, handle_http_errors
+from core.utils import (
+    StringList,
+    TransientNetworkError,
+    UserInputError,
+    handle_http_errors,
+    hide_local_file_args,
+)
 from gchat.chat_helpers import (
+    _clean_emails,
+    _create_message,
     _execute_chat_request,
     _extract_rich_links,
     _format_search_message_ids,
@@ -32,7 +40,11 @@ from gchat.chat_helpers import (
     _none_if_null_sentinel,
     _normalize_message_resource_name,
     _normalize_space_resource_name,
+    _pin_message,
     _resolve_sender,
+    _setup_space,
+    _upload_chat_attachments,
+    _validate_space_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -312,39 +324,68 @@ async def get_messages(
         openWorldHint=True,
     ),
 )
+@hide_local_file_args("attachment_paths")
 @require_google_service("chat", "chat_write")
 @handle_http_errors("send_message", service_type="chat")
 async def send_message(
     service,
     user_google_email: str,
-    space_id: str,
     message_text: str,
+    space_id: Optional[str] = None,
     thread_key: Optional[str] = None,
     thread_name: Optional[str] = None,
     message_name: Optional[str] = None,
+    create_space_name: Optional[str] = None,
+    member_emails: Optional[List[str]] = None,
+    pin: bool = False,
+    attachment_paths: Optional[StringList] = None,
 ) -> str:
     """
     Sends a message to a Google Chat space, or edits a message already sent there.
+    Can also create a new named space first, attach local files, and pin the
+    sent or edited message.
 
     Args:
+        space_id: Target space (e.g. spaces/X). Required unless create_space_name is set.
         thread_name: Reply in an existing thread by its resource name (e.g. spaces/X/threads/Y).
         thread_key: Reply in a thread by app-defined key (creates thread if not found).
         message_name: Edit this message in place instead of sending a new one
             (e.g. spaces/X/messages/Y, as returned by send_message or get_messages).
             Must be a message of space_id. Only the text is replaced, and only the
             author can edit their own message.
+        create_space_name: Create a new named space with this display name, then
+            send the message into it. Cannot be combined with space_id,
+            message_name or thread_name.
+        member_emails: With create_space_name, email addresses of people (not
+            groups) to add to the new space, at most 49. You are added automatically.
+        pin: Pin the sent or edited message in its space.
+        attachment_paths: Local files to attach to a new message, read from the
+            server's filesystem within ALLOWED_FILE_DIRS. Not used with message_name.
 
     Returns:
         str: Confirmation message with the sent or updated message details.
     """
-    space_id = _normalize_space_resource_name(space_id)
-    logger.info(f"[send_message] Email: '{user_google_email}', Space: '{space_id}'")
-
+    space_id = _none_if_blank(space_id)
+    if space_id is not None:
+        space_id = _normalize_space_resource_name(space_id)
     thread_key = _none_if_blank(thread_key)
     thread_name = _none_if_blank(thread_name)
     message_name = _none_if_null_sentinel(message_name)
+    attachment_paths = attachment_paths or None
+    create_space_name = _none_if_blank(create_space_name)
+    member_emails = _clean_emails(member_emails, user_google_email)
+    logger.info(f"[send_message] Email: '{user_google_email}', Space: '{space_id}'")
+
+    _validate_space_target(
+        space_id, message_name, create_space_name, member_emails, thread_name
+    )
 
     if message_name is not None:
+        if attachment_paths:
+            raise UserInputError(
+                "attachment_paths cannot be combined with message_name: "
+                "editing a message replaces only its text."
+            )
         if thread_name or thread_key:
             raise UserInputError(
                 "message_name cannot be combined with thread_name or thread_key: "
@@ -373,12 +414,25 @@ async def send_message(
             f"Message updated in space '{space_id}' by {user_google_email}. "
             f"Message ID: {message.get('name', message_name)}, Time: {update_time}"
         )
+        if pin:
+            msg += f"\n{await _pin_message(service, space_id, message_name)}"
         logger.info(
             f"Successfully updated message '{message_name}' by {user_google_email}"
         )
         return msg
 
+    space_note = ""
+    if create_space_name is not None:
+        space_id, space_note = await _setup_space(
+            service, create_space_name, member_emails
+        )
+
     message_body = {"text": message_text}
+
+    if attachment_paths:
+        message_body["attachment"] = await _upload_chat_attachments(
+            service, space_id, attachment_paths
+        )
 
     request_params = {"parent": space_id, "body": message_body}
 
@@ -390,14 +444,21 @@ async def send_message(
         message_body["thread"] = {"threadKey": thread_key}
         request_params["messageReplyOption"] = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
-    message = await asyncio.to_thread(
-        service.spaces().messages().create(**request_params).execute
+    message = await _create_message(
+        service, request_params, created_space=create_space_name is not None
     )
 
     sent_message_name = message.get("name", "")
     create_time = message.get("createTime", "")
 
-    msg = f"Message sent to space '{space_id}' by {user_google_email}. Message ID: {sent_message_name}, Time: {create_time}"
+    msg = f"{space_note}Message sent to space '{space_id}' by {user_google_email}. Message ID: {sent_message_name}, Time: {create_time}"
+    if attachment_paths:
+        names = ", ".join(
+            a.get("contentName", "") for a in message.get("attachment", [])
+        )
+        msg += f", Attachments: {len(message_body['attachment'])} ({names})"
+    if pin:
+        msg += f"\n{await _pin_message(service, space_id, sent_message_name)}"
     logger.info(
         f"Successfully sent message to space '{space_id}' by {user_google_email}"
     )

@@ -6,18 +6,35 @@ resolution for Chat senders and spaces via the People API.
 """
 
 import asyncio
+import io
 import json
 import logging
+import mimetypes
+import os
 import re
 import ssl
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
 from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaIoBaseUpload
 
-from core.utils import UserInputError, is_path_segment
+from core.file_limits import get_max_file_bytes
+from core.utils import (
+    NotARegularFileError,
+    UserInputError,
+    is_path_segment,
+    open_validated_file,
+)
 
 logger = logging.getLogger(__name__)
+
+# The largest file Chat accepts as an attachment (media.upload maxSize).
+_CHAT_ATTACHMENT_MAX_BYTES = 200 * 1024 * 1024
+# Attachments are streamed in chunks of this size, never held whole in memory.
+_CHAT_UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024
 
 _SENDER_CACHE_MAX_SIZE = 256
 # Keyed per owner: People API names can include the owner's own contact labels.
@@ -30,6 +47,8 @@ _SPACE_NAME_MAX_MEMBERS = 3
 _PEOPLE_BATCH_SIZE = 200  # people.getBatchGet limit
 _MAX_CONSECUTIVE_MEMBER_LOOKUP_FAILURES = 2
 _SCOPE_ERROR_REASON = "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+_SPACE_SETUP_MAX_MEMBERS = 49  # spaces.setup limit, not counting the caller
+_SPACE_DISPLAY_NAME_MAX_LENGTH = 128
 _SEARCH_MESSAGES_RETRY_BASE_DELAY_SECONDS = 1
 _MESSAGE_NAME_PATTERN = re.compile(r"spaces/([^/]+)/messages/([^/]+)")
 
@@ -416,6 +435,155 @@ def _extract_rich_links(msg: dict) -> List[str]:
     return urls
 
 
+def _validate_space_target(
+    space_id: Optional[str],
+    message_name: Optional[str],
+    create_space_name: Optional[str],
+    member_emails: List[str],
+    thread_name: Optional[str],
+) -> None:
+    """Require exactly one message target: an existing space or a space to create."""
+    if create_space_name is not None:
+        if space_id or message_name is not None or thread_name:
+            raise UserInputError(
+                "create_space_name cannot be combined with space_id, message_name "
+                "or thread_name: a new space has no existing messages or threads "
+                "to target."
+            )
+        if len(create_space_name) > _SPACE_DISPLAY_NAME_MAX_LENGTH:
+            raise UserInputError(
+                f"create_space_name is limited to {_SPACE_DISPLAY_NAME_MAX_LENGTH} "
+                "characters."
+            )
+        invalid = [e for e in member_emails if "@" not in e]
+        if invalid:
+            raise UserInputError(
+                f"member_emails must be email addresses of people: {', '.join(invalid)}"
+            )
+        if len(member_emails) > _SPACE_SETUP_MAX_MEMBERS:
+            raise UserInputError(
+                f"A new space can start with at most {_SPACE_SETUP_MAX_MEMBERS} "
+                f"members besides you; {len(member_emails)} were given."
+            )
+    elif space_id is None:
+        raise UserInputError(
+            "space_id is required (find it with list_spaces); use "
+            "create_space_name only to create a new space."
+        )
+    elif member_emails:
+        raise UserInputError(
+            "member_emails is only used with create_space_name, when creating a space."
+        )
+
+
+def _clean_emails(member_emails: Optional[List[str]], caller_email: str) -> List[str]:
+    """Drop blanks, a users/ prefix, duplicates and the caller from member emails."""
+    seen = {caller_email.strip().lower()}
+    emails = []
+    for email in member_emails or []:
+        email = (email or "").strip().removeprefix("users/")
+        if email and email.lower() not in seen:
+            seen.add(email.lower())
+            emails.append(email)
+    return emails
+
+
+async def _setup_space(
+    chat_service, display_name: str, member_emails: List[str]
+) -> Tuple[str, str]:
+    """Create a named space via spaces.setup; return its ID and a result note."""
+    body = {
+        "space": {"spaceType": "SPACE", "displayName": display_name},
+        "requestId": str(uuid.uuid4()),
+    }
+    if member_emails:
+        body["memberships"] = [
+            {"member": {"name": f"users/{email}", "type": "HUMAN"}}
+            for email in member_emails
+        ]
+    setup = chat_service.spaces().setup
+    try:
+        try:
+            space = await asyncio.to_thread(setup(body=body).execute)
+        except OSError as e:
+            # The same requestId makes the retry return a space the first call created.
+            logger.warning(f"spaces.setup interrupted ({e}); retrying with requestId")
+            space = await asyncio.to_thread(setup(body=body).execute)
+    except OSError as e:
+        raise ToolError(
+            f"Creating space '{display_name}' was interrupted twice ({e}), so it "
+            "may already exist. Check list_spaces before retrying."
+        ) from e
+    except HttpError as e:
+        if _is_scope_error(e):
+            raise ToolError(
+                "Creating a space needs the chat.spaces scope, which this token "
+                "lacks. Re-authenticate with the default Chat scopes and retry."
+            ) from e
+        raise
+    space_id = space["name"]
+    note = (
+        f"Created space '{space.get('displayName', display_name)}' (ID: {space_id}).\n"
+    )
+    if member_emails:
+        note += (
+            f"Requested {len(member_emails)} member(s); Chat skips people you "
+            f"cannot add, so check with list_spaces(space_id='{space_id}').\n"
+        )
+    return space_id, note
+
+
+async def _create_message(chat_service, request_params: dict, created_space: bool):
+    """Create a message; when its space was just created, name that space on failure."""
+    try:
+        return await asyncio.to_thread(
+            chat_service.spaces().messages().create(**request_params).execute
+        )
+    except HttpError as e:
+        if not created_space:
+            raise
+        space_id = request_params["parent"]
+        raise ToolError(
+            f"Created space '{space_id}', but sending the message failed: "
+            f"{getattr(e, 'reason', None) or e}. Retry with space_id='{space_id}'."
+        ) from e
+    except OSError as e:
+        if not created_space:
+            raise
+        space_id = request_params["parent"]
+        raise ToolError(
+            f"Created space '{space_id}', but the message send was interrupted "
+            f"({e}), so it may or may not have been delivered. Check the space, "
+            f"then retry with space_id='{space_id}' if needed."
+        ) from e
+
+
+async def _pin_message(chat_service, space_id: str, message_name: str) -> str:
+    """Pin a message, returning a one-line outcome; failures are reported, not raised."""
+    try:
+        pin = await asyncio.to_thread(
+            chat_service.spaces()
+            .messagePins()
+            .create(parent=space_id, body={"message": message_name})
+            .execute
+        )
+    except HttpError as e:
+        if e.resp.status == 409:
+            return "Already pinned."
+        logger.warning(f"Pinning '{message_name}' failed: {e}")
+        if _is_scope_error(e):
+            return (
+                "Pin failed (message was still delivered): pinning needs the "
+                "chat.spaces scope, which this token lacks."
+            )
+        reason = getattr(e, "reason", None) or str(e)
+        return f"Pin failed (message was still delivered): {reason}"
+    except Exception as e:
+        logger.warning(f"Pinning '{message_name}' failed unexpectedly: {e}")
+        return f"Pin failed (message was still delivered): {e}"
+    return f"Pinned. Pin ID: {pin.get('name', '')}"
+
+
 def _format_search_message_ids(message: dict) -> str:
     identifiers = (
         ("space_id", message.get("_space", {}).get("name")),
@@ -423,3 +591,139 @@ def _format_search_message_ids(message: dict) -> str:
         ("thread_id", message.get("thread", {}).get("name")),
     )
     return " ".join(f"[{label}: {value}]" for label, value in identifiers if value)
+
+
+def _chat_attachment_limit() -> int:
+    """Return the byte cap for one attachment: Chat's own, or the server's if lower."""
+    server_cap = get_max_file_bytes()
+    if server_cap:
+        return min(server_cap, _CHAT_ATTACHMENT_MAX_BYTES)
+    return _CHAT_ATTACHMENT_MAX_BYTES
+
+
+class _CheckedSizeReader(io.RawIOBase):
+    """Read-only view of an open file, cut at the size it had when checked.
+
+    A resumable upload declares the size it measured up front but slices each
+    chunk by reading the stream, so bytes a file gained afterwards would go out
+    past the declared length. Reads through this view stop at the checked size,
+    and a file that shrank fails the upload instead of sending short. Closing
+    the view closes the file.
+    """
+
+    def __init__(self, handle: BinaryIO, size: int):
+        super().__init__()
+        self._handle = handle
+        self._size = size
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._size}
+        self._pos = max(0, base[whence] + offset)
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def readinto(self, buffer) -> int:
+        wanted = min(len(buffer), self._size - self._pos)
+        if wanted <= 0:
+            return 0
+        self._handle.seek(self._pos)
+        data = self._handle.read(wanted)
+        if len(data) < wanted:
+            raise OSError("File shrank while being attached.")
+        buffer[: len(data)] = data
+        self._pos += len(data)
+        return len(data)
+
+    def close(self) -> None:
+        self._handle.close()
+        super().close()
+
+
+def _open_chat_attachments(
+    paths: List[str], limit: int
+) -> List[Tuple[str, str, _CheckedSizeReader]]:
+    """Open every local file to attach, as (filename, MIME type, open view).
+
+    Each path goes through the server's local file policy (``ALLOWED_FILE_DIRS``
+    and the blocked locations) and the byte cap, and each view is cut at the
+    size that was checked. A path is used as given, since whitespace can be
+    part of a file name: only a blank path is refused. If one path fails, the
+    files already opened are closed before the error is raised.
+    """
+    opened: List[Tuple[str, str, _CheckedSizeReader]] = []
+    try:
+        for index, path in enumerate(paths):
+            label = f"attachment_paths[{index}]"
+            if not path or not path.strip():
+                raise UserInputError(f"{label} is empty.")
+            try:
+                handle = open_validated_file(path)
+            except NotARegularFileError:
+                raise UserInputError(f"{label} is not a regular file.") from None
+            except (OSError, ValueError) as exc:
+                raise UserInputError(f"{label} cannot be attached: {exc}") from None
+            filename = Path(handle.name).name
+            mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            size = os.fstat(handle.fileno()).st_size
+            opened.append((filename, mime_type, _CheckedSizeReader(handle, size)))
+            if size > limit:
+                raise UserInputError(f"{label} is larger than {limit} bytes.")
+    except BaseException:
+        for _, _, view in opened:
+            view.close()
+        raise
+    return opened
+
+
+def _upload_chat_attachment(
+    service: Any,
+    space_id: str,
+    filename: str,
+    mime_type: str,
+    view: _CheckedSizeReader,
+) -> Dict[str, Any]:
+    """Upload one opened file to space_id in resumable chunks (blocking)."""
+    media = MediaIoBaseUpload(
+        view,
+        mimetype=mime_type,
+        chunksize=_CHAT_UPLOAD_CHUNK_BYTES,
+        resumable=True,
+    )
+    request = service.media().upload(
+        parent=space_id, body={"filename": filename}, media_body=media
+    )
+    return request.execute()
+
+
+async def _upload_chat_attachments(
+    service: Any, space_id: str, paths: List[str]
+) -> List[Dict[str, Any]]:
+    """Upload local files to space_id and return them as a message's attachment list.
+
+    Every path is checked and opened before the first upload, so a bad path
+    fails the call with nothing uploaded. The files are then sent one at a time
+    in resumable chunks, so memory holds a chunk rather than whole files, and
+    each request is built and executed in a worker thread.
+    """
+    limit = _chat_attachment_limit()
+    opened = await asyncio.to_thread(_open_chat_attachments, paths, limit)
+    try:
+        attachments = []
+        for filename, mime_type, view in opened:
+            response = await asyncio.to_thread(
+                _upload_chat_attachment, service, space_id, filename, mime_type, view
+            )
+            attachments.append({"attachmentDataRef": response["attachmentDataRef"]})
+        return attachments
+    finally:
+        for _, _, view in opened:
+            view.close()
