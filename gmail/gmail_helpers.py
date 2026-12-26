@@ -857,8 +857,14 @@ def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, 
     # An "@" in a display name that was read comes back with it: nobody is lost there.
     returned = sum(f"{name}{addr}".count("@") for name, addr in recipients)
     if "" in read and header.count("@") > returned:
-        # Quoted names, group names and comments address nobody.
-        entries = re.sub(r'"[^"]*"(?=\s*[<:])|\([^()]*\)', " ", header)
+        # Quoted names, group names and comments address nobody. Mask the
+        # parens inside quoted strings so comment removal cannot span two of them.
+        masked = re.sub(
+            r'"[^"]*"',
+            lambda m: m.group(0).replace("(", "\x00").replace(")", "\x01"),
+            header,
+        )
+        entries = re.sub(r'"[^"]*"(?=\s*[<:])|\([^()]*\)', " ", masked)
         for part in re.split(r'[\s<>()\[\],;:"]+', entries):
             if "@" in part and part.strip("'").lower() not in known | read:
                 raise UserInputError(

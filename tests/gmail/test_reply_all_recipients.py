@@ -275,3 +275,13 @@ def test_raises_when_an_unreadable_list_has_somebody_else(other: str) -> None:
 
     with pytest.raises(UserInputError, match="Could not read the recipients"):
         _derive(target)
+
+
+def test_raises_when_quoted_parens_span_an_unreadable_address() -> None:
+    target = {
+        "from": "alice@example.com",
+        "to": '"Alice (" alice@example.com, carol@example.com[, "Me )"',
+    }
+
+    with pytest.raises(UserInputError, match="Could not read the recipients"):
+        _derive(target)
