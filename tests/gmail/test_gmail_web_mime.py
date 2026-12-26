@@ -6,6 +6,7 @@ generic names). No real personal data appears in this file.
 
 import base64
 import re
+import time
 from datetime import datetime, timezone
 from email import message_from_string
 from email.header import decode_header, make_header
@@ -269,6 +270,13 @@ class TestPlainBodyLinks:
         assert plain_body_to_html(f"https://example.com/a{mark}") == (
             f"<div>{_link('https://example.com/a')}{expected}</div>"
         )
+
+    def test_long_asterisk_run_is_scanned_in_linear_time(self):
+        rule = "*" * 40_000
+        started = time.perf_counter()
+        html = plain_body_to_html(f"a {rule} https://example.com")
+        assert time.perf_counter() - started < 1
+        assert html == f"<div>a {rule} {_link('https://example.com')}</div>"
 
     def test_markup_in_url_cannot_break_out_of_the_attribute(self):
         html = plain_body_to_html("https://example.com/\"onclick='x'<script>&\"")

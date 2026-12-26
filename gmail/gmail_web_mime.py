@@ -47,8 +47,7 @@ _URL_RE = re.compile(
     rf"(?:{_URL_CHAR}|\[{_URL_CHAR}*\])+",
     re.IGNORECASE,
 )
-# A run of asterisks that can open or close Markdown emphasis.
-_EMPHASIS_RE = re.compile(r"\*+(?![\s*])|(?<=[^\s*])\*+")
+_ASTERISKS_RE = re.compile(r"\*+")
 # A list line: marker, one space, text. Rules such as "* * *" are not items.
 _LIST_ITEM_RE = re.compile(
     r"(?:[-*•]|(?P<number>0|[1-9][0-9]{0,2})[.)]) (?=\S)(?![-*• ]+$)"
@@ -179,7 +178,7 @@ def _link_urls(text: str) -> str:
     pos = emphasis = 0
     for match in _URL_RE.finditer(text):
         start = match.start()
-        for run in _EMPHASIS_RE.finditer(text, pos, start):
+        for run in _ASTERISKS_RE.finditer(text, pos, start):
             if emphasis and not text[run.start() - 1].isspace():
                 emphasis = max(0, emphasis - len(run.group()))
             elif not text[run.end()].isspace():
