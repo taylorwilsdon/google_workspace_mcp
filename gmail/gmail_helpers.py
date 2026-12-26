@@ -47,6 +47,7 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
+from core.recipient_allowlist import enforce_recipients
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     UserInputError,
@@ -2180,6 +2181,7 @@ async def update_gmail_filter(
         "criteria": dict(criteria) if criteria else old.get("criteria", {}),
         "action": dict(filter_action) if filter_action else old.get("action", {}),
     }
+    enforce_recipients([body["action"].get("forward")], "manage_gmail_filter")
     created = await asyncio.to_thread(filters.create(userId="me", body=body).execute)
     try:
         await asyncio.to_thread(filters.delete(userId="me", id=filter_id).execute)

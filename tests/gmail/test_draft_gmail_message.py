@@ -3116,3 +3116,46 @@ async def test_reply_all_refuses_escaped_quotes_hiding_a_recipient(tool: Any) ->
         )
     users.messages().send.assert_not_called()
     users.drafts().create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "to",
+    [
+        "ok@allowed.com, evil@x.com[",
+        "=?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>",
+    ],
+)
+async def test_send_gmail_message_hidden_recipient_is_refused(monkeypatch, to):
+    """An unreadable entry or an encoded name cannot smuggle in a recipient."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+    mock_service = _mock_gmail_service()
+    with pytest.raises(RecipientNotAllowedError):
+        await _unwrap(send_gmail_message)(
+            service=mock_service,
+            user_google_email="user@allowed.com",
+            to=to,
+            attachments=[{"content": "aGk=", "filename": "a.txt"}],
+            subject="Hello",
+            body="Hi there!",
+            include_signature=False,
+        )
+    mock_service.users().messages().send().execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_send_gmail_message_forward_recipients_are_allowlisted(monkeypatch):
+    """Forwarding checks its recipients before fetching the original."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+    mock_service = _mock_gmail_service()
+    mock_service.users().messages().get.reset_mock()
+    with pytest.raises(RecipientNotAllowedError, match="evil@x.com"):
+        await _unwrap(send_gmail_message)(
+            service=mock_service,
+            user_google_email="user@allowed.com",
+            to="ok@allowed.com",
+            bcc="evil@x.com",
+            forward_message_id="original",
+        )
+    mock_service.users().messages().get.assert_not_called()
+    mock_service.users().messages().send.assert_not_called()

@@ -1,24 +1,20 @@
-"""Tests for core/recipient_allowlist.py.
-
-Covers the WORKSPACE_ALLOWED_RECIPIENTS semantics (absent → no-op, empty →
-fail-closed, wildcard → allow all, list → exact case-insensitive match or
-``*@domain`` whole-domain wildcard),
-address extraction (Name <addr> forms, comma-separated strings, calendar
-attendee dicts), the WORKSPACE_ALLOW_PUBLIC_SHARING gate, and the
-manage_drive_access policy mapping.
-"""
+"""Tests for the outbound recipient allowlist in core/recipient_allowlist.py."""
 
 import pytest
 
 from core.recipient_allowlist import (
     ALLOWLIST_ENV,
     PUBLIC_SHARING_ENV,
+    AllowSpec,
     RecipientNotAllowedError,
     allowlist_active,
     enforce_drive_access,
     enforce_event_attendees,
     enforce_public_sharing,
     enforce_recipients,
+    get_allow_public_sharing,
+    get_recipient_allowlist,
+    validate_recipient_policy_settings,
 )
 
 
@@ -162,10 +158,10 @@ class TestDomainWildcards:
         monkeypatch.setenv(ALLOWLIST_ENV, "*@mycompany.com")
         enforce_recipients(["Dev Person <dev@mycompany.com>"], "send")
 
-    def test_bare_domain_without_at_never_matches(self, monkeypatch):
-        """A malformed entry (no '@') fails closed rather than widening."""
+    def test_malformed_entry_refuses_at_runtime(self, monkeypatch):
+        """A malformed entry (no '@') refuses rather than widening."""
         monkeypatch.setenv(ALLOWLIST_ENV, "mycompany.com")
-        with pytest.raises(RecipientNotAllowedError):
+        with pytest.raises(ValueError, match="mycompany.com"):
             enforce_recipients(["anyone@mycompany.com"], "send")
 
     def test_star_alone_still_means_everything(self, monkeypatch):
@@ -214,7 +210,7 @@ class TestEnforcePublicSharing:
             enforce_public_sharing("set_drive_file_permissions")
 
     def test_explicit_override_allows(self, monkeypatch):
-        """WORKSPACE_ALLOW_PUBLIC_SHARING=true permits public sharing."""
+        """The public-sharing override set to true permits public sharing."""
         monkeypatch.setenv(ALLOWLIST_ENV, "mum@example.com")
         monkeypatch.setenv(PUBLIC_SHARING_ENV, "true")
         enforce_public_sharing("set_drive_file_permissions")
@@ -353,3 +349,145 @@ class TestEnforceEventAttendees:
         enforce_event_attendees(["Mum <mum@example.com>"], "create_event")
         with pytest.raises(RecipientNotAllowedError):
             enforce_event_attendees(["x@example.com"], "create_event")
+
+
+class TestSettingsParsers:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, None),
+            ("*", None),
+            (" * ", None),
+            ("", AllowSpec(frozenset(), frozenset())),
+            (
+                "Mum@Example.com, *@Corp.com,@other.org,",
+                AllowSpec(
+                    frozenset({"mum@example.com"}),
+                    frozenset({"corp.com", "other.org"}),
+                ),
+            ),
+        ],
+    )
+    def test_allowlist_parses(self, monkeypatch, raw, expected):
+        """Unset and '*' are unrestricted; entries split into exact and domain sets."""
+        if raw is None:
+            monkeypatch.delenv(ALLOWLIST_ENV, raising=False)
+        else:
+            monkeypatch.setenv(ALLOWLIST_ENV, raw)
+        assert get_recipient_allowlist() == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "mycompany.com",
+            "*@",
+            "@",
+            "mum@",
+            "a@b.com,x",
+            "*@*.x.com",
+            "Bob <a@x.com>",
+            "a*@x.com",
+            "*@x.com>",
+            "*@x .com",
+            "a@b@c.com",
+        ],
+    )
+    def test_malformed_allowlist_fails_startup(self, monkeypatch, raw):
+        """A malformed entry raises so the server refuses to start."""
+        monkeypatch.setenv(ALLOWLIST_ENV, raw)
+        monkeypatch.delenv(PUBLIC_SHARING_ENV, raising=False)
+        with pytest.raises(ValueError, match=ALLOWLIST_ENV):
+            validate_recipient_policy_settings()
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [(None, False), ("", False), ("false", False), (" TRUE ", True)],
+    )
+    def test_public_sharing_parses(self, monkeypatch, raw, expected):
+        """Only true enables public sharing; unset and false leave it off."""
+        if raw is None:
+            monkeypatch.delenv(PUBLIC_SHARING_ENV, raising=False)
+        else:
+            monkeypatch.setenv(PUBLIC_SHARING_ENV, raw)
+        assert get_allow_public_sharing() is expected
+
+    @pytest.mark.parametrize("raw", ["yes", "1", "treu"])
+    def test_invalid_public_sharing_fails_startup(self, monkeypatch, raw):
+        """An unrecognized override value raises so the server refuses to start."""
+        monkeypatch.delenv(ALLOWLIST_ENV, raising=False)
+        monkeypatch.setenv(PUBLIC_SHARING_ENV, raw)
+        with pytest.raises(ValueError, match=PUBLIC_SHARING_ENV):
+            validate_recipient_policy_settings()
+
+
+class TestUnparseableRecipients:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "evil@x.com;",
+            "ok@allowed.com, evil@x.com[",
+            "<ok@allowed.com>,evil@x.com\t[",
+            '"<evil@x.com>ok@allowed.com"',
+            '"evil@x.com" ok@allowed.com',
+        ],
+    )
+    def test_unparseable_entry_is_refused(self, monkeypatch, value):
+        """One unreadable entry refuses the whole value, even beside an allowed one."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        with pytest.raises(RecipientNotAllowedError, match="could not parse"):
+            enforce_recipients([value], "send")
+        with pytest.raises(RecipientNotAllowedError, match="could not parse"):
+            enforce_event_attendees([value], "create_event")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "=?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>",
+            "=?utf-8?b?ZXZpbEB4LmNvbSw=?= ok@allowed.com",
+            '=?utf-8?q?=22?= <ok@allowed.com>, "evil@x.com," <ok@allowed.com>, '
+            '" ok@allowed.com',
+            '"é@," <ok@allowed.com>, =?utf-8?q?evil=40x=2Ecom=2C?= <ok@allowed.com>',
+        ],
+    )
+    def test_encoded_name_cannot_become_a_recipient(self, monkeypatch, value):
+        """A name that decodes to another address when written is refused."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        with pytest.raises(RecipientNotAllowedError):
+            enforce_recipients([value], "send")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Jürgen <ok@allowed.com>",
+            "=?utf-8?q?J=C3=BCrgen?= <ok@allowed.com>",
+            '"Doe, John" <ok@allowed.com>',
+            '"Müller, Jürgen" <ok@allowed.com>',
+            ", ".join(f"Person {i} <p{i}@allowed.com>" for i in range(40)),
+        ],
+    )
+    def test_ordinary_names_are_accepted(self, monkeypatch, value):
+        """Non-ASCII, encoded and quoted names and folded lists still pass."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        enforce_recipients([value], "send")
+
+    @pytest.mark.parametrize("value", ["evil@x.com,", "Evil <evil@x.com>, "])
+    def test_trailing_comma_does_not_hide_a_recipient(self, monkeypatch, value):
+        """The address before a trailing comma is still checked."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        with pytest.raises(RecipientNotAllowedError, match="evil@x.com"):
+            enforce_recipients([value], "send")
+
+    def test_trailing_comma_keeps_an_allowed_recipient(self, monkeypatch):
+        """A trailing comma after an allowed address is not a refusal."""
+        monkeypatch.setenv(ALLOWLIST_ENV, "*@allowed.com")
+        enforce_recipients(["ok@allowed.com, "], "send")
+
+    @pytest.mark.parametrize("raw", [None, "*"])
+    def test_unparseable_value_ignored_when_unrestricted(self, monkeypatch, raw):
+        """With no restriction in force, nothing is parsed or refused."""
+        if raw is None:
+            monkeypatch.delenv(ALLOWLIST_ENV, raising=False)
+        else:
+            monkeypatch.setenv(ALLOWLIST_ENV, raw)
+        enforce_recipients(["evil@x.com,"], "send")
+        enforce_event_attendees(["evil@x.com,"], "create_event")

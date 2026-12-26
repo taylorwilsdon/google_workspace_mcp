@@ -14,7 +14,7 @@ import pytz
 from googleapiclient.errors import HttpError
 
 from auth.service_decorator import require_google_service
-from core.recipient_allowlist import allowlist_active, enforce_event_attendees
+from core.recipient_allowlist import enforce_event_attendees, get_recipient_allowlist
 from core.utils import handle_http_errors, StringList, StringOrDictList, UserInputError
 from gcalendar.calendar_helpers import (
     _apply_event_list_order_and_types,
@@ -554,7 +554,6 @@ async def _modify_event_impl(
     this_and_following: bool = False,
 ) -> str:
     """Internal implementation for modifying a calendar event."""
-    enforce_event_attendees(attendees, "modify_event", self_email=user_google_email)
     logger.info(
         f"[modify_event] Invoked. Email: '{user_google_email}', Event ID: {event_id}"
     )
@@ -696,7 +695,7 @@ async def _modify_event_impl(
 
     if this_and_following:
         new_series = await _split_recurring_event(
-            service, calendar_id, event_id, event_body, send_updates
+            service, user_google_email, calendar_id, event_id, event_body, send_updates
         )
         return (
             f"Successfully modified '{new_series.get('summary', summary)}' from "
@@ -738,9 +737,6 @@ async def _modify_event_impl(
             },
         )
 
-        # The patch notifies everyone left on the event, so validate the
-        # effective attendee list — including attendees preserved from the
-        # existing event — not just the ones passed in.
         enforce_event_attendees(
             event_body.get("attendees"), "modify_event", self_email=user_google_email
         )
@@ -758,9 +754,7 @@ async def _modify_event_impl(
             message = f"Event not found during verification. The event with ID '{event_id}' could not be found in calendar '{calendar_id}'. This may be due to incorrect ID format or the event no longer exists."
             raise Exception(message)
         else:
-            if allowlist_active():
-                # Fail closed: without the existing event we cannot tell who
-                # the update would notify.
+            if get_recipient_allowlist() is not None:
                 raise
             logger.warning(
                 f"[modify_event] Error during pre-update verification, but proceeding with update: {get_error}"
@@ -892,7 +886,6 @@ async def _rsvp_event_impl(
     )
 
     if comment:
-        # A free-text RSVP comment is content delivered to the organizer.
         enforce_event_attendees(
             [existing_event.get("organizer")],
             "rsvp_event",

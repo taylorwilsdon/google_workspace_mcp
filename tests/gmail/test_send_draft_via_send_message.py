@@ -22,6 +22,10 @@ from auth.scopes import (  # noqa: E402
     GMAIL_READONLY_SCOPE,
     GMAIL_SEND_SCOPE,
 )
+from core.recipient_allowlist import (  # noqa: E402
+    ALLOWLIST_ENV,
+    RecipientNotAllowedError,
+)
 from core.utils import UserInputError  # noqa: E402
 from gmail.gmail_tools import send_gmail_message  # noqa: E402
 
@@ -163,3 +167,32 @@ class TestSendDraft:
             await _send(service, draft_id="r-1", forward_message_id="m-2")
 
         service.users.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowlist", "refused"), [("mum@example.com", True), ("*@example.com", False)]
+)
+async def test_draft_recipients_are_allowlisted(monkeypatch, allowlist, refused):
+    """Sending a draft by ID checks the draft's own To, Cc and Bcc."""
+    monkeypatch.setenv(ALLOWLIST_ENV, allowlist)
+    service = Mock()
+    service.users().drafts().get().execute.return_value = {
+        "message": {
+            "payload": {
+                "headers": [
+                    {"name": "To", "value": "mum@example.com"},
+                    {"name": "Bcc", "value": "Stranger <stranger@example.com>"},
+                ]
+            }
+        }
+    }
+    service.users().drafts().send().execute.return_value = {"id": "m-1"}
+    service.users().drafts().send.reset_mock()
+    if refused:
+        with pytest.raises(RecipientNotAllowedError, match="stranger@example.com"):
+            await _send(service, draft_id="r-1")
+        service.users().drafts().send.assert_not_called()
+    else:
+        await _send(service, draft_id="r-1")
+        service.users().drafts().send.assert_called_once()

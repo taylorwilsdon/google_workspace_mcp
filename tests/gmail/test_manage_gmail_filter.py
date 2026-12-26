@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 from fastmcp.exceptions import ToolError
 
 from auth.scopes import GMAIL_MODIFY_SCOPE, GMAIL_SETTINGS_BASIC_SCOPE
+from core.recipient_allowlist import ALLOWLIST_ENV, RecipientNotAllowedError
 from core.utils import JsonDict
 from gmail.gmail_helpers import filter_criteria_to_query
 from gmail.gmail_tools import manage_gmail_filter
@@ -385,3 +386,43 @@ async def test_apply_runs_with_modify_scope():
     )
 
     assert "Matching messages: 1" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+async def test_forward_target_must_be_allowlisted(monkeypatch, action):
+    """Creating or updating a filter that forwards to an unlisted address is refused."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "mum@example.com")
+    mock_service = Mock()
+    filters = mock_service.users().settings().filters()
+    with pytest.raises(RecipientNotAllowedError, match="stranger@example.com"):
+        await _unwrap(manage_gmail_filter)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            action=action,
+            filter_id="old",
+            criteria={"from": "a@b.com"},
+            filter_action={"forward": "stranger@example.com"},
+        )
+    filters.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_checks_the_forward_target_it_keeps(monkeypatch):
+    """Changing only the criteria cannot widen a forward to an unlisted address."""
+    monkeypatch.setenv(ALLOWLIST_ENV, "mum@example.com")
+    mock_service = Mock()
+    filters = mock_service.users().settings().filters()
+    filters.get().execute.return_value = {
+        "criteria": {"from": "a@b.com"},
+        "action": {"forward": "stranger@example.com"},
+    }
+    with pytest.raises(RecipientNotAllowedError, match="stranger@example.com"):
+        await _unwrap(manage_gmail_filter)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            action="update",
+            filter_id="old",
+            criteria={"query": "in:anywhere"},
+        )
+    filters.create.assert_not_called()

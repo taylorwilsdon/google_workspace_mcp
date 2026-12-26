@@ -44,7 +44,7 @@ from core.file_limits import (
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.config import get_transport_mode
 from core.http_utils import ssrf_safe_stream
-from core.recipient_allowlist import enforce_recipients
+from core.recipient_allowlist import enforce_recipients, get_recipient_allowlist
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     handle_http_errors,
@@ -2935,8 +2935,6 @@ async def send_gmail_message(
             include_forwarded_attachments=False
         )
     """
-    # Recipient allowlist gate: applies to both the send and forward paths,
-    # before any message is built or fetched.
     enforce_recipients([to, cc, bcc], "send_gmail_message")
 
     if draft_id:
@@ -2972,6 +2970,11 @@ async def send_gmail_message(
             raise UserInputError(
                 "Sending a draft uses drafts.send, which needs the gmail.compose "
                 "scope, and this credential was not granted it."
+            )
+        if get_recipient_allowlist() is not None:
+            meta = await _fetch_draft_metadata(service, draft_id)
+            enforce_recipients(
+                [meta["to"], meta["cc"], meta["bcc"]], "send_gmail_message"
             )
         sent = await _send_existing_draft(service, draft_id)
         return f"Draft {draft_id} sent! Message ID: {sent.get('id')}"
@@ -3101,7 +3104,6 @@ async def send_gmail_message(
     if thread_id and not (subject or "").strip():
         subject = _inherit_reply_subject(thread_id, target_reply)
 
-    # Re-check now that thread-derived (reply_all) recipients are folded in.
     enforce_recipients([to, cc, bcc], "send_gmail_message")
 
     if body_format == "html":
@@ -4938,11 +4940,8 @@ async def manage_gmail_filter(
             raise ValueError(
                 "criteria and filter_action are required for create action"
             )
+        enforce_recipients([filter_action.get("forward")], "manage_gmail_filter")
         logger.info("[manage_gmail_filter] Creating filter")
-        # A filter with a "forward" action auto-forwards matching mail — that
-        # recipient must be allowlisted like any other outbound address.
-        if filter_action.get("forward"):
-            enforce_recipients([filter_action["forward"]], "manage_gmail_filter")
         filter_body = {"criteria": criteria, "action": filter_action}
         created_filter = await asyncio.to_thread(
             service.users()
