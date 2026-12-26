@@ -79,6 +79,7 @@ from gdocs.docs_markdown import (
     convert_doc_to_markdown,
     format_comments_inline,
     format_comments_appendix,
+    parse_checklist_states,
     parse_drive_comments,
 )
 from gdocs.docs_markdown_writer import (
@@ -2960,6 +2961,28 @@ async def get_doc_as_markdown(
         doc = {**doc, "tabs": [{k: v for k, v in tab.items() if k != "childTabs"}]}
 
     markdown = convert_doc_to_markdown(doc, include_colors=include_colors)
+    # Only the Drive markdown export knows which native checkboxes are ticked.
+    if re.search(r"^\s*- \[[ x]\] ", markdown, re.MULTILINE):
+        try:
+            exported = await asyncio.wait_for(
+                download_media_bytes(
+                    drive_service.files().export_media(
+                        fileId=document_id, mimeType="text/markdown"
+                    ),
+                    file_id=document_id,
+                ),
+                timeout=30,
+            )
+            markdown = convert_doc_to_markdown(
+                doc,
+                include_colors=include_colors,
+                checklist_states=parse_checklist_states(exported.decode("utf-8")),
+            )
+        except Exception as e:
+            logger.warning(
+                f"[get_doc_as_markdown] Markdown export failed, inferring checkbox "
+                f"state from strikethrough: {e}"
+            )
     if notice:
         markdown = f"*{notice}*\n\n{markdown}"
 

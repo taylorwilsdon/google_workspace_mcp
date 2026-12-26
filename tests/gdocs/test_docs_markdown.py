@@ -13,6 +13,7 @@ from gdocs.docs_markdown import (
     convert_doc_to_markdown,
     format_comments_appendix,
     format_comments_inline,
+    parse_checklist_states,
     parse_drive_comments,
 )
 
@@ -820,6 +821,20 @@ class TestChecklists:
         md = convert_doc_to_markdown(LIST_DOC)
         assert "[ ]" not in md
         assert "[x]" not in md
+
+    def test_export_state_overrides_strikethrough_guess(self):
+        states = parse_checklist_states(
+            "- [x] **Buy** [groceries](https://example.com)\n- [ ] ~~Walk the dog~~\n"
+        )
+        md = convert_doc_to_markdown(CHECKLIST_DOC, checklist_states=states)
+        assert "- [x] Buy groceries" in md
+        assert "- [ ] ~~Walk the dog~~" in md
+
+    def test_ambiguous_or_missing_export_state_falls_back(self):
+        states = parse_checklist_states("- [x] Buy groceries\n- [ ] Buy groceries\n")
+        md = convert_doc_to_markdown(CHECKLIST_DOC, checklist_states=states)
+        assert "- [ ] Buy groceries" in md
+        assert "- [x] Walk the dog" in md
 
 
 PERSON_CHIP_DOC = {
