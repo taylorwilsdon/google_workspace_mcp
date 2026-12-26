@@ -193,6 +193,33 @@ class TestPlainBodyLinks:
             ("“https://example.com”", f"“{_link('https://example.com')}”"),
             ("见https://example.com。谢谢", f"见{_link('https://example.com')}。谢谢"),
             ("https://example.com/café", _link("https://example.com/café")),
+            ("https://[2001:db8::1]/docs", _link("https://[2001:db8::1]/docs")),
+            (
+                "'https://example.com/O'Reilly'",
+                f"&#39;{_link('https://example.com/O&#39;Reilly')}&#39;",
+            ),
+            (
+                "[https://a.example](https://a.example)",
+                f"[{_link('https://a.example')}]({_link('https://a.example')})",
+            ),
+            (
+                "https://example.com/?a[0]=1&b[]=2",
+                _link("https://example.com/?a[0]=1&amp;b[]=2"),
+            ),
+            (
+                "https://a.example,https://b.example",
+                f"{_link('https://a.example')},{_link('https://b.example')}",
+            ),
+            (
+                "'https://a.example','https://b.example'",
+                f"&#39;{_link('https://a.example')}&#39;,"
+                f"&#39;{_link('https://b.example')}&#39;",
+            ),
+            (
+                "**https://a.example**,**https://b.example**",
+                f"**{_link('https://a.example')}**,**{_link('https://b.example')}**",
+            ),
+            ("**https://example.com**", f"**{_link('https://example.com')}**"),
             # An already escaped ampersand is literal text and is escaped as such.
             (
                 "https://example.com/?a&amp;b",
@@ -207,7 +234,7 @@ class TestPlainBodyLinks:
     def test_bare_url_becomes_link(self, text, expected):
         assert plain_body_to_html(text) == f"<div>{expected}</div>"
 
-    @pytest.mark.parametrize("mark", list(".,;:!?)]'") + ["?!", ").", "..."])
+    @pytest.mark.parametrize("mark", list(".,;:!?)]'") + ["?!", ").", "...", "…"])
     def test_trailing_punctuation_stays_outside_link(self, mark):
         expected = mark.replace("'", "&#39;")
         assert plain_body_to_html(f"https://example.com/a{mark}") == (
@@ -230,6 +257,8 @@ class TestPlainBodyLinks:
             "ada@example.com",
             "https://",
             "https://...",
+            "https://[host]/x",
+            "https://[...]",
             "nothttps://example.com",
         ],
     )
@@ -254,6 +283,10 @@ class TestPlainBodyLists:
             (
                 "1. one\n5. five",
                 '<ol><li>one</li></ol><ol start="5"><li>five</li></ol>',
+            ),
+            (
+                "1. a\n1. b\n2. c\n3. d",
+                '<ol><li>a</li><li>b</li></ol><ol start="2"><li>c</li><li>d</li></ol>',
             ),
             (
                 "1. one\ndetail\n2. two",

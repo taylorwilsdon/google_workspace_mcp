@@ -24,8 +24,6 @@ from typing import List, Literal, Optional, Tuple
 
 TextDirection = Literal["auto", "ltr", "rtl"]
 AddressGroup = Tuple[Optional[str], List[Tuple[str, str]]]
-# (start, end, markup): the slice of raw text that ``markup`` replaces.
-MarkupSpan = Tuple[int, int, str]
 
 # Gmail's byte-identical blockquote style string for quoted replies.
 BLOCKQUOTE_STYLE = (
@@ -40,10 +38,13 @@ _ADDRESS_HEADER = HeaderRegistry()
 _PHRASE_SPECIALS = frozenset('()<>[]:;@\\,."')
 _FORWARD_SEPARATOR = "---------- Forwarded message ---------"
 
-# A bare URL ends at whitespace, at characters never valid in one, and at the
-# typographic quotes and CJK punctuation that prose puts right after it.
+# A bare URL ends at whitespace, at characters never valid in one, at the
+# typographic quotes and CJK punctuation that prose puts right after it, at an
+# unpaired square bracket, and at a separator followed by another URL.
+_URL_CHAR = r"(?:(?!['*]{0,2}[,;]['*]{0,2}https?://)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》\[\]])"
 _URL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])https?://(?=\w)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》]+",
+    r"(?<![A-Za-z0-9_])https?://(?=\w|\[[0-9a-f]*:[0-9a-f:.]+\])"
+    rf"(?:{_URL_CHAR}|\[{_URL_CHAR}*\])+",
     re.IGNORECASE,
 )
 # A list line: marker, one space, text. Rules such as "* * *" are not items.
@@ -151,51 +152,48 @@ def _escape_body(text: str) -> str:
     return escaped.replace("&#x27;", "&#39;")
 
 
-def _trim_url(url: str) -> str:
-    """Drop sentence punctuation and unbalanced closers from the end of a URL."""
+def _trim_url(url: str, quoted: bool) -> str:
+    """Drop sentence punctuation and unbalanced closers from the end of a URL.
+
+    ``quoted`` means an apostrophe opens right before the URL.
+    """
     surplus = {
         ")": url.count(")") - url.count("("),
-        "]": url.count("]") - url.count("["),
-        "'": url.count("'") % 2,
+        "'": 1 if quoted else url.count("'") % 2,
     }
     end = len(url)
-    while (char := url[end - 1]) in ".,;:!?" or surplus.get(char, 0) > 0:
+    while (char := url[end - 1]) in ".,;:!?*…" or surplus.get(char, 0) > 0:
         if char in surplus:
             surplus[char] -= 1
         end -= 1
     return url[:end]
 
 
-def _link_spans(text: str) -> List[MarkupSpan]:
-    """Locate the bare http(s) URLs in raw text, with the anchor for each."""
-    spans = []
-    for match in _URL_RE.finditer(text):
-        url = _trim_url(match.group())
-        safe_url = _escape_body(url)
-        anchor = f'<a href="{safe_url}">{safe_url}</a>'
-        spans.append((match.start(), match.start() + len(url), anchor))
-    return spans
-
-
-def _apply_markup(text: str, spans: List[MarkupSpan]) -> str:
-    """Escape raw text, substituting the ready-made markup of each span."""
+def _link_urls(text: str) -> str:
+    """Escape raw text, turning its bare http(s) URLs into anchors."""
     parts = []
     pos = 0
-    for start, end, markup in spans:
-        parts += [_escape_body(text[pos:start]), markup]
-        pos = end
+    for match in _URL_RE.finditer(text):
+        start = match.start()
+        url = _trim_url(match.group(), quoted=text.endswith("'", 0, start))
+        safe_url = _escape_body(url)
+        parts += [
+            _escape_body(text[pos:start]),
+            f'<a href="{safe_url}">{safe_url}</a>',
+        ]
+        pos = start + len(url)
     parts.append(_escape_body(text[pos:]))
     return "".join(parts)
 
 
 def _line_to_html(line: str) -> str:
     """Convert the text of one line (or list item) to inline HTML."""
-    # HTML collapses ASCII spaces; preserve indentation and spacing. Markup never
-    # starts, ends or doubles a space, so this only touches the text.
+    # HTML collapses ASCII spaces; preserve indentation and spacing. An anchor
+    # never starts, ends or doubles a space, so this only touches the text.
     return re.sub(
         r"^ +| +$| {2,}",
         lambda match: "&nbsp;" * len(match.group()),
-        _apply_markup(line, _link_spans(line)),
+        _link_urls(line),
     )
 
 
@@ -228,15 +226,16 @@ def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs().split("\n")
     parts = []
     open_tag = ""
-    last_number = 0
+    last_number = shown = 0
     items = [None] * len(lines) if verbatim else _match_list_items(lines)
     for line, item in zip(lines, items):
         number = int(item["number"] or 0) if item else 0
         tag = "" if item is None else "ol" if item["number"] else "ul"
         # A repeated number is the lazy "1. 1. 1." style; any other jump starts
         # a new list so the displayed numbers match the text.
-        renumbered = tag == "ol" and number not in (last_number, last_number + 1)
+        renumbered = tag == "ol" and number not in (last_number, shown + 1)
         ends_list = bool(open_tag) and not tag
+        shown += 1
         if tag != open_tag or renumbered:
             if open_tag:
                 parts.append(f"</{open_tag}>")
@@ -244,6 +243,7 @@ def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
                 start = f' start="{number}"' if tag == "ol" and number != 1 else ""
                 parts.append(f"<{tag}{start}>")
             open_tag = tag
+            shown = number
         last_number = number
         if item:
             parts.append(f"<li>{_line_to_html(line[item.end() :])}</li>")
