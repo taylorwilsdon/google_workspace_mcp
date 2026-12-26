@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any
 
-from gdocs.docs_links import LinkTarget, resolve_link_target
+from gdocs.docs_links import LinkTarget, resolve_link_target, text_run_link
 
 logger = logging.getLogger(__name__)
 
@@ -233,42 +233,22 @@ class _PlainTextRenderer:
     ) -> str:
         """Preserve text runs and annotate chips, breaks, and anchored objects."""
         parts: list[str] = []
-        pending_link: dict[str, Any] | None = None
-        pending_link_parts: list[str] = []
-
-        def flush_link() -> None:
-            nonlocal pending_link
-            if pending_link is not None:
-                parts.append(
-                    self._render_linked_text(
-                        "".join(pending_link_parts),
-                        pending_link,
-                        current_tab_id,
-                    )
-                )
-                pending_link = None
-                pending_link_parts.clear()
-
+        run_text = ""
         elements = paragraph.get("elements", [])
-        for element in elements:
+        for position, element in enumerate(elements):
             if "textRun" in element:
                 text_run = element.get("textRun", {})
-                content = text_run.get("content", "").replace(
+                run_text += text_run.get("content", "").replace(
                     "\ue907", "[Smart Chip: details unavailable from Docs API]"
                 )
                 link = text_run.get("textStyle", {}).get("link")
-                # Annotate contiguous runs of one link once, before trailing newlines.
-                if link:
-                    if link != pending_link:
-                        flush_link()
-                        pending_link = link
-                    pending_link_parts.append(content)
-                else:
-                    flush_link()
-                    parts.append(content)
-                continue
-            flush_link()
-            if "person" in element:
+                # Annotate a link split across runs once, after its final run.
+                if not link or text_run_link(elements, position + 1) != link:
+                    parts.append(
+                        self._render_linked_text(run_text, link, current_tab_id)
+                    )
+                    run_text = ""
+            elif "person" in element:
                 parts.append(self._render_person(element.get("person", {})))
             elif "richLink" in element:
                 parts.append(self._render_rich_link(element.get("richLink", {})))
@@ -324,7 +304,6 @@ class _PlainTextRenderer:
                 if element_type:
                     parts.append(self._unsupported_marker(element_type))
 
-        flush_link()
         text = "".join(parts)
         positioned_ids = paragraph.get("positionedObjectIds", [])
         if positioned_ids:
