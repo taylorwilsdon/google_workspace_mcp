@@ -210,8 +210,8 @@ def _convert_body_to_markdown(
 
             if bullet:
                 if _is_checklist(lists_meta, list_id, nesting):
-                    # shortcut: same-text items with different states are
-                    # ambiguous; align by position if that turns out to matter.
+                    # Same words in both checked states are ambiguous; fall back
+                    # to strikethrough.
                     exported = (checklist_states or {}).get(_checklist_key(text), ())
                     checked = (
                         True in exported if len(exported) == 1 else _is_checked(para)
