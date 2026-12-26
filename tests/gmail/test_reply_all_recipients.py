@@ -1,0 +1,171 @@
+"""Tests for _derive_reply_all_recipients keeping display names from the original headers."""
+
+from __future__ import annotations
+
+from email.message import EmailMessage
+from email.utils import getaddresses
+from typing import Mapping
+
+import pytest
+
+from gmail.gmail_helpers import _derive_reply_all_recipients
+from gmail.gmail_web_mime import format_address_list
+
+ME = "me@example.com"
+
+
+def _derive(
+    target: Mapping[str, str],
+    to: str | None = None,
+    cc: str | None = None,
+    exclude: frozenset[str] = frozenset({ME}),
+) -> tuple[str | None, str | None]:
+    return _derive_reply_all_recipients(target, set(exclude), to, cc)
+
+
+def test_keeps_display_names_and_leaves_bare_addresses_bare() -> None:
+    to, cc = _derive(
+        {
+            "from": "Alice Example <alice@example.com>",
+            "to": f"Me <{ME}>, Bob Builder <bob@example.com>, carol@example.com",
+        }
+    )
+
+    assert to == "Alice Example <alice@example.com>"
+    assert cc == "Bob Builder <bob@example.com>, carol@example.com"
+
+
+def test_leaves_non_ascii_addresses_bare() -> None:
+    to, cc = _derive({"from": "hans@münchen.de", "cc": "Eva <eva@münchen.de>"})
+
+    assert to == "hans@münchen.de"
+    assert cc == "eva@münchen.de"
+    assert format_address_list(cc) == cc
+
+
+def test_decodes_an_encoded_name() -> None:
+    to, _ = _derive({"from": "=?utf-8?q?N=C3=BA=C3=B1ez=2C_J?= <jose@example.com>"})
+
+    assert to == '"Núñez, J" <jose@example.com>'
+    assert format_address_list(to) == "=?utf-8?b?TsO6w7FleiwgSg==?= <jose@example.com>"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "=?bogus?q?abc?=",
+        "\udce9x",
+        "=?é?q?a?=",
+        "=?utf-8?q?=ff?=",
+        "=?utf-8?b?a?=",
+        "=?utf-8?q?=3D=3Futf-8=3Fq=3Fhi=3F=3D=2C_x?=",
+        "=?utf-8?q?=3D=3Futf-8=3Fq=3Fhi=3F=3D?=",
+    ],
+)
+def test_drops_a_name_that_cannot_be_decoded_or_sent(name: str) -> None:
+    assert _derive({"from": f"{name} <jose@example.com>"}) == ("jose@example.com", None)
+
+
+@pytest.mark.parametrize(("encoded", "decoded"), [("a", "a"), ("=C3=A9", "é")])
+def test_strips_control_characters_an_encoded_name_decodes_to(
+    encoded: str, decoded: str
+) -> None:
+    name = f"=?utf-8?q?{encoded}=00=0D=0ABcc=3A_eve=40example.com?="
+
+    assert _derive({"from": f"{name} <jose@example.com>"}) == (
+        f'"{decoded} Bcc: eve@example.com" <jose@example.com>',
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["Ann\u2028Lee", "Ann\x0bLee", "=?utf-8?q?Ann=E2=80=A8Lee?="]
+)
+def test_strips_line_separators_the_attachment_builder_rejects(name: str) -> None:
+    to, _ = _derive({"from": f"{name} <ann@example.com>"})
+    message = EmailMessage()
+    message["To"] = to
+
+    assert message["To"] == "Ann Lee <ann@example.com>"
+
+
+@pytest.mark.parametrize("name", ["Why =? now", "Why =? now ?= later"])
+def test_keeps_a_name_that_only_looks_encoded(name: str) -> None:
+    sender = f"{name} <alice@example.com>"
+    assert _derive({"from": sender}) == (sender, None)
+
+
+def test_quotes_names_with_commas_and_quotes() -> None:
+    to, cc = _derive(
+        {
+            "from": '"Smith, Jane" <jane@example.com>',
+            "to": f'{ME}, "Al \\"Bo\\" Cole" <al@example.com>',
+        }
+    )
+
+    assert to == '"Smith, Jane" <jane@example.com>'
+    assert cc == '"Al \\"Bo\\" Cole" <al@example.com>'
+    # The quoting round-trips: each name parses back to one mailbox.
+    assert getaddresses([to, cc]) == [
+        ("Smith, Jane", "jane@example.com"),
+        ('Al "Bo" Cole', "al@example.com"),
+    ]
+
+
+def test_escapes_quotes_and_backslashes_in_non_ascii_names() -> None:
+    to, cc = _derive(
+        {
+            "from": '"Zoë \\"Zo\\" Smith" <zoe@example.com>',
+            "to": f'{ME}, "Núñez, José \\\\ Pepe" <jose@example.com>',
+        }
+    )
+
+    assert to == '"Zoë \\"Zo\\" Smith" <zoe@example.com>'
+    assert cc == '"Núñez, José \\\\ Pepe" <jose@example.com>'
+    assert getaddresses([to, cc]) == [
+        ('Zoë "Zo" Smith', "zoe@example.com"),
+        ("Núñez, José \\ Pepe", "jose@example.com"),
+    ]
+
+
+def test_keeps_non_ascii_names_and_encodes_them_on_send() -> None:
+    to, cc = _derive(
+        {
+            "from": "José Núñez <jose@example.com>",
+            "to": f"{ME}, דנה כהן <dana@example.com>",
+        }
+    )
+
+    assert to and cc
+    assert getaddresses([to]) == [("José Núñez", "jose@example.com")]
+    assert getaddresses([cc]) == [("דנה כהן", "dana@example.com")]
+    assert (
+        format_address_list(to) == "=?utf-8?b?Sm9zw6kgTsO6w7Fleg==?= <jose@example.com>"
+    )
+
+
+def test_dedup_is_case_insensitive_and_keeps_the_first_name() -> None:
+    to, cc = _derive(
+        {
+            "from": "Alice Example <alice@example.com>",
+            "to": f"{ME}, Bob One <bob@example.com>, Alice Other <ALICE@example.com>",
+            "cc": "Bob Two <Bob@Example.com>",
+        },
+        to="dave@example.com",
+    )
+
+    assert to == "dave@example.com"
+    assert cc == "Alice Example <alice@example.com>, Bob One <bob@example.com>"
+
+
+def test_excludes_self_whatever_its_name_or_case() -> None:
+    to, cc = _derive(
+        {
+            "from": "Alice Example <alice@example.com>",
+            "to": "My Name <ME@example.com>",
+            "cc": "Bob Builder <bob@example.com>",
+        }
+    )
+
+    assert to == "Alice Example <alice@example.com>"
+    assert cc == "Bob Builder <bob@example.com>"

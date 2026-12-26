@@ -275,6 +275,43 @@ async def _list_contacts(
     return response
 
 
+_PEOPLE_BATCH_SIZE = 200  # people.getBatchGet limit
+
+
+async def _member_labels(service: Any, resource_names: List[str]) -> Dict[str, str]:
+    """Map member resource names to "Name <email>" or whichever of the two exists; a failed read keeps the labels read so far."""
+    labels: Dict[str, str] = {}
+    for start in range(0, len(resource_names), _PEOPLE_BATCH_SIZE):
+        try:
+            result = await asyncio.to_thread(
+                service.people()
+                .getBatchGet(
+                    resourceNames=resource_names[start : start + _PEOPLE_BATCH_SIZE],
+                    personFields="names,emailAddresses",
+                )
+                .execute
+            )
+        except Exception as e:
+            reason = (
+                f"HTTP {e.resp.status}"
+                if isinstance(e, HttpError)
+                else type(e).__name__
+            )
+            logger.warning(f"Could not read contact group member names: {reason}")
+            break
+        for resp in result.get("responses", []):
+            person = resp.get("person") or {}
+            names = person.get("names") or [{}]
+            emails = person.get("emailAddresses") or [{}]
+            # Collapse newlines so a name can't add lines to the member list.
+            name = " ".join(names[0].get("displayName", "").split())
+            email = " ".join(emails[0].get("value", "").split())
+            labels[resp.get("requestedResourceName", "")] = (
+                f"{name} <{email}>" if name and email else name or email
+            )
+    return labels
+
+
 # Name fields the People API derives from the structured parts. Sending them
 # back alongside an edited part would conflict with (or override) the edit.
 _DERIVED_NAME_FIELDS = (
