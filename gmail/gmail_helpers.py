@@ -20,16 +20,17 @@ from datetime import datetime, timezone
 from email import message_from_bytes
 from email.errors import (
     CloseBoundaryNotFoundDefect,
+    MessageError,
     MissingHeaderBodySeparatorDefect,
     MultipartInvariantViolationDefect,
     StartBoundaryNotFoundDefect,
 )
-from email.header import Header
+from email.header import Header, decode_header, make_header
 from email.message import Message
 from email.parser import BytesParser
 from email.policy import SMTP
 from email.policy import default as default_email_policy
-from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from email.utils import formataddr, getaddresses, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
 from threading import Lock
 from time import monotonic
@@ -67,6 +68,7 @@ from gmail.gmail_web_mime import (
     format_gmail_date,
     gmail_boundary,
     new_message_html,
+    parse_address_list,
     plain_body_to_html,
 )
 
@@ -800,7 +802,9 @@ def _derive_reply_all_recipients(
 
     To = whoever sent it (Reply-To when set, else From). Cc = every other
     participant, minus `exclude` and minus anyone already in To. Caller-supplied
-    values win, mirroring _derive_reply_headers.
+    values win, mirroring _derive_reply_headers. Derived entries keep the display
+    name from the original header (`Name <addr>`); when an address repeats, the
+    first occurrence's name wins.
 
     `exclude` applies to To as well as Cc, so replying to a message the account
     sent itself derives no recipient rather than addressing the account; the
@@ -816,8 +820,8 @@ def _derive_reply_all_recipients(
     derived_to = to
     if not derived_to:
         derived_to = ", ".join(
-            addr
-            for _name, addr in getaddresses([sender])
+            _format_recipient(name, addr)
+            for name, addr in getaddresses([sender])
             if addr and addr.lower() not in excluded
         )
 
@@ -829,15 +833,35 @@ def _derive_reply_all_recipients(
         # The sender leads the Cc candidates so an explicit `to` that redirects the
         # reply still keeps the person being replied to on it. When To was derived
         # from the sender they are already in `seen`, so this is a no-op there.
-        for _name, addr in getaddresses(
+        for name, addr in getaddresses(
             [sender, target.get("to", ""), target.get("cc", "")]
         ):
             if addr and addr.lower() not in seen:
                 seen.add(addr.lower())
-                others.append(addr)
+                others.append(_format_recipient(name, addr))
         derived_cc = ", ".join(others) or None
 
     return derived_to or None, derived_cc
+
+
+def _format_recipient(name: str, addr: str) -> str:
+    """Return ``Name <addr>``, or the bare address when the send path would reject the name."""
+    if not addr.isascii():
+        return addr
+    try:
+        decoded = str(make_header(decode_header(name)))
+        name = " ".join(decoded.replace("\0", "").split())
+        if name.isascii():
+            recipient = formataddr((name, addr))
+        else:
+            # formataddr would emit one unfolded RFC 2047 word; the send path encodes and folds.
+            escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+            recipient = f'"{escaped}" <{addr}>'
+        format_address_list(recipient)
+        survives = parse_address_list(recipient) == [(None, [(name, addr)])]
+    except (MessageError, LookupError, ValueError):
+        return addr
+    return recipient if survives else addr
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:
@@ -1413,17 +1437,29 @@ def _resolve_direction(direction: TextDirection, text: str) -> str:
 
 
 def _derive_web_bodies(
-    body: str, body_format: Literal["plain", "html"], direction: TextDirection
+    body: str,
+    body_format: Literal["plain", "html"],
+    direction: TextDirection,
+    signature_html: str = "",
+    plain_quote: str = "",
 ) -> tuple[str, str]:
     """Derive the (text/plain, text/html) parts of a Gmail-web compose.
 
     Plain text becomes Gmail's typed ``<div>`` structure inside the direction
     container; HTML is wrapped in that container unless it already starts with
-    one, and its plain part keeps block breaks.
+    one, and its plain part keeps block breaks. The signature carries Gmail's
+    marker in the HTML part. ``plain_quote`` is quoted text following a plain body.
     """
     if body_format == "plain":
-        html_part = plain_body_to_html(body)
-        return body, new_message_html(html_part, _resolve_direction(direction, body))
+        plain_part, html_part = _append_plain_signature(
+            body, plain_body_to_html(body), signature_html
+        )
+        if plain_quote:
+            plain_part = f"{plain_part}\n\n{plain_quote}"
+            html_part = f"{html_part}<div><br></div>{plain_body_to_html(plain_quote)}"
+        resolved = _resolve_direction(direction, plain_part)
+        return plain_part, new_message_html(html_part, resolved)
+    body = _append_html_signature(body, signature_html)
     plain_part = html_to_text_preserving_breaks(body).strip()
     if _LEADING_DIR_DIV_RE.match(body) is None:
         resolved = _resolve_direction(direction, plain_part)
@@ -1711,14 +1747,17 @@ def _build_web_compose_raw(
     reply_target: Optional[Mapping[str, Any]],
     priority: MessagePriority,
     prefix_reply_subject: bool = True,
+    signature_html: str = "",
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
 
-    Both body parts are derived from ``body``; when ``reply_target`` (the
-    parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them.
+    Both body parts are derived from ``body`` and ``signature_html``; when
+    ``reply_target`` (the parent from the thread reply context) is given,
+    Gmail's reply trail is appended to them.
     """
-    plain_part, html_part = _derive_web_bodies(body, body_format, direction)
+    plain_part, html_part = _derive_web_bodies(
+        body, body_format, direction, signature_html
+    )
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
             plain_part, html_part, reply_target
@@ -1796,6 +1835,32 @@ def _wrap_signature_html(signature_html: str) -> str:
         '<div data-smartmail="gmail_signature">'
         f'<div dir="ltr">{signature_html}</div></div>'
     )
+
+
+def _append_html_signature(body: str, signature_html: str) -> str:
+    """Append signature HTML to an HTML body, inside Gmail's signature marker."""
+    if not signature_html.strip():
+        return body
+    separator = _html_signature_separator(body)
+    return f"{body}{separator}{_wrap_signature_html(signature_html)}"
+
+
+def _append_plain_signature(
+    plain_part: str, html_part: str, signature_html: str
+) -> tuple[str, str]:
+    """Append a signature to a plain body and its HTML conversion.
+
+    A signature with no text, such as an image, leaves the text part unchanged.
+    """
+    if not signature_html.strip():
+        return plain_part, html_part
+    has_body = bool(plain_part.strip())
+    signature_text = _signature_html_to_text(signature_html).strip()
+    if signature_text:
+        separator = "\n\n" if has_body else ""
+        plain_part = f"{plain_part}{separator}{signature_text}"
+    separator = "<div><br></div>" if has_body else ""
+    return plain_part, f"{html_part}{separator}{_wrap_signature_html(signature_html)}"
 
 
 async def _get_send_as_entries(service) -> List[Dict[str, Any]]:
