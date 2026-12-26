@@ -327,6 +327,83 @@ async def test_draft_gmail_message_appends_gmail_signature_html():
 
 
 @pytest.mark.asyncio
+async def test_draft_gmail_message_plain_body_marks_signature_in_html_part():
+    mock_service = _mock_gmail_service()
+    mock_service.users().drafts().create().execute.return_value = {"id": "draft_sig"}
+    mock_service.users().settings().sendAs().list().execute.return_value = {
+        "sendAs": [
+            {
+                "sendAsEmail": "user@example.com",
+                "isPrimary": True,
+                "signature": "<div>Best,<br>Alice</div>",
+            }
+        ]
+    }
+
+    await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        to="recipient@example.com",
+        subject="Signature test",
+        body="Body without signature.",
+        include_signature=True,
+    )
+
+    create_kwargs = (
+        mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
+    )
+    parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
+    plain_body = parsed.get_body(preferencelist=("plain",)).get_content()
+    html_body = parsed.get_body(preferencelist=("html",)).get_content().strip()
+
+    assert plain_body.replace("\r\n", "\n").startswith("Body without signature.\n\n")
+    assert "Alice" in plain_body
+    assert html_body == (
+        '<div dir="ltr"><div>Body without signature.</div><div><br></div>'
+        '<div data-smartmail="gmail_signature"><div dir="ltr">'
+        "<div>Best,<br>Alice</div></div></div></div>"
+    )
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_plain_body_keeps_image_only_signature_html():
+    mock_service = _mock_gmail_service()
+    mock_service.users().drafts().create().execute.return_value = {"id": "draft_img"}
+    mock_service.users().settings().sendAs().list().execute.return_value = {
+        "sendAs": [
+            {
+                "sendAsEmail": "user@example.com",
+                "isPrimary": True,
+                "signature": '<img src="https://example.com/logo.png">',
+            }
+        ]
+    }
+
+    await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        to="recipient@example.com",
+        subject="Image signature test",
+        body="Body without signature.",
+        include_signature=True,
+    )
+
+    create_kwargs = (
+        mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
+    )
+    parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
+    plain_body = parsed.get_body(preferencelist=("plain",)).get_content()
+    html_body = parsed.get_body(preferencelist=("html",)).get_content().strip()
+
+    assert plain_body.replace("\r\n", "\n").strip() == "Body without signature."
+    assert html_body == (
+        '<div dir="ltr"><div>Body without signature.</div><div><br></div>'
+        '<div data-smartmail="gmail_signature"><div dir="ltr">'
+        '<img src="https://example.com/logo.png"></div></div></div>'
+    )
+
+
+@pytest.mark.asyncio
 async def test_draft_gmail_message_uses_default_send_as_alias_and_signature():
     mock_service = _mock_gmail_service()
     mock_service.users().drafts().create().execute.return_value = {
@@ -1828,7 +1905,7 @@ async def test_send_gmail_message_reply_all_derives_recipients(cc, expected_cc):
         mock_service.users.return_value.messages.return_value.send.call_args.kwargs
     )
     parsed = _parse_raw_message(send_kwargs["body"]["raw"])
-    assert parsed["To"] == "alice@example.com"
+    assert parsed["To"] == "Alice Example <alice@example.com>"
     assert parsed["Cc"] == expected_cc
 
 
@@ -1898,7 +1975,9 @@ async def test_send_gmail_message_reply_all_moves_sender_to_cc_when_to_is_explic
     parsed = _parse_raw_message(send_kwargs["body"]["raw"])
     assert parsed["To"] == "dave@example.com"
     # Redirecting To must not drop Alice from the reply-all entirely.
-    assert parsed["Cc"] == "alice@example.com, bob@example.com, carol@example.com"
+    assert parsed["Cc"] == (
+        "Alice Example <alice@example.com>, bob@example.com, carol@example.com"
+    )
 
 
 @pytest.mark.asyncio
@@ -2076,7 +2155,7 @@ async def test_draft_gmail_message_reply_all_derives_recipients(cc, expected_cc)
         mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
     )
     parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
-    assert parsed["To"] == "alice@example.com"
+    assert parsed["To"] == "Alice Example <alice@example.com>"
     assert parsed["Cc"] == expected_cc
 
 
