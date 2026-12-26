@@ -180,8 +180,8 @@ class TestLinkTargets:
         ],
     )
     def test_link_before_blank_same_link_runs_preserves_one_annotation(
-        self, runs, expected
-    ):
+        self, runs: tuple[str, ...], expected: str
+    ) -> None:
         """Trailing empty or newline-only same-link runs do not drop the link URL."""
         link = {"url": "https://example.com/ref"}
         doc = {
@@ -190,7 +190,9 @@ class TestLinkTargets:
 
         assert render_doc_to_plain_text(doc) == expected
 
-    def test_link_before_newline_same_link_run_does_not_merge_with_next_link(self):
+    def test_link_before_newline_same_link_run_does_not_merge_with_next_link(
+        self,
+    ) -> None:
         """Each distinct link keeps its own annotation when separated by a blank run."""
         link = {"url": "https://example.com/ref"}
         other = {"url": "https://example.com/other"}
@@ -219,7 +221,9 @@ class TestLinkTargets:
             (("\n", "\n"), "\n\n"),
         ],
     )
-    def test_standalone_blank_link_is_not_annotated(self, runs, expected):
+    def test_standalone_blank_link_is_not_annotated(
+        self, runs: tuple[str, ...], expected: str
+    ) -> None:
         """Empty and newline-only link runs without text emit no link annotation."""
         link = {"url": "https://example.com/ref"}
         doc = {
