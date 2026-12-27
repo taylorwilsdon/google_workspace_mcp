@@ -494,11 +494,12 @@ def _parse_reminders_json(
         if (
             not isinstance(method, str)
             or method.lower() not in ("popup", "email")
-            or not isinstance(minutes, int)
+            or type(minutes) is not int  # True is an int as well
             or not 0 <= minutes <= 40320
         ):
             raise UserInputError(
-                f"[{function_name}] Invalid reminder {json.dumps(reminder)}. {expected}"
+                f"[{function_name}] Invalid reminder: method={method!r}, "
+                f"minutes={minutes!r}. {expected}"
             )
         validated_reminders.append({"method": method.lower(), "minutes": minutes})
 

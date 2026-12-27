@@ -736,6 +736,7 @@ async def _write_event(action, **fields):
         [{"method": "sms", "minutes": 30}],
         [{"method": None, "minutes": 30}],
         [{"method": "popup", "minutes": 40321}],
+        [{"method": "popup", "minutes": True}],
         [{"method": "email", "minutes": 60}, {"method": "popup"}],
         [30],
         [{"method": "popup", "minutes": m} for m in range(6)],
@@ -746,6 +747,16 @@ async def _write_event(action, **fields):
 async def test_manage_event_rejects_unusable_reminders(action, reminders):
     with pytest.raises(UserInputError, match='"method": "popup", "minutes": 30'):
         await _write_event(action, reminders=reminders)
+
+
+@pytest.mark.asyncio
+async def test_manage_event_reminder_error_leaves_out_unrelated_fields():
+    reminder = {"method": "email", "minutes": "30", "recipient": "person@example.com"}
+
+    with pytest.raises(UserInputError, match="minutes='30'") as error:
+        await _write_event("create", reminders=[reminder])
+
+    assert "person@example.com" not in str(error.value)
 
 
 @pytest.mark.asyncio
