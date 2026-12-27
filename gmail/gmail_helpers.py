@@ -941,46 +941,49 @@ def _fill_recipient_names(
 ) -> Optional[str]:
     """Add display names found in the conversation's headers to bare addresses.
 
-    A name the caller gave is kept. A sender's own From name beats what others
-    call them, and newer messages beat older ones. Names in received mail are
-    untrusted: ``_format_recipient`` cleans them, and one containing an "@" is
-    skipped because it could pass for a different address.
+    The caller's other entries stay as written; the list is returned unchanged
+    if sending it with the added names would alter one of them. A sender's own
+    From name beats what others call them, and newer messages beat older ones.
+    Names in received mail are untrusted: ``_format_recipient`` cleans them, and
+    one containing an "@" is skipped because it could pass for a different address.
     """
-    if not value:
-        return value
-    try:
-        groups = parse_address_list(value)
-    except ValueError:
-        return value  # Rejected when the message is built.
-    recipients = getaddresses([value.strip(", \t\r\n")])
-    if [(None, [addr]) for _name, addr in recipients] != [
-        (group, [addr for _name, addr in members]) for group, members in groups
-    ]:
-        return value  # A group list, or one the two parsers read differently.
+    if not value or "\r" in value or "\n" in value:
+        return value  # Line breaks are rejected when the message is built.
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    if "(" in re.sub(quoted, "", value):
+        return value  # Comments can hold commas, and encoding the list drops them.
 
     newest_first = list(messages)[::-1]
+    headers = [message.get("from") for message in newest_first]
+    for message in newest_first:
+        headers += [message.get(field) for field in ("reply_to", "to", "cc")]
     labels: Dict[str, str] = {}
-    for field in ("from", "reply_to", "to", "cc"):
-        for message in newest_first:
-            for name, addr in getaddresses([message.get(field) or ""]):
-                label = _format_recipient(name, addr).removesuffix(f"<{addr}>")
-                # Without a usable name the label is the address itself.
-                if label and "@" not in label:
-                    labels.setdefault(addr.lower(), label)
+    for header in headers:
+        for name, addr in getaddresses([header or ""]):
+            label = _format_recipient(name, addr).removesuffix(f"<{addr}>")
+            # Without a usable name the label is the address itself.
+            if label and "@" not in label:
+                labels.setdefault(addr.lower(), label)
 
-    if not any(not name and addr.lower() in labels for name, addr in recipients):
+    entries = []
+    for entry in re.findall(rf'(?:{quoted}|[^",])+', value):
+        addr = entry.strip(" \t<>")
+        label = labels.get(addr.lower())
+        entries.append(f"{label}<{addr}>" if label else entry.strip())
+    filled = ", ".join(filter(None, entries))
+
+    try:
+        before = parse_address_list(value)
+        sent = format_address_list(filled).replace("\r\n", "")
+        after = parse_address_list(sent)
+    except ValueError:
         return value
-    filled = []
-    for name, addr in recipients:
-        if name:
-            recipient = _format_recipient(name, addr)
-            if recipient == addr:
-                return value  # Rewriting the list would drop the caller's name.
-            filled.append(recipient)
-        else:
-            label = labels.get(addr.lower())
-            filled.append(f"{label}<{addr}>" if label else addr)
-    return ", ".join(filled)
+    if len(before) != len(after):
+        return value
+    for (group, old), (_group, new) in zip(before, after):
+        if group is not None or old not in (new, [("", addr) for _name, addr in new]):
+            return value  # A group list, or a caller's entry would change.
+    return filled
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:

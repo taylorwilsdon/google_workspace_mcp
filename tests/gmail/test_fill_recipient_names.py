@@ -11,7 +11,7 @@ import pytest
 
 from gmail.gmail_helpers import _fill_recipient_names
 from gmail.gmail_tools import draft_gmail_message, send_gmail_message
-from gmail.gmail_web_mime import format_address_list
+from gmail.gmail_web_mime import format_address_list, parse_address_list
 
 ME = "me@example.com"
 ALICE = {"from": "Alice Example <alice@example.com>"}
@@ -62,7 +62,6 @@ def test_fills_only_the_bare_addresses_of_a_list() -> None:
         "Team: alice@example.com;",
         "alice@example.com; bob@example.com",
         "alice@example.com, Bob <",
-        "alice@example.com, =?utf-8?q?=ff?= <bob@example.com>",
     ],
 )
 def test_returns_other_values_unchanged(value: str | None) -> None:
@@ -84,6 +83,89 @@ def test_prefers_the_newest_from_name_over_names_given_by_others() -> None:
         _fill_recipient_names("alice@example.com", messages)
         == "New Alice <alice@example.com>"
     )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "alice@example.com,, carol@example.com",
+        "alice@example.com, , carol@example.com",
+        ",alice@example.com,carol@example.com,,",
+    ],
+)
+def test_skips_empty_list_elements(value: str) -> None:
+    assert (
+        _fill_recipient_names(value, [ALICE])
+        == "Alice Example <alice@example.com>, carol@example.com"
+    )
+
+
+def test_a_newer_cc_name_beats_an_older_to_name() -> None:
+    messages = [
+        {"to": "Old Alice <alice@example.com>"},
+        {"cc": "New Alice <alice@example.com>"},
+    ]
+
+    assert (
+        _fill_recipient_names("alice@example.com", messages)
+        == "New Alice <alice@example.com>"
+    )
+
+
+def test_an_old_from_name_beats_every_newer_other_name() -> None:
+    messages = [
+        {"from": "Alice Example <alice@example.com>"},
+        {"reply_to": "Desk <alice@example.com>", "cc": "Al <alice@example.com>"},
+    ]
+
+    assert (
+        _fill_recipient_names("alice@example.com", messages)
+        == "Alice Example <alice@example.com>"
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        '"Bob  Smith" <bob@example.com>',
+        '"Smith, alice@example.com, Bob" <bob@example.com>',
+        '"Bob \\"B, C\\" Smith" <bob@example.com>',
+        "José Núñez <bob@example.com>",
+        "=?utf-8?q?Jos=C3=A9?= <bob@example.com>",
+        "=?utf-8?q?=ff?= <bob@example.com>",
+    ],
+)
+def test_filling_one_address_keeps_the_callers_other_entries(entry: str) -> None:
+    result = _fill_recipient_names(f"{entry}, alice@example.com", [ALICE])
+
+    assert result == f"{entry}, Alice Example <alice@example.com>"
+    assert (
+        parse_address_list(format_address_list(result))[0]
+        == (parse_address_list(entry)[0])
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        '"Bob  Smith" <bob@example.com>',
+        "=?utf-8?q?=ff?= <bob@example.com>",
+        "bob@example.com (Bob)",
+    ],
+)
+def test_leaves_the_list_alone_when_encoding_it_would_change_a_callers_name(
+    entry: str,
+) -> None:
+    value = f"{entry}, zoe@example.com"
+
+    assert _fill_recipient_names(value, [{"from": "Zoë <zoe@example.com>"}]) == value
+
+
+@pytest.mark.parametrize("name", ["Bob\r\nX-Evil: 1", '"Bob\nSmith"', "Bob\r"])
+def test_leaves_line_breaks_for_the_send_path_to_reject(name: str) -> None:
+    value = f"{name} <bob@example.com>, alice@example.com"
+
+    assert _fill_recipient_names(value, [ALICE]) == value
 
 
 def test_fills_the_users_own_address_like_any_other() -> None:
@@ -216,6 +298,21 @@ async def test_tools_fill_to_cc_and_bcc(
     users = service.users.return_value
     gets = users.threads.return_value.get, users.messages.return_value.get
     assert sum(get.call_count for get in gets) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["send", "draft"])
+async def test_line_breaks_from_the_caller_are_still_rejected(tool: str) -> None:
+    service = _service({"From": "Alice Example <alice@example.com>"})
+
+    with pytest.raises(Exception, match="line breaks not allowed"):
+        await _compose(
+            tool,
+            service,
+            to='"Bob\nSmith" <bob@example.com>, alice@example.com',
+            subject="Hi",
+            thread_id="id1",
+        )
 
 
 @pytest.mark.asyncio
