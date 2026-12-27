@@ -936,6 +936,53 @@ def _format_recipient(name: str, addr: str) -> str:
     return recipient if survives else addr
 
 
+def _fill_recipient_names(
+    value: Optional[str], messages: Iterable[Mapping[str, Any]]
+) -> Optional[str]:
+    """Add display names found in the conversation's headers to bare addresses.
+
+    A name the caller gave is kept. A sender's own From name beats what others
+    call them, and newer messages beat older ones. Names in received mail are
+    untrusted: ``_format_recipient`` cleans them, and one containing an "@" is
+    skipped because it could pass for a different address.
+    """
+    if not value:
+        return value
+    try:
+        groups = parse_address_list(value)
+    except ValueError:
+        return value  # Rejected when the message is built.
+    recipients = getaddresses([value.strip(", \t\r\n")])
+    if [(None, [addr]) for _name, addr in recipients] != [
+        (group, [addr for _name, addr in members]) for group, members in groups
+    ]:
+        return value  # A group list, or one the two parsers read differently.
+
+    newest_first = list(messages)[::-1]
+    labels: Dict[str, str] = {}
+    for field in ("from", "reply_to", "to", "cc"):
+        for message in newest_first:
+            for name, addr in getaddresses([message.get(field) or ""]):
+                label = _format_recipient(name, addr).removesuffix(f"<{addr}>")
+                # Without a usable name the label is the address itself.
+                if label and "@" not in label:
+                    labels.setdefault(addr.lower(), label)
+
+    if not any(not name and addr.lower() in labels for name, addr in recipients):
+        return value
+    filled = []
+    for name, addr in recipients:
+        if name:
+            recipient = _format_recipient(name, addr)
+            if recipient == addr:
+                return value  # Rewriting the list would drop the caller's name.
+            filled.append(recipient)
+        else:
+            label = labels.get(addr.lower())
+            filled.append(f"{label}<{addr}>" if label else addr)
+    return ", ".join(filled)
+
+
 def thread_message_status(message: Mapping[str, Any]) -> str:
     """Return a header suffix such as " [DRAFT, NOT SENT]" for draft or trashed mail."""
     labels = set(message.get("labelIds") or ())

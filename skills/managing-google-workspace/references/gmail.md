@@ -138,6 +138,8 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
 | draft_id | string | no | | Send an existing draft as-is; pass no other content arguments. Needs the gmail.compose scope |
 
+On replies and forwards, a bare to/cc/bcc address gets the display name the conversation's From, Reply-To, To or Cc headers carry for it, when the server reads that conversation; a name you pass is kept.
+
 **Attachment format** (each item is an object):
 - **File path**: `{"path": "path/to/file.pdf"}` -- optionally add `"filename"` and `"mime_type"`. Use forward slashes on all platforms
 - **Base64 content**: `{"content": "base64data", "filename": "doc.pdf"}` -- optionally add `"mime_type"` (must be standard base64, not urlsafe)
