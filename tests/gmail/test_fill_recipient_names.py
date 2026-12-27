@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import time
 from email import message_from_bytes, policy
 from typing import Any
 from unittest.mock import Mock
@@ -60,6 +61,8 @@ def test_fills_only_the_bare_addresses_of_a_list() -> None:
         "Al <alice@example.com>",
         "alice@example.com (Al)",
         "Team: alice@example.com;",
+        "Team: bob@example.com, alice@example.com;, alice@example.com",
+        "Team:;, alice@example.com",
         "alice@example.com; bob@example.com",
         "alice@example.com, Bob <",
     ],
@@ -98,6 +101,22 @@ def test_skips_empty_list_elements(value: str) -> None:
         _fill_recipient_names(value, [ALICE])
         == "Alice Example <alice@example.com>, carol@example.com"
     )
+
+
+@pytest.mark.parametrize("value", ["alice @example.com", "<alice@example.com>"])
+def test_matches_the_parsed_address(value: str) -> None:
+    assert _fill_recipient_names(value, [ALICE]) == "Alice Example <alice@example.com>"
+
+
+@pytest.mark.parametrize(
+    "template", ['"%s', "alice@example.com (%s)", "bob@[%s], alice@example.com"]
+)
+def test_unmatched_quotes_do_not_cause_a_slow_scan(template: str) -> None:
+    value = template % ('\\"' * 20_000)
+    start = time.process_time()
+
+    assert _fill_recipient_names(value, [ALICE]) == value
+    assert time.process_time() - start < 1
 
 
 def test_a_newer_cc_name_beats_an_older_to_name() -> None:
@@ -166,6 +185,15 @@ def test_leaves_line_breaks_for_the_send_path_to_reject(name: str) -> None:
     value = f"{name} <bob@example.com>, alice@example.com"
 
     assert _fill_recipient_names(value, [ALICE]) == value
+
+
+def test_a_malformed_header_does_not_hide_the_other_names() -> None:
+    messages = [ALICE, {"from": "Broken, <", "to": '"Open <x@example.com>'}]
+
+    assert (
+        _fill_recipient_names("alice@example.com", messages)
+        == "Alice Example <alice@example.com>"
+    )
 
 
 def test_fills_the_users_own_address_like_any_other() -> None:

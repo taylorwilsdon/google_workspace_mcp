@@ -949,41 +949,42 @@ def _fill_recipient_names(
     """
     if not value or "\r" in value or "\n" in value:
         return value  # Line breaks are rejected when the message is built.
-    quoted = r'"(?:[^"\\]|\\.)*"'
-    if "(" in re.sub(quoted, "", value):
-        return value  # Comments can hold commas, and encoding the list drops them.
+    try:
+        groups = parse_address_list(value)
+    except ValueError:
+        return value  # Rejected when the message is built.
+    # The closing quote is optional so that unmatched quotes are scanned only once.
+    quoted = r'"(?:[^"\\]|\\.?)*"?'
+    if "(" in re.sub(quoted, "", value) or any(group for group, _members in groups):
+        return value  # Comments and groups can hold commas of their own.
 
     newest_first = list(messages)[::-1]
     headers = [message.get("from") for message in newest_first]
     for message in newest_first:
         headers += [message.get(field) for field in ("reply_to", "to", "cc")]
-    labels: Dict[str, str] = {}
+    names: Dict[str, str] = {}
     for header in headers:
         for name, addr in getaddresses([header or ""]):
-            label = _format_recipient(name, addr).removesuffix(f"<{addr}>")
-            # Without a usable name the label is the address itself.
-            if label and "@" not in label:
-                labels.setdefault(addr.lower(), label)
+            name = parseaddr(_format_recipient(name, addr))[0]
+            if name and "@" not in name:
+                names.setdefault(addr.lower(), name)
 
-    entries = []
-    for entry in re.findall(rf'(?:{quoted}|[^",])+', value):
-        addr = entry.strip(" \t<>")
-        label = labels.get(addr.lower())
-        entries.append(f"{label}<{addr}>" if label else entry.strip())
-    filled = ", ".join(filter(None, entries))
-
+    entries = re.findall(rf'(?:{quoted}|[^",])+', value)
+    entries = [entry.strip() for entry in entries if entry.strip()]
+    given = [mailbox for _group, members in groups for mailbox in members]
+    wanted = [(name or names.get(addr.lower(), ""), addr) for name, addr in given]
+    if wanted == given:
+        return value
     try:
-        before = parse_address_list(value)
-        sent = format_address_list(filled).replace("\r\n", "")
-        after = parse_address_list(sent)
+        filled = ", ".join(
+            entry if old == new else _format_recipient(*new)
+            for entry, old, new in zip(entries, given, wanted, strict=True)
+        )
+        sent = parse_address_list(format_address_list(filled).replace("\r\n", ""))
     except ValueError:
         return value
-    if len(before) != len(after):
-        return value
-    for (group, old), (_group, new) in zip(before, after):
-        if group is not None or old not in (new, [("", addr) for _name, addr in new]):
-            return value  # A group list, or a caller's entry would change.
-    return filled
+    # Sending the list must not change any entry the caller wrote.
+    return filled if sent == [(None, [mailbox]) for mailbox in wanted] else value
 
 
 def thread_message_status(message: Mapping[str, Any]) -> str:
