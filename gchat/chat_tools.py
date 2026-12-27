@@ -29,6 +29,7 @@ from core.utils import (
     hide_local_file_args,
 )
 from gchat.chat_helpers import (
+    _checked_chat_attachments,
     _clean_emails,
     _create_message,
     _execute_chat_request,
@@ -423,18 +424,17 @@ async def send_message(
         return msg
 
     space_note = ""
-    if create_space_name is not None:
-        enforce_recipients(member_emails, "send_message")
-        space_id, space_note = await _setup_space(
-            service, create_space_name, member_emails
-        )
-
     message_body = {"text": message_text}
-
-    if attachment_paths:
-        message_body["attachment"] = await _upload_chat_attachments(
-            service, space_id, attachment_paths
-        )
+    async with _checked_chat_attachments(attachment_paths) as files:
+        if create_space_name is not None:
+            enforce_recipients(member_emails, "send_message")
+            space_id, space_note = await _setup_space(
+                service, create_space_name, member_emails
+            )
+        if files:
+            message_body["attachment"] = await _upload_chat_attachments(
+                service, space_id, files, created_space=create_space_name is not None
+            )
 
     request_params = {"parent": space_id, "body": message_body}
 

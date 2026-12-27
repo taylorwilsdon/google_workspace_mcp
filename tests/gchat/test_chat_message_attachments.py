@@ -3,8 +3,12 @@
 import threading
 from unittest.mock import DEFAULT, AsyncMock, Mock
 
+import fastmcp
 import pytest
+from fastmcp.exceptions import ToolError
+from googleapiclient.errors import HttpError
 from googleapiclient.http import _StreamSlice
+from httplib2 import Response
 
 import auth.service_decorator as service_decorator
 from core.server import server
@@ -41,9 +45,10 @@ def allowed_dir(tmp_path, monkeypatch):
 
 async def _send(**kwargs):
     public_fn = getattr(send_message, "fn", send_message)
+    if "create_space_name" not in kwargs:
+        kwargs["space_id"] = "spaces/S"
     return await public_fn(
         user_google_email="test@example.com",
-        space_id="spaces/S",
         message_text="see attached",
         **kwargs,
     )
@@ -289,3 +294,102 @@ async def test_a_file_that_shrank_fails_instead_of_sending_short(
         await _send(attachment_paths=[str(log)])
 
     _messages(chat_service).create.assert_not_called()
+
+
+@pytest.fixture
+def new_space(chat_service):
+    setup = chat_service.spaces.return_value.setup
+    setup.return_value.execute.return_value = {
+        "name": "spaces/NEW",
+        "displayName": "Project",
+    }
+    return setup
+
+
+@pytest.mark.asyncio
+async def test_files_go_to_the_space_just_created(chat_service, new_space, allowed_dir):
+    image = allowed_dir / "image.png"
+    image.write_bytes(b"png")
+    _uploads(chat_service).return_value.execute.return_value = {
+        "attachmentDataRef": {"resourceName": "ref-1"}
+    }
+    _messages(chat_service).create.return_value.execute.return_value = {
+        "name": "spaces/NEW/messages/M",
+        "attachment": [{"contentName": "image.png"}],
+    }
+
+    result = await _send(create_space_name="Project", attachment_paths=[str(image)])
+
+    assert _uploads(chat_service).call_args.kwargs["parent"] == "spaces/NEW"
+    _messages(chat_service).create.assert_called_once_with(
+        parent="spaces/NEW",
+        body={
+            "text": "see attached",
+            "attachment": [{"attachmentDataRef": {"resourceName": "ref-1"}}],
+        },
+    )
+    assert "Created space 'Project' (ID: spaces/NEW)" in result
+    assert "Attachments: 1 (image.png)" in result
+
+
+@pytest.mark.asyncio
+async def test_a_bad_path_creates_no_space(chat_service, new_space, allowed_dir):
+    with pytest.raises(UserInputError, match=r"attachment_paths\[0\]"):
+        await _send(
+            create_space_name="Project",
+            attachment_paths=[str(allowed_dir / "missing.png")],
+        )
+
+    new_space.assert_not_called()
+    chat_service.media.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize(
+    "error, shown_when_masked",
+    [
+        (
+            HttpError(
+                Response({"status": "500"}),
+                b'{"error": {"code": 500, "message": "private detail"}}',
+            ),
+            "HTTP 500",
+        ),
+        (ConnectionError("private detail"), "network error"),
+        (RuntimeError("private detail"), "unexpected error"),
+    ],
+    ids=["http", "network", "unexpected"],
+)
+async def test_a_failed_upload_names_the_space_just_created(
+    chat_service,
+    new_space,
+    allowed_dir,
+    monkeypatch,
+    masked,
+    error,
+    shown_when_masked,
+):
+    monkeypatch.setattr(fastmcp.settings, "mask_error_details", masked)
+    first, second = allowed_dir / "first.png", allowed_dir / "second.png"
+    first.write_bytes(b"png")
+    second.write_bytes(b"png")
+    _uploads(chat_service).return_value.execute.side_effect = [
+        {"attachmentDataRef": {"resourceName": "ref-1"}},
+        error,
+    ]
+
+    with pytest.raises(ToolError) as raised:
+        await _send(
+            create_space_name="Project", attachment_paths=[str(first), str(second)]
+        )
+
+    message = str(raised.value)
+    assert "Created space 'spaces/NEW'" in message
+    assert "attachment_paths[1]" in message
+    assert "Retry with space_id='spaces/NEW'" in message
+    assert ("private detail" in message) is not masked
+    assert (shown_when_masked in message) is masked
+    _messages(chat_service).create.assert_not_called()
+    media = _uploads(chat_service).call_args_list
+    assert all(c.kwargs["media_body"].stream().closed for c in media)

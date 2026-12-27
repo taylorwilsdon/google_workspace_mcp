@@ -14,8 +14,9 @@ import os
 import re
 import ssl
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, BinaryIO, Dict, List, Optional, Tuple
 
 import fastmcp
 from fastmcp.exceptions import ToolError
@@ -813,9 +814,11 @@ class _CheckedSizeReader(io.RawIOBase):
         super().close()
 
 
-def _open_chat_attachments(
-    paths: List[str], limit: int
-) -> List[Tuple[str, str, _CheckedSizeReader]]:
+# One file to attach: its name, MIME type and open view.
+_OpenAttachment = Tuple[str, str, _CheckedSizeReader]
+
+
+def _open_chat_attachments(paths: List[str], limit: int) -> List[_OpenAttachment]:
     """Open every local file to attach, as (filename, MIME type, open view).
 
     Each path goes through the server's local file policy (``ALLOWED_FILE_DIRS``
@@ -824,7 +827,7 @@ def _open_chat_attachments(
     part of a file name: only a blank path is refused. If one path fails, the
     files already opened are closed before the error is raised.
     """
-    opened: List[Tuple[str, str, _CheckedSizeReader]] = []
+    opened: List[_OpenAttachment] = []
     try:
         for index, path in enumerate(paths):
             label = f"attachment_paths[{index}]"
@@ -869,26 +872,49 @@ def _upload_chat_attachment(
     return request.execute()
 
 
-async def _upload_chat_attachments(
-    service: Any, space_id: str, paths: List[str]
-) -> List[Dict[str, Any]]:
-    """Upload local files to space_id and return them as a message's attachment list.
+@asynccontextmanager
+async def _checked_chat_attachments(
+    paths: Optional[List[str]],
+) -> AsyncIterator[List[_OpenAttachment]]:
+    """Check and open every file to attach, and close them all on the way out.
 
-    Every path is checked and opened before the first upload, so a bad path
-    fails the call with nothing uploaded. The files are then sent one at a time
-    in resumable chunks, so memory holds a chunk rather than whole files, and
-    each request is built and executed in a worker thread.
+    Entered before anything is sent to Chat, so a bad path fails the call with
+    no space created and nothing uploaded.
     """
-    limit = _chat_attachment_limit()
-    opened = await asyncio.to_thread(_open_chat_attachments, paths, limit)
+    opened: List[_OpenAttachment] = []
+    if paths:
+        opened = await asyncio.to_thread(
+            _open_chat_attachments, paths, _chat_attachment_limit()
+        )
     try:
-        attachments = []
-        for filename, mime_type, view in opened:
-            response = await asyncio.to_thread(
-                _upload_chat_attachment, service, space_id, filename, mime_type, view
-            )
-            attachments.append({"attachmentDataRef": response["attachmentDataRef"]})
-        return attachments
+        yield opened
     finally:
         for _, _, view in opened:
             view.close()
+
+
+async def _upload_chat_attachments(
+    service: Any, space_id: str, opened: List[_OpenAttachment], created_space: bool
+) -> List[Dict[str, Any]]:
+    """Upload opened files to space_id and return them as a message's attachment list.
+
+    The files are sent one at a time in resumable chunks, so memory holds a
+    chunk rather than whole files, and each request is built and executed in a
+    worker thread. When the space was just created, a failure names that space.
+    """
+    attachments = []
+    for index, (filename, mime_type, view) in enumerate(opened):
+        try:
+            response = await asyncio.to_thread(
+                _upload_chat_attachment, service, space_id, filename, mime_type, view
+            )
+        except Exception as e:
+            if not created_space:
+                raise
+            raise ToolError(
+                f"Created space '{space_id}', but uploading attachment_paths[{index}] "
+                f"failed: {_chat_error_detail(e)}. The message was not sent. Retry "
+                f"with space_id='{space_id}'."
+            ) from e
+        attachments.append({"attachmentDataRef": response["attachmentDataRef"]})
+    return attachments
