@@ -87,6 +87,56 @@ class TestHeaderFooterGuardrails:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "lines", [["Line 1\n", "Line 2\n"], ["\n", "Old Header\n"]]
+    )
+    async def test_update_doc_headers_footers_replaces_all_paragraphs(self, lines):
+        service = Mock()
+        docs_api = service.documents.return_value
+
+        content = []
+        index = 0
+        for line in lines:
+            content.append(
+                {
+                    "startIndex": index,
+                    "endIndex": index + len(line),
+                    "paragraph": {"elements": [{"textRun": {"content": line}}]},
+                }
+            )
+            index += len(line)
+
+        docs_api.get.return_value.execute.return_value = {
+            "documentStyle": {"defaultHeaderId": "hdr-123"},
+            "headers": {"hdr-123": {"content": content}},
+            "footers": {},
+            "body": {"content": []},
+        }
+        docs_api.batchUpdate.return_value.execute.return_value = {"replies": [{}]}
+
+        result = await _unwrap(docs_tools.update_doc_headers_footers)(
+            service=service,
+            user_google_email="user@example.com",
+            document_id="k" * 25,
+            section_type="header",
+            content="New Header",
+        )
+
+        assert "Updated header content" in result
+
+        requests = docs_api.batchUpdate.call_args.kwargs["body"]["requests"]
+        assert len(requests) == 2
+        assert requests[0]["deleteContentRange"]["range"] == {
+            "startIndex": 0,
+            "endIndex": index - 1,
+            "segmentId": "hdr-123",
+        }
+        assert requests[1]["insertText"]["location"] == {
+            "index": 0,
+            "segmentId": "hdr-123",
+        }
+
+    @pytest.mark.asyncio
     async def test_batch_update_doc_duplicate_header_creation_returns_guidance(self):
         service = Mock()
         service.documents.return_value.get.return_value.execute.return_value = {
