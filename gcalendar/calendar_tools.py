@@ -22,6 +22,7 @@ from gcalendar.calendar_helpers import (
     _apply_visibility_if_valid,
     _build_attachment_entries,
     _build_time_boundary,
+    _clear_replaced_boundary_fields,
     _correct_time_format_for_api,
     _create_calendar,
     _format_event_detail_lines,
@@ -736,6 +737,7 @@ async def _modify_event_impl(
                 "recurrence": recurrence,
             },
         )
+        _clear_replaced_boundary_fields(event_body, existing_event)
 
         enforce_event_attendees(
             event_body.get("attendees"), "modify_event", self_email=user_google_email

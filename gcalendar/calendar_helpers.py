@@ -777,6 +777,21 @@ def _build_time_boundary(time_value: str, timezone: Optional[str]) -> Dict[str, 
     return {"dateTime": time_value, "timeZone": timezone}
 
 
+def _clear_replaced_boundary_fields(
+    event_body: Dict[str, Any], existing_event: Dict[str, Any]
+) -> None:
+    """Null the old start/end fields when an update switches all-day and timed.
+
+    ``events.patch`` merges nested objects, so without this the event would keep
+    its old ``date`` next to the new ``dateTime`` (or the reverse).
+    """
+    for field in ("start", "end"):
+        new = event_body.get(field)
+        old = existing_event.get(field)
+        if new and old and ("date" in new) != ("date" in old):
+            event_body[field] = {**dict.fromkeys(old), **new}
+
+
 def _saved_event_times(event: Dict[str, Any]) -> str:
     start = parse_event_boundary(event, "start")
     end = parse_event_boundary(event, "end")
