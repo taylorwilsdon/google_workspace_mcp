@@ -32,6 +32,7 @@ _NORMAL_TEXT = {"namedStyleType": "NORMAL_TEXT"}
 _BLOCK_GAP = {"spaceBelow": {"magnitude": 12, "unit": "PT"}}
 _DOCS_MAX_TABLE_ROWS = 1000
 _DOCS_MAX_TABLE_COLS = 20
+_DOCS_MAX_NESTING_LEVEL = 8
 _LEADING_TABS = re.compile(r"^\t+", re.MULTILINE)
 _DOCS_STRIPPED_CHARS = re.compile(r"[\x00-\x08\x0c-\x1f\ue000-\uf8ff]")
 
@@ -128,6 +129,7 @@ def _emit_requests(tokens, requests, tab_id, start_index):
             open_items: list[bool] = []  # for each open item, whether it has a bullet
             # (start, text, styles, bullet_lines) of blocks to finish after bullets
             unfinished: list[tuple[int, str, list[dict], int]] = []
+            nesting: list[tuple[int, int]] = []  # (bulleted line start, level)
             k = i + 1
             while k < j:
                 item = tokens[k]
@@ -152,6 +154,12 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                     if bullet_lines < text.count("\n") or _LEADING_TABS.search(text):
                         unfinished.append((cursor[0], text, styles, bullet_lines))
                         text, styles = _LEADING_TABS.sub("", text), []
+                    level = min(len(open_items) - 1, _DOCS_MAX_NESTING_LEVEL)
+                    if level:
+                        line_start = cursor[0]
+                        for line in text.split("\n")[:bullet_lines]:
+                            nesting.append((line_start, level))
+                            line_start += _utf16_len(line) + 1
                     requests.append(_build_insert_text(cursor[0], text, tab_id))
                     cursor[0] += _utf16_len(text)
                     requests.extend(styles)
@@ -162,8 +170,15 @@ def _emit_requests(tokens, requests, tab_id, start_index):
                 requests.append(
                     _build_paragraph_style(list_start, list_end, _NORMAL_TEXT, tab_id)
                 )
+                # createParagraphBullets reads each nesting level from leading
+                # tabs and removes them, so later indexes ignore these.
+                for line_start, level in reversed(nesting):
+                    requests.append(
+                        _build_insert_text(line_start, "\t" * level, tab_id)
+                    )
+                tabbed_end = list_end + sum(level for _, level in nesting)
                 # One createParagraphBullets covering the full list range
-                rng = {"startIndex": list_start, "endIndex": list_end}
+                rng = {"startIndex": list_start, "endIndex": tabbed_end}
                 if tab_id:
                     rng["tabId"] = tab_id
                 requests.append(

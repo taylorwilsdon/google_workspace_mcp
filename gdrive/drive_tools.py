@@ -40,6 +40,11 @@ from core.file_limits import (
     page_content_text,
 )
 from core.gcs_attachment_storage import gcs_files_enabled
+from core.recipient_allowlist import (
+    allowlist_active,
+    enforce_drive_access,
+    enforce_public_sharing,
+)
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     IMAGE_MIME_TYPES,
@@ -2522,6 +2527,8 @@ async def manage_drive_access(
             f"Invalid action '{action}'. Must be one of: {', '.join(valid_actions)}"
         )
 
+    enforce_drive_access(action, share_type, share_with, recipients, new_owner_email)
+
     logger.info(
         f"[manage_drive_access] Invoked. Email: '{user_google_email}', "
         f"File ID: '{file_id}', Action: '{action}'"
@@ -2709,18 +2716,20 @@ async def manage_drive_access(
         file_id = resolved_file_id
 
         effective_role = role
-        if not effective_role:
+        if not effective_role or allowlist_active():
             current_permission = await asyncio.to_thread(
                 service.permissions()
                 .get(
                     fileId=file_id,
                     permissionId=permission_id,
                     supportsAllDrives=True,
-                    fields="role",
+                    fields="role, type",
                 )
                 .execute
             )
-            effective_role = current_permission.get("role")
+            if current_permission.get("type") in ("anyone", "domain"):
+                enforce_public_sharing("manage_drive_access")
+            effective_role = role or current_permission.get("role")
 
         update_body: Dict[str, Any] = {"role": effective_role}
         if expiration_time:
@@ -2966,6 +2975,9 @@ async def set_drive_file_permissions(
         raise ValueError(
             f"Invalid link_sharing '{link_sharing}'. Must be one of: {', '.join(sorted(valid_link_sharing))}"
         )
+
+    if link_sharing in {"reader", "commenter", "writer"}:
+        enforce_public_sharing("set_drive_file_permissions")
 
     resolved_file_id, file_metadata = await resolve_drive_item(
         service, file_id, extra_fields="name, webViewLink"

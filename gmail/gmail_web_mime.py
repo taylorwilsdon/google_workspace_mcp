@@ -38,6 +38,21 @@ _ADDRESS_HEADER = HeaderRegistry()
 _PHRASE_SPECIALS = frozenset('()<>[]:;@\\,."')
 _FORWARD_SEPARATOR = "---------- Forwarded message ---------"
 
+# A bare URL ends at whitespace, at characters never valid in one, at the
+# typographic quotes and CJK punctuation that prose puts right after it, at an
+# unpaired square bracket, and at a separator followed by another URL.
+_URL_CHAR = r"(?:(?![,;]['*]{0,2}https?://)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》\[\]])"
+_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])https?://(?=\w|\[[0-9a-f]*:[0-9a-f:.]+\])"
+    rf"(?:{_URL_CHAR}|\[{_URL_CHAR}*\])+",
+    re.IGNORECASE,
+)
+_ASTERISKS_RE = re.compile(r"\*+")
+# A list line: marker, one space, text. Rules such as "* * *" are not items.
+_LIST_ITEM_RE = re.compile(
+    r"(?:[-*•]|(?P<number>0|[1-9][0-9]{0,2})[.)]) (?=\S)(?![-*• ]+$)"
+)
+
 
 def gmail_boundary() -> str:
     """Return a Gmail-style multipart boundary.
@@ -138,25 +153,116 @@ def _escape_body(text: str) -> str:
     return escaped.replace("&#x27;", "&#39;")
 
 
-def plain_body_to_html(text: str) -> str:
-    """Convert a plain-text body to Gmail's per-line ``<div>`` HTML.
+def _trim_url(url: str, quoted: bool, emphasis: int) -> str:
+    """Drop sentence punctuation and unbalanced closers from the end of a URL.
 
-    Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``.
+    ``quoted`` means an apostrophe opens right before the URL; ``emphasis`` is
+    the number of asterisks still open there.
+    """
+    surplus = {
+        ")": url.count(")") - url.count("("),
+        "'": 1 if quoted else url.count("'") % 2,
+        "*": emphasis,
+    }
+    end = len(url)
+    while (char := url[end - 1]) in ".,;:!?…" or surplus.get(char, 0) > 0:
+        if char in surplus:
+            surplus[char] -= 1
+        end -= 1
+    return url[:end]
+
+
+def _link_urls(text: str) -> str:
+    """Escape raw text, turning its bare http(s) URLs into anchors."""
+    parts = []
+    pos = emphasis = 0
+    for match in _URL_RE.finditer(text):
+        start = match.start()
+        for run in _ASTERISKS_RE.finditer(text, pos, start):
+            if emphasis and not text[run.start() - 1].isspace():
+                emphasis = max(0, emphasis - len(run.group()))
+            elif not text[run.end()].isspace():
+                emphasis += len(run.group())
+        quoted = text.endswith("'", 0, start)
+        url = _trim_url(match.group(), quoted, emphasis)
+        safe_url = _escape_body(url)
+        parts += [
+            _escape_body(text[pos:start]),
+            f'<a href="{safe_url}">{safe_url}</a>',
+        ]
+        pos = start + len(url)
+    parts.append(_escape_body(text[pos:]))
+    return "".join(parts)
+
+
+def _line_to_html(line: str) -> str:
+    """Convert the text of one line (or list item) to inline HTML."""
+    # HTML collapses ASCII spaces; preserve indentation and spacing. An anchor
+    # never starts, ends or doubles a space, so this only touches the text.
+    return re.sub(
+        r"^ +| +$| {2,}",
+        lambda match: "&nbsp;" * len(match.group()),
+        _link_urls(line),
+    )
+
+
+def _match_list_items(lines: List[str]) -> List[Optional[re.Match[str]]]:
+    """Match each line that is a list item; other lines are None.
+
+    A bullet needs another bullet next to it: alone, it is more likely a
+    sign-off such as ``- Ada`` than a list.
+    """
+    items = [_LIST_ITEM_RE.match(line) for line in lines]
+    bullets = [item is not None and not item["number"] for item in items]
+    before, after = [False, *bullets], [*bullets[1:], False]
+    return [
+        None if bullet and not (above or below) else item
+        for item, bullet, above, below in zip(items, bullets, before, after)
+    ]
+
+
+def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
+    """Convert a plain-text body to the HTML Gmail's composer would produce.
+
+    Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``,
+    except the first one after a list, whose own margin already shows that gap.
+    Bare http(s) URLs become links, and consecutive ``- item`` or ``1. item``
+    lines become a list (a lone bullet stays text). ``verbatim`` leaves list
+    markers as text: use it for someone else's message, which a quote or
+    forward must not restructure.
     Returned value is the inner HTML (caller wraps it in the ltr container).
     """
     lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs().split("\n")
     parts = []
-    for line in lines:
-        if line == "":
-            parts.append("<div><br></div>")
+    open_tag = ""
+    last_number = shown = 0
+    items = [None] * len(lines) if verbatim else _match_list_items(lines)
+    for line, item in zip(lines, items):
+        number = int(item["number"] or 0) if item else 0
+        tag = "" if item is None else "ol" if item["number"] else "ul"
+        # A repeated number is the lazy "1. 1. 1." style; any other jump starts
+        # a new list so the displayed numbers match the text.
+        renumbered = tag == "ol" and number not in (last_number, shown + 1)
+        ends_list = bool(open_tag) and not tag
+        shown += 1
+        if tag != open_tag or renumbered:
+            if open_tag:
+                parts.append(f"</{open_tag}>")
+            if tag:
+                start = f' start="{number}"' if tag == "ol" and number != 1 else ""
+                parts.append(f"<{tag}{start}>")
+            open_tag = tag
+            shown = number
+        last_number = number
+        if item:
+            parts.append(f"<li>{_line_to_html(line[item.end() :])}</li>")
+        elif line == "":
+            if not ends_list:
+                parts.append("<div><br></div>")
         else:
-            # HTML collapses ASCII spaces; preserve indentation and spacing.
-            escaped = re.sub(
-                r"^ +| +$| {2,}",
-                lambda match: "&nbsp;" * len(match.group()),
-                _escape_body(line),
-            )
-            parts.append(f"<div>{escaped}</div>")
+            parts.append(f"<div>{_line_to_html(line)}</div>")
+    if open_tag:
+        parts.append(f"</{open_tag}>")
     return "".join(parts)
 
 

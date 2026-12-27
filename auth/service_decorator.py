@@ -36,6 +36,7 @@ from auth.oauth_config import (
     is_service_account_enabled,
     is_trust_gateway_identity,
 )
+from auth.permissions import get_allowed_scopes_set
 from core.context import set_fastmcp_session_id
 from core.telemetry import record_authenticated_user, record_google_principal
 from auth.scopes import (
@@ -308,26 +309,26 @@ def _validate_dwd_domain(email: str, config) -> None:
         )
 
 
-def _widen_drive_scope_for_dwd(scopes: List[str], tool_name: str) -> List[str]:
+def _widen_scopes_for_dwd(scopes: List[str], tool_name: str) -> List[str]:
     """
-    Substitute the full Drive scope for drive.file in service-account mode.
+    Return the scopes to mint a delegated service-account token with.
 
-    drive.file grants access only to files the app created or the user picked
-    through the Drive file picker. A domain-wide-delegation service account never
-    goes through a picker, so under drive.file every Drive write tool gets a bare
-    404 on any pre-existing file. The delegated token carries exactly the scopes
-    requested here, so SCOPE_HIERARCHY never applies, and the effective privilege
-    is governed by the Admin console's DWD scope allowlist regardless.
+    drive.file becomes drive, since delegation never goes through the file picker
+    that grants drive.file access to existing files. gmail.compose gains
+    gmail.readonly unless --permissions excludes it.
     """
-    if DRIVE_FILE_SCOPE not in scopes:
-        return scopes
-
     widened = [DRIVE_SCOPE if s == DRIVE_FILE_SCOPE else s for s in scopes]
-    logger.debug(
-        f"[{tool_name}] Service-account mode: requesting {DRIVE_SCOPE} in place of "
-        f"{DRIVE_FILE_SCOPE}, which cannot reach pre-existing files under "
-        "domain-wide delegation. Authorize it in the Admin console DWD scope list."
-    )
+    if GMAIL_COMPOSE_SCOPE in scopes and not has_required_scopes(
+        scopes, [GMAIL_READONLY_SCOPE]
+    ):
+        allowed = get_allowed_scopes_set()
+        if allowed is None or GMAIL_READONLY_SCOPE in allowed:
+            widened.append(GMAIL_READONLY_SCOPE)
+    if widened != scopes:
+        logger.debug(
+            f"[{tool_name}] Service-account mode: requesting {widened} in place of "
+            f"{scopes}. Authorize them in the Admin console DWD scope list."
+        )
     return widened
 
 
@@ -371,7 +372,7 @@ async def _authenticate_service(
             target_email = principal
 
         credentials = _get_service_account_credentials(
-            _widen_drive_scope_for_dwd(resolved_scopes, tool_name), target_email
+            _widen_scopes_for_dwd(resolved_scopes, tool_name), target_email
         )
         service = build_google_service(service_name, service_version, credentials)
         logger.info(
@@ -709,6 +710,15 @@ def _handle_token_refresh_error(
     Returns:
         A user-friendly error message with instructions for reauthentication
     """
+    if is_service_account_enabled():
+        return (
+            f"Google refused the service-account token for {user_email}: {error}. "
+            "Check that the user exists in the Workspace domain and that every scope "
+            "this tool requests is authorized for the service account's client ID "
+            "under domain-wide delegation in the Admin console. Gmail drafts need "
+            "both gmail.compose and gmail.readonly."
+        )
+
     error_str = str(error)
 
     if (

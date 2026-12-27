@@ -39,6 +39,7 @@ from urllib.parse import quote
 
 import httplib2
 from fastmcp.exceptions import ToolError as ToolExecutionError
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from core.config import get_gmail_timezone
@@ -47,6 +48,7 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
+from core.recipient_allowlist import enforce_recipients, get_recipient_allowlist
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     UserInputError,
@@ -75,6 +77,8 @@ from gmail.gmail_web_mime import (
 logger = logging.getLogger(__name__)
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
+DEFAULT_BINARY_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_BINARY_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_ENTRIES = 128
@@ -425,6 +429,43 @@ async def read_gmail_message_page(
         "body_sha256": digest,
         "scope": "Decoded outer message body, excluding attachments and attached messages.",
     }
+
+
+def format_binary_range(
+    content: bytes, offset: Optional[int], length: Optional[int]
+) -> Dict[str, Any]:
+    """Return one base64 byte range of content with a whole-content sha256."""
+    start = offset or 0
+    total = len(content)
+    if start > total:
+        raise UserInputError(f"offset exceeds total_size ({total} bytes).")
+    chunk = content[start : start + (length or DEFAULT_BINARY_CHUNK_BYTES)]
+    end = start + len(chunk)
+    return {
+        "content_base64": base64.b64encode(chunk).decode("ascii"),
+        "total_size": total,
+        "offset": start,
+        "length": len(chunk),
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "next_offset": end if end < total else None,
+        "complete": end == total,
+    }
+
+
+def attachment_binary_range(
+    encoded: str, offset: Optional[int], length: Optional[int]
+) -> Dict[str, Any]:
+    """Decode Gmail's URL-safe attachment data and return one byte range of it."""
+    try:
+        content = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+    except (binascii.Error, ValueError) as exc:
+        raise UserInputError(
+            "Invalid base64 attachment data returned by Gmail."
+        ) from exc
+    ensure_within_file_size_limit(len(content), kind="attachment")
+    return format_binary_range(content, offset, length)
 
 
 def _validate_label_color(field: str, value: str) -> str:
@@ -821,7 +862,7 @@ def _derive_reply_all_recipients(
     if not derived_to:
         derived_to = ", ".join(
             _format_recipient(name, addr)
-            for name, addr in getaddresses([sender])
+            for name, addr in _parse_original_recipients(sender, excluded)
             if addr and addr.lower() not in excluded
         )
 
@@ -833,15 +874,46 @@ def _derive_reply_all_recipients(
         # The sender leads the Cc candidates so an explicit `to` that redirects the
         # reply still keeps the person being replied to on it. When To was derived
         # from the sender they are already in `seen`, so this is a no-op there.
-        for name, addr in getaddresses(
-            [sender, target.get("to", ""), target.get("cc", "")]
-        ):
-            if addr and addr.lower() not in seen:
-                seen.add(addr.lower())
-                others.append(_format_recipient(name, addr))
+        for header in (sender, target.get("to", ""), target.get("cc", "")):
+            for name, addr in _parse_original_recipients(header, seen):
+                if addr and addr.lower() not in seen:
+                    seen.add(addr.lower())
+                    others.append(_format_recipient(name, addr))
         derived_cc = ", ".join(others) or None
 
     return derived_to or None, derived_cc
+
+
+def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, str]]:
+    """Return the ``(name, addr)`` pairs of one header of the original message.
+
+    One malformed entry makes ``getaddresses`` return no address for the whole list,
+    or an empty one in its place, so raise ``UserInputError`` instead of leaving people
+    off the reply. A list whose other addresses are all `known`, already on the reply
+    or excluded from it, is no error.
+    """
+    # A trailing comma alone is enough for getaddresses to give up.
+    recipients = getaddresses([header.strip(", \t\r\n")])
+    read = {addr.lower() for _name, addr in recipients}
+    # An "@" in a display name that was read comes back with it: nobody is lost there.
+    returned = sum(f"{name}{addr}".count("@") for name, addr in recipients)
+    if "" in read and header.count("@") > returned:
+        # Quoted names, group names and comments address nobody. Mask the
+        # parens inside quoted strings so comment removal cannot span two of them.
+        quoted = r'"(?:[^"\\]|\\.)*"'
+        masked = re.sub(
+            quoted,
+            lambda m: m.group(0).replace("(", "\x00").replace(")", "\x01"),
+            header,
+        )
+        entries = re.sub(quoted + r"(?=\s*[<:])|\([^()]*\)", " ", masked)
+        for part in re.split(r'[\s<>()\[\],;:"]+', entries):
+            if "@" in part and part.strip("'").lower() not in known | read:
+                raise UserInputError(
+                    "Could not read the recipients of the original message. "
+                    "Pass 'to' and 'cc' explicitly without 'reply_all'."
+                )
+    return recipients
 
 
 def _format_recipient(name: str, addr: str) -> str:
@@ -1445,7 +1517,7 @@ def _derive_web_bodies(
 ) -> tuple[str, str]:
     """Derive the (text/plain, text/html) parts of a Gmail-web compose.
 
-    Plain text becomes Gmail's typed ``<div>`` structure inside the direction
+    Plain text becomes Gmail's typed structure inside the direction
     container; HTML is wrapped in that container unless it already starts with
     one, and its plain part keeps block breaks. The signature carries Gmail's
     marker in the HTML part. ``plain_quote`` is quoted text following a plain body.
@@ -1456,7 +1528,8 @@ def _derive_web_bodies(
         )
         if plain_quote:
             plain_part = f"{plain_part}\n\n{plain_quote}"
-            html_part = f"{html_part}<div><br></div>{plain_body_to_html(plain_quote)}"
+            quote_html = plain_body_to_html(plain_quote, verbatim=True)
+            html_part = f"{html_part}<div><br></div>{quote_html}"
         resolved = _resolve_direction(direction, plain_part)
         return plain_part, new_message_html(html_part, resolved)
     body = _append_html_signature(body, signature_html)
@@ -1497,7 +1570,7 @@ def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
     if not plain and html_body:
         plain = html_to_text_preserving_breaks(html_body).strip()
     if not html_body and plain:
-        html_body = plain_body_to_html(plain)
+        html_body = plain_body_to_html(plain, verbatim=True)
     return plain, html_body
 
 
@@ -1877,6 +1950,8 @@ async def _get_send_as_entries(service) -> List[Dict[str, Any]]:
             return []
         logger.error(f"Failed to fetch Gmail send-as settings: {e}", exc_info=True)
         raise _signature_fetch_tool_error(e) from e
+    except RefreshError:
+        raise
     except Exception as e:
         logger.error(f"Failed to fetch Gmail send-as settings: {e}", exc_info=True)
         raise _signature_fetch_tool_error(e) from e
@@ -2109,6 +2184,7 @@ async def update_gmail_filter(
         "criteria": dict(criteria) if criteria else old.get("criteria", {}),
         "action": dict(filter_action) if filter_action else old.get("action", {}),
     }
+    enforce_recipients([body["action"].get("forward")], "manage_gmail_filter")
     created = await asyncio.to_thread(filters.create(userId="me", body=body).execute)
     try:
         await asyncio.to_thread(filters.delete(userId="me", id=filter_id).execute)
@@ -2482,6 +2558,17 @@ def _patch_draft_addressing(
         ) from exc
 
 
+def _raw_draft_message(
+    raw_bytes: bytes, stored_message: Dict[str, Any], is_threaded: bool
+) -> Dict[str, Any]:
+    """Build a draft message resource from RFC 2822 bytes, keeping its thread."""
+    message = {"raw": base64.urlsafe_b64encode(raw_bytes).decode("ascii")}
+    # threadId is not a header, so it does not ride along in the raw bytes.
+    if stored_message.get("threadId") and is_threaded:
+        message["threadId"] = stored_message["threadId"]
+    return message
+
+
 async def _update_draft_addressing(
     service,
     draft_id: str,
@@ -2496,10 +2583,7 @@ async def _update_draft_addressing(
     patched_bytes, is_threaded = _patch_draft_addressing(
         raw_bytes, to=to, cc=cc, bcc=bcc, subject=subject
     )
-    message = {"raw": base64.urlsafe_b64encode(patched_bytes).decode("ascii")}
-    # threadId is not a header, so it does not ride along in the raw bytes.
-    if stored_message.get("threadId") and is_threaded:
-        message["threadId"] = stored_message["threadId"]
+    message = _raw_draft_message(patched_bytes, stored_message, is_threaded)
     return await _execute_draft_request(
         service.users()
         .drafts()
@@ -2508,11 +2592,46 @@ async def _update_draft_addressing(
     )
 
 
+_RECIPIENT_HEADERS = frozenset(
+    {"to", "cc", "bcc", "resent-to", "resent-cc", "resent-bcc"}
+)
+
+
+async def _allowlisted_draft_message(service, draft_id: str) -> Dict[str, Any]:
+    """Return a draft's content for sending once its recipients pass the allowlist."""
+    try:
+        raw_bytes, stored = await _fetch_draft_raw(service, draft_id)
+        checked, is_threaded = _patch_draft_addressing(
+            raw_bytes, to=None, cc=None, bcc=None, subject=None
+        )
+    except UserInputError as exc:
+        raise UserInputError(
+            f"Draft '{draft_id}' was not sent because its recipients could not be "
+            f"checked against the allowlist: {exc}"
+        ) from exc
+    enforce_recipients(
+        [
+            _unfold_header(value)
+            for name, value in message_from_bytes(checked).raw_items()
+            if name.lower() in _RECIPIENT_HEADERS
+        ],
+        "send_gmail_message",
+    )
+    return _raw_draft_message(checked, stored, is_threaded)
+
+
 async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
-    """Send a stored draft via drafts.send, without retries."""
+    """Send a stored draft via drafts.send, without retries.
+
+    With an allowlist the checked bytes are sent, so a concurrent edit to the
+    draft cannot change its recipients after the check.
+    """
+    body: Dict[str, Any] = {"id": draft_id}
+    if get_recipient_allowlist() is not None:
+        body["message"] = await _allowlisted_draft_message(service, draft_id)
     try:
         return await send_message_once(
-            service.users().drafts().send(userId="me", body={"id": draft_id})
+            service.users().drafts().send(userId="me", body=body)
         )
     except HttpError as exc:
         if _http_error_status(exc) == 404:

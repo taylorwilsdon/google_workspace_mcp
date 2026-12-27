@@ -13,6 +13,7 @@ from gdocs.docs_markdown import (
     convert_doc_to_markdown,
     format_comments_appendix,
     format_comments_inline,
+    parse_checklist_states,
     parse_drive_comments,
 )
 
@@ -820,6 +821,20 @@ class TestChecklists:
         md = convert_doc_to_markdown(LIST_DOC)
         assert "[ ]" not in md
         assert "[x]" not in md
+
+    def test_export_state_overrides_strikethrough_guess(self):
+        states = parse_checklist_states(
+            "- [x] **Buy** [groceries](https://example.com)\n- [ ] ~~Walk the dog~~\n"
+        )
+        md = convert_doc_to_markdown(CHECKLIST_DOC, checklist_states=states)
+        assert "- [x] Buy groceries" in md
+        assert "- [ ] ~~Walk the dog~~" in md
+
+    def test_ambiguous_or_missing_export_state_falls_back(self):
+        states = parse_checklist_states("- [x] Buy groceries\n- [ ] Buy groceries\n")
+        md = convert_doc_to_markdown(CHECKLIST_DOC, checklist_states=states)
+        assert "- [ ] Buy groceries" in md
+        assert "- [x] Walk the dog" in md
 
 
 PERSON_CHIP_DOC = {
@@ -1662,6 +1677,51 @@ class TestInlineComments:
         result = format_comments_inline(md, comments)
         assert "text[^c1]" in result
         assert "[^c1]: **Alice**: Note." in result
+
+    @pytest.mark.parametrize("resolved", [True, False])
+    def test_resolved_status_matches_appendix(self, resolved: bool) -> None:
+        comment = {
+            "author": "Alice",
+            "content": "Note.",
+            "anchor_text": "text",
+            "replies": [{"author": "Bob", "content": "Done."}],
+            "resolved": resolved,
+        }
+        inline = format_comments_inline("Some text here.", [comment])
+        appendix = format_comments_inline("No match.", [comment])
+
+        assert "[^c1]: **Alice**" in inline
+        assert ": Note." in inline
+        assert "    - **Bob**: Done." in inline
+        for result in (inline, appendix):
+            assert ("*(Resolved)*" in result) is resolved
+
+    def test_multiline_comment_stays_in_footnote(self) -> None:
+        comment = {
+            "author": "Alice",
+            "content": "First.\n\n\nSecond.",
+            "replies": [{"author": "Bob", "content": "Done.\n\n\nMore."}],
+            "anchor_text": "text",
+            "resolved": True,
+        }
+        result = format_comments_inline("Some text here.", [comment])
+        assert (
+            "[^c1]: **Alice** *(Resolved)*: First.\n\n    Second.\n\n"
+            "    - **Bob**: Done.\n\n        More."
+        ) in result
+
+    def test_trailing_newlines_do_not_end_footnote_before_replies(self) -> None:
+        comment = {
+            "author": "Alice",
+            "content": "Note.\n",
+            "anchor_text": "text",
+            "replies": [
+                {"author": "Bob", "content": "One.\r\n  "},
+                {"author": "Carol", "content": "Two."},
+            ],
+        }
+        result = format_comments_inline("Some text here.", [comment])
+        assert "Note.\n\n    - **Bob**: One.\n\n    - **Carol**: Two." in result
 
     def test_unmatched_goes_to_appendix(self):
         md = "No match."
