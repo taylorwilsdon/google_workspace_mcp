@@ -172,7 +172,7 @@ class _HTMLTextExtractor(HTMLParser):
 
     # Text on either side of these tags is displayed apart, so it must not be
     # glued together once the markup is gone.
-    _SEPARATOR_TAGS = _HTMLBlockTextExtractor._BLOCK_TAGS | {"br", "td", "th"}
+    _SEPARATOR_TAGS = _HTMLBlockTextExtractor._BLOCK_TAGS | {"br", "center", "td", "th"}
 
     def __init__(self):
         super().__init__()

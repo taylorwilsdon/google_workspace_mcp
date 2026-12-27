@@ -314,6 +314,7 @@ class TestFormatBodyContentTextMode:
                 "Total 250 EUR Due 12/31",
             ),
             ("<ul><li>100<li>250</ul>", "100 250"),
+            ("<center>Sale</center><center>Today</center>", "Sale Today"),
             ("<p>in<b>line</b> <i>tags</i></p>", "inline tags"),
         ],
     )
