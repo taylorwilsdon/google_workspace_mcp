@@ -617,12 +617,12 @@ async def _modify_event_impl(
                     "[modify_event] Custom reminders provided - disabling default reminders"
                 )
 
+            # A patch keeps an array it doesn't mention, so [] has to be sent.
             validated_reminders = _parse_reminders_json(reminders, "modify_event")
-            if validated_reminders:
-                reminder_data["overrides"] = validated_reminders
-                logger.info(
-                    f"[modify_event] Updated reminders with {len(validated_reminders)} custom reminders"
-                )
+            reminder_data["overrides"] = validated_reminders
+            logger.info(
+                f"[modify_event] Updated reminders with {len(validated_reminders)} custom reminders"
+            )
 
         event_body["reminders"] = reminder_data
 

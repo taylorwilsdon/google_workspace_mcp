@@ -772,15 +772,19 @@ async def test_manage_event_reminder_error_leaves_out_unrelated_fields():
             '[{"method": "popup", "minutes": 30}]',
             [{"method": "popup", "minutes": 30}],
         ),
-        ([], None),
-        ("[]", None),
+        ([], []),
+        ("[]", []),
     ],
 )
 async def test_manage_event_accepts_usable_reminders(action, reminders, overrides):
     body = await _write_event(action, reminders=reminders)
 
     assert body["reminders"]["useDefault"] is False
-    assert body["reminders"].get("overrides") == overrides
+    if action == "update":
+        # A patch keeps an array it doesn't mention, so [] has to be sent.
+        assert body["reminders"]["overrides"] == overrides
+    else:
+        assert body["reminders"].get("overrides", []) == overrides
 
 
 @pytest.mark.asyncio
