@@ -71,6 +71,7 @@ from gmail.gmail_helpers import (
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
     MessagePriority,
+    _HTMLBlockTextExtractor,
     _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
     _append_html_signature,
@@ -169,6 +170,10 @@ CONTENT_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-@]*$")
 class _HTMLTextExtractor(HTMLParser):
     """Extract readable text from HTML using stdlib."""
 
+    # Text on either side of these tags is displayed apart, so it must not be
+    # glued together once the markup is gone.
+    _SEPARATOR_TAGS = _HTMLBlockTextExtractor._BLOCK_TAGS | {"br", "td", "th"}
+
     def __init__(self):
         super().__init__()
         self._text = []
@@ -178,12 +183,15 @@ class _HTMLTextExtractor(HTMLParser):
         if tag in ("script", "style"):
             self._skip = True
             return
-        if tag == "br" and not self._skip:
+        if tag in self._SEPARATOR_TAGS and not self._skip:
             self._text.append(" ")
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
             self._skip = False
+            return
+        if tag in self._SEPARATOR_TAGS and not self._skip:
+            self._text.append(" ")
 
     def handle_data(self, data):
         if not self._skip:
@@ -1357,8 +1365,7 @@ def _prepare_gmail_message(
         # Include a text/plain fallback so reply drafts and recipients don't
         # depend on clients successfully parsing HTML-only bodies. This is what
         # a non-HTML client actually displays, so block boundaries have to
-        # survive -- _html_to_text() flattens them and would run paragraphs
-        # together ("First paragraph.Second paragraph.").
+        # survive -- _html_to_text() flattens them into a single line.
         if plain_body is None:
             plain_body = html_to_text_preserving_breaks(body).strip()
         message.set_content(plain_body)

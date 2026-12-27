@@ -1083,20 +1083,16 @@ class _HTMLBlockTextExtractor(HTMLParser):
     """Extract text from HTML, preserving block-level line breaks.
 
     _HTMLTextExtractor (in gmail_tools.py) is tuned for *reading* arbitrary
-    message bodies, where flowing single-line text is preferred -- it inserts
-    no separator at all between block elements (</div><div> etc.), and its
+    message bodies, where flowing single-line text is preferred -- it only
+    puts a space between block elements (</div><div> etc.), and its
     get_text() collapses every whitespace run, including newlines, to a
     single space. That is the wrong shape whenever the output has to keep the
     author's structure: Gmail signatures are laid out line-by-line (name /
     title / phone / ...) using <br> or one <div>/<p> per line, and the
     text/plain alternative of an outgoing HTML message has to preserve
     paragraph breaks because it is what non-HTML clients actually display.
-    Run through the general extractor, adjacent lines end up concatenated
-    with zero whitespace between them (e.g. "-Erik" immediately followed by
-    "Erik Holzhauer" with no break at all), which no amount of whitespace
-    collapsing afterward can repair since there was never a separating
-    character to begin with. This extractor treats block boundaries as
-    real newlines and only collapses horizontal whitespace within a line.
+    This extractor treats block boundaries as real newlines and only
+    collapses horizontal whitespace within a line.
     """
 
     # Elements whose boundaries are visible line breaks once the markup is

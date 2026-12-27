@@ -304,6 +304,22 @@ class TestFormatBodyContentTextMode:
     def test_html_to_text_separates_br_text(self):
         assert _html_to_text("<div>Best,<br>Alice</div>") == "Best, Alice"
 
+    @pytest.mark.parametrize(
+        ("html", "expected"),
+        [
+            ("<p>Hi Alice,</p><p>It is paid.</p>Bob", "Hi Alice, It is paid. Bob"),
+            (
+                "<table><tr><td>Total</td><td>250 EUR</td></tr>"
+                "<tr><th>Due</th><td>12/31</td></tr></table>",
+                "Total 250 EUR Due 12/31",
+            ),
+            ("<ul><li>100<li>250</ul>", "100 250"),
+            ("<p>in<b>line</b> <i>tags</i></p>", "inline tags"),
+        ],
+    )
+    def test_html_to_text_separates_blocks_and_cells(self, html, expected):
+        assert _html_to_text(html) == expected
+
     def test_html_to_text_ignores_br_inside_skipped_tags(self):
         assert _html_to_text("<script>x<br>y</script><p>Visible</p>") == "Visible"
 
