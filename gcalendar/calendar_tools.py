@@ -618,11 +618,7 @@ async def _modify_event_impl(
                 )
 
             validated_reminders = _parse_reminders_json(reminders, "modify_event")
-            if reminders and not validated_reminders:
-                logger.warning(
-                    "[modify_event] Reminders provided but failed validation. No custom reminders will be set."
-                )
-            elif validated_reminders:
+            if validated_reminders:
                 reminder_data["overrides"] = validated_reminders
                 logger.info(
                     f"[modify_event] Updated reminders with {len(validated_reminders)} custom reminders"
@@ -1028,7 +1024,8 @@ async def manage_event(
             "https://zoom.us/j/123456789"). Required when conference_provider is set.
         conference_passcode (Optional[str]): Optional passcode for the third-party conference.
         conference_id (Optional[str]): Optional provider-side conference/meeting ID.
-        reminders (Optional[Union[str, List[Dict[str, Any]]]]): Custom reminder objects.
+        reminders (Optional[Union[str, List[Dict[str, Any]]]]): Up to 5 custom reminders,
+            e.g. [{"method": "popup", "minutes": 30}]; method is "popup" or "email". [] means no reminders.
         use_default_reminders (Optional[bool]): Whether to use default reminders.
         transparency (Optional[str]): "opaque" (busy) or "transparent" (free).
         visibility (Optional[str]): "default", "public", "private", or "confidential".
@@ -1084,6 +1081,8 @@ async def manage_event(
             add_google_meet,
         )
         color_id = _resolve_color_id(color_id)
+        if isinstance(reminders, str) and not reminders.strip():
+            reminders = None
 
     if action_lower == "create":
         if not summary or not start_time or not end_time:

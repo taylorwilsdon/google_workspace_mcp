@@ -700,6 +700,110 @@ async def test_manage_event_rejects_unknown_color(color):
     assert mock_service.mock_calls == []
 
 
+async def _write_event(action, **fields):
+    """Run create or update and return the body sent to Google, or None if none was."""
+    mock_service = _create_mock_service()
+    write = (
+        mock_service.events().insert
+        if action == "create"
+        else mock_service.events().patch
+    )
+    write.reset_mock()
+    try:
+        await _unwrap(manage_event)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            action=action,
+            event_id="evt123",
+            summary="Meeting",
+            start_time="2026-04-06T09:00:00Z",
+            end_time="2026-04-06T09:30:00Z",
+            **fields,
+        )
+    except UserInputError:
+        write.assert_not_called()
+        raise
+    return write.call_args[1]["body"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+@pytest.mark.parametrize(
+    "reminders",
+    [
+        [{"minutes": 30}],
+        [{"method": "popup", "minutes": "30"}],
+        [{"method": "sms", "minutes": 30}],
+        [{"method": None, "minutes": 30}],
+        [{"method": "popup", "minutes": 40321}],
+        [{"method": "email", "minutes": 60}, {"method": "popup"}],
+        [30],
+        [{"method": "popup", "minutes": m} for m in range(6)],
+        "30 minutes before",
+        '{"method": "popup", "minutes": 30}',
+    ],
+)
+async def test_manage_event_rejects_unusable_reminders(action, reminders):
+    with pytest.raises(UserInputError, match='"method": "popup", "minutes": 30'):
+        await _write_event(action, reminders=reminders)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+@pytest.mark.parametrize(
+    "reminders, overrides",
+    [
+        (
+            [{"method": "Popup", "minutes": 0}, {"method": "email", "minutes": 40320}],
+            [{"method": "popup", "minutes": 0}, {"method": "email", "minutes": 40320}],
+        ),
+        (
+            '[{"method": "popup", "minutes": 30}]',
+            [{"method": "popup", "minutes": 30}],
+        ),
+        ([], None),
+        ("[]", None),
+    ],
+)
+async def test_manage_event_accepts_usable_reminders(action, reminders, overrides):
+    body = await _write_event(action, reminders=reminders)
+
+    assert body["reminders"]["useDefault"] is False
+    assert body["reminders"].get("overrides") == overrides
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+@pytest.mark.parametrize(
+    "field, value, expected",
+    [
+        ("visibility", "hidden", "'private'"),
+        ("transparency", "free", "'transparent'"),
+    ],
+)
+async def test_manage_event_rejects_unknown_visibility_and_transparency(
+    action, field, value, expected
+):
+    with pytest.raises(UserInputError, match=expected):
+        await _write_event(action, **{field: value})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+async def test_manage_event_accepts_visibility_and_transparency_in_any_case(action):
+    body = await _write_event(action, visibility="Private ", transparency="OPAQUE")
+
+    assert (body["visibility"], body["transparency"]) == ("private", "opaque")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+async def test_manage_event_treats_empty_strings_as_not_provided(action):
+    body = await _write_event(action, reminders="", visibility="", transparency="")
+
+    assert not {"reminders", "visibility", "transparency"} & body.keys()
+
+
 _NY = "America/New_York"
 _SERIES = {
     "id": "series1",

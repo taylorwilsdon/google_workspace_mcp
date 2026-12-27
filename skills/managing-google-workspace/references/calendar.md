@@ -108,6 +108,7 @@ still send some emails when `send_updates="none"`.
 **Reminder format** (each item is a dict):
 - `{"method": "email", "minutes": 30}` -- email reminder 30 minutes before
 - `{"method": "popup", "minutes": 10}` -- popup reminder 10 minutes before
+- At most 5, with `minutes` from 0 to 40320; `[]` means no reminders
 
 ---
 
