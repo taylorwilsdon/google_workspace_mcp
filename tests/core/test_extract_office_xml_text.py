@@ -444,6 +444,22 @@ class TestTabsAndBreaks:
         )
 
 
+class TestNonBreakingHyphen:
+    def test_becomes_a_hyphen_within_a_run(self):
+        run = "<w:r><w:t>Allowed range: 5</w:t><w:noBreakHyphen/><w:t>10 mg</w:t></w:r>"
+        assert (
+            extract_office_xml_text(_docx(f"<w:p>{run}</w:p>"), DOCX_MIME)
+            == "Allowed range: 5-10 mg"
+        )
+
+    def test_joins_text_split_across_runs(self):
+        body = (
+            "<w:p><w:r><w:t>form W</w:t></w:r><w:r><w:noBreakHyphen/></w:r>"
+            "<w:r><w:t>9</w:t></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "form W-9"
+
+
 class TestPowerPoint:
     def test_slide_runs_join_without_a_space(self):
         buf = io.BytesIO()

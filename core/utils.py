@@ -1030,10 +1030,12 @@ def _paragraph_texts(
             "tab",
             "br",
             "cr",
+            "noBreakHyphen",
         }:
             # w:tab under w:pPr/w:tabs is a tab stop, not content.
             if parent_name(node) == "r":
-                piece = "\t" if local_name == "tab" else "\n"
+                # A plain "-" so that a search for "W-9" finds the text.
+                piece = {"tab": "\t", "noBreakHyphen": "-"}.get(local_name, "\n")
         elif namespace in _DRAWINGML_NAMESPACES and local_name == "br":
             if parent_name(node) == "p":
                 piece = "\n"
