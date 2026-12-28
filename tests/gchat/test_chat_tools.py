@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 
 import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
+from googleapiclient.errors import HttpError
 from unittest.mock import AsyncMock, Mock, patch
 import sys
 import os
@@ -959,6 +961,152 @@ async def test_search_messages_raises_transient_error_when_all_spaces_ssl_fail(
             user_google_email="test@example.com",
             query="message",
         )
+
+
+def _mock_search_service(outcomes):
+    """Build a Chat service whose spaces return messages or raise, by space name."""
+
+    def list_messages(**kwargs):
+        outcome = outcomes[kwargs["parent"]]
+        request = Mock()
+        if isinstance(outcome, Exception):
+            request.execute.side_effect = outcome
+        else:
+            request.execute.return_value = {"messages": outcome}
+        return request
+
+    chat_service = Mock()
+    chat_service.spaces().list().execute.return_value = {
+        "spaces": [{"name": name, "displayName": name} for name in outcomes]
+    }
+    chat_service.spaces().messages().list.side_effect = list_messages
+    return chat_service
+
+
+def _http_error(status, reason="forbidden"):
+    content = json.dumps(
+        {"error": {"code": status, "message": reason, "errors": [{"reason": reason}]}}
+    )
+    return HttpError(Mock(status=status, reason=reason), content.encode())
+
+
+@pytest.mark.asyncio
+async def test_search_messages_raises_http_error_when_every_space_fails_alike():
+    """If every space fails the same way, surface Google's error, not no matches."""
+    with pytest.raises(HttpError) as exc_info:
+        await _unwrap(search_messages)(
+            chat_service=_mock_search_service(
+                {"spaces/S1": _http_error(429), "spaces/S2": _http_error(429)}
+            ),
+            people_service=Mock(),
+            user_google_email="test@example.com",
+            query="outage",
+        )
+
+    assert exc_info.value.resp.status == 429
+
+
+@pytest.mark.asyncio
+async def test_search_messages_prefers_quota_error_over_permission_error():
+    """Chat uses 403 for both, and only the quota error says to retry."""
+    quota_error = _http_error(403, "rateLimitExceeded")
+
+    with pytest.raises(HttpError) as exc_info:
+        await _unwrap(search_messages)(
+            chat_service=_mock_search_service(
+                {"spaces/S1": _http_error(403), "spaces/S2": quota_error}
+            ),
+            people_service=Mock(),
+            user_google_email="test@example.com",
+            query="outage",
+        )
+
+    assert exc_info.value is quota_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second_failure, expected",
+    [
+        (_http_error(429), "Skipped 2 spaces due to API errors (HTTP 403, 429)."),
+        (
+            ssl.SSLError("reset"),
+            "Skipped 1 spaces due to API errors (HTTP 403). "
+            "Skipped 1 spaces due to repeated SSL failures.",
+        ),
+    ],
+)
+async def test_search_messages_lists_every_failure_when_spaces_fail_differently(
+    second_failure, expected, monkeypatch
+):
+    """One space's 403 should not hide that the others need a retry."""
+    monkeypatch.setattr("gchat.chat_tools.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(ToolError) as exc_info:
+        await _unwrap(search_messages)(
+            chat_service=_mock_search_service(
+                {"spaces/S1": _http_error(403), "spaces/S2": second_failure}
+            ),
+            people_service=Mock(),
+            user_google_email="test@example.com",
+            query="outage",
+        )
+
+    assert str(exc_info.value) == (
+        f"Could not read any of the 2 spaces searched. {expected}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text, expected",
+    [("outage at noon", "Found 1 messages"), ("lunch", "No messages found")],
+)
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_search_messages_reports_spaces_it_could_not_read(
+    mock_resolve, text, expected, monkeypatch
+):
+    """Skipped spaces are reported whether or not the other spaces matched."""
+    mock_resolve.return_value = "Test User"
+    monkeypatch.setattr("gchat.chat_tools.asyncio.sleep", AsyncMock())
+
+    result = await _unwrap(search_messages)(
+        chat_service=_mock_search_service(
+            {
+                "spaces/S1": [_make_message(text=text)],
+                "spaces/S2": _http_error(403),
+                "spaces/S3": _http_error(403),
+                "spaces/S4": _http_error(429),
+                "spaces/S5": ssl.SSLError("reset"),
+            }
+        ),
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        query="outage",
+    )
+
+    assert expected in result
+    assert "Skipped 3 spaces due to API errors (HTTP 403, 429)." in result
+    assert "Skipped 1 spaces due to repeated SSL failures." in result
+
+
+@pytest.mark.asyncio
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_search_messages_omits_skip_note_when_every_space_was_read(mock_resolve):
+    """A search that read every space should not mention skipped spaces."""
+    mock_resolve.return_value = "Test User"
+
+    result = await _unwrap(search_messages)(
+        chat_service=_mock_search_service(
+            {"spaces/S1": [_make_message(text="outage")], "spaces/S2": []}
+        ),
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        query="outage",
+    )
+
+    assert "Found 1 messages" in result
+    assert "Skipped" not in result
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ import ssl
 from typing import List, Optional
 
 import httpx
+from fastmcp.exceptions import ToolError
 from googleapiclient.errors import HttpError
 
 from mcp.types import ToolAnnotations
@@ -21,7 +22,12 @@ from core.file_limits import FileTooLargeError, download_http_url_bytes
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.recipient_allowlist import enforce_recipients
 from core.server import server
-from core.utils import TransientNetworkError, UserInputError, handle_http_errors
+from core.utils import (
+    TransientNetworkError,
+    UserInputError,
+    handle_http_errors,
+    is_rate_limit_or_quota_error,
+)
 from gchat.chat_helpers import (
     _clean_emails,
     _create_message,
@@ -511,6 +517,8 @@ async def search_messages(
         search_terms.append(time_filter)
     search_desc = " and ".join(search_terms) if search_terms else "all messages"
 
+    skipped_note = ""
+
     # If specific space provided, search within that space
     if space_id:
         space_id = _normalize_space_resource_name(space_id)
@@ -555,7 +563,9 @@ async def search_messages(
             _SEARCH_MESSAGES_MAX_CONCURRENT_SPACE_FETCHES
         )
 
-        async def fetch_space_messages(space: dict) -> tuple[List[dict], bool]:
+        async def fetch_space_messages(
+            space: dict,
+        ) -> tuple[List[dict], Optional[Exception]]:
             try:
                 list_params = {
                     "parent": space.get("name"),
@@ -573,32 +583,55 @@ async def search_messages(
                 msgs = response.get("messages", [])
                 for msg in msgs:
                     msg["_space"] = space
-                return msgs, False
+                return msgs, None
             except HttpError as e:
                 logger.debug(
                     "Skipping space %s during search: %s", space.get("name"), e
                 )
-                return [], False
+                return [], e
             except ssl.SSLError as e:
                 logger.warning(
                     "Skipping space %s during search after repeated SSL failures: %s",
                     space.get("name"),
                     e,
                 )
-                return [], True
+                return [], e
 
         results = await asyncio.gather(
             *(fetch_space_messages(space) for space in spaces_to_search)
         )
-        transient_failures = 0
         messages = []
-        for batch, had_transient_failure in results:
+        http_errors = []
+        transient_failures = 0
+        for batch, error in results:
             messages.extend(batch)
-            transient_failures += int(had_transient_failure)
+            if isinstance(error, HttpError):
+                http_errors.append(error)
+            elif error is not None:
+                transient_failures += 1
         if spaces_to_search and transient_failures == len(spaces_to_search):
             raise TransientNetworkError(
                 "A transient SSL error occurred in 'search_messages' while searching Chat spaces. "
                 "Please try again shortly."
+            )
+        statuses = sorted({error.resp.status for error in http_errors})
+        if http_errors:
+            skipped_note += (
+                f" Skipped {len(http_errors)} spaces due to API errors "
+                f"(HTTP {', '.join(map(str, statuses))})."
+            )
+        if transient_failures:
+            skipped_note += (
+                f" Skipped {transient_failures} spaces due to repeated SSL failures."
+            )
+        if http_errors and len(http_errors) + transient_failures == len(results):
+            if len(statuses) == 1 and not transient_failures:
+                # Chat uses 403 for quota too, and only that error says to retry.
+                raise next(
+                    filter(is_rate_limit_or_quota_error, http_errors), http_errors[0]
+                )
+            raise ToolError(
+                f"Could not read any of the {len(results)} spaces searched.{skipped_note}"
             )
         if len(spaces) > len(spaces_to_search) or spaces_response.get("nextPageToken"):
             context = f"the first {len(spaces_to_search)} accessible spaces"
@@ -611,12 +644,7 @@ async def search_messages(
         messages = [m for m in messages if query_lower in (m.get("text") or "").lower()]
 
     if not messages:
-        suffix = (
-            f" Skipped {transient_failures} spaces due to repeated SSL failures."
-            if "transient_failures" in locals() and transient_failures
-            else ""
-        )
-        return f"No messages found matching '{search_desc}' in {context}.{suffix}"
+        return f"No messages found matching '{search_desc}' in {context}.{skipped_note}"
 
     # Resolve senders sequentially. The underlying googleapiclient/httplib2
     # service objects are not safe to fan out heavily and can trigger SSL churn.
@@ -665,6 +693,8 @@ async def search_messages(
         output.append(
             f"- {' '.join(summary.split())}\n  {_format_search_message_ids(msg)}"
         )
+    if skipped_note:
+        output.append(skipped_note.strip())
 
     return "\n".join(output)
 
