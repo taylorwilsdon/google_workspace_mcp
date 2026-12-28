@@ -80,6 +80,6 @@ Update the publish settings of a form.
 
 **Building forms**: Use `create_form` to create the form first, then call `batch_update_form` with `createItem` requests to add questions and content items. Forms cannot be created with questions in a single step.
 
-**Updating existing questions**: Call `get_form` before modifying a form -- it returns the item IDs you need to target specific questions in `updateItem` and `deleteItem` requests within `batch_update_form`.
+**Updating existing questions**: Call `get_form` before modifying a form -- it returns each item's `itemId` and zero-based `index`. `updateItem`, `moveItem` and `deleteItem` requests within `batch_update_form` locate an item by that index (`location.index`, or `originalLocation.index` for `moveItem`).
 
 **Checking responses**: Use `list_form_responses` to retrieve submissions. Each response includes answers keyed by question ID, so cross-reference with `get_form` to map answers back to questions.

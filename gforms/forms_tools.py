@@ -54,11 +54,14 @@ def _get_question_type(question: Dict[str, Any]) -> str:
 
 
 def _serialize_form_item(item: Dict[str, Any], index: int) -> Dict[str, Any]:
-    """Serialize a Forms item with the key metadata agents need for edits."""
+    """Serialize a Forms item with the key metadata agents need for edits.
+
+    ``index`` is the zero-based position that ``location.index`` expects.
+    """
     serialized_item: Dict[str, Any] = {
         "index": index,
         "itemId": item.get("itemId"),
-        "title": item.get("title", f"Question {index}"),
+        "title": item.get("title", f"Question {index + 1}"),
     }
 
     if item.get("description"):
@@ -234,18 +237,16 @@ async def get_form(service, user_google_email: str, form_id: str) -> str:
     )
 
     items = form.get("items", [])
-    serialized_items = [
-        _serialize_form_item(item, i) for i, item in enumerate(items, 1)
-    ]
+    serialized_items = [_serialize_form_item(item, i) for i, item in enumerate(items)]
 
     items_summary = []
     for serialized_item in serialized_items:
-        item_index = serialized_item["index"]
-        item_title = serialized_item.get("title", f"Item {item_index}")
+        item_number = serialized_item["index"] + 1
+        item_title = serialized_item.get("title", f"Item {item_number}")
         item_type = serialized_item.get("type", "UNKNOWN")
         required_text = " (Required)" if serialized_item.get("required") else ""
         items_summary.append(
-            f"  {item_index}. {item_title} [{item_type}]{required_text}"
+            f"  {item_number}. {item_title} [{item_type}]{required_text}"
         )
 
     items_summary_text = (
