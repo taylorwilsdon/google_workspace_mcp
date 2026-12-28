@@ -834,6 +834,7 @@ def _branch_has_extractable_text(branch: Any) -> bool:
             "tab",
             "br",
             "cr",
+            "noBreakHyphen",
         }:
             parent = parents.get(element)
             if parent is not None and _xml_name(parent.tag)[1] == "r":

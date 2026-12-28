@@ -459,6 +459,15 @@ class TestNonBreakingHyphen:
         )
         assert extract_office_xml_text(_docx(body), DOCX_MIME) == "form W-9"
 
+    def test_choice_with_only_a_hyphen_is_kept(self):
+        body = (
+            "<w:p><w:r><w:t>W</w:t></w:r><w:r><mc:AlternateContent>"
+            '<mc:Choice Requires="wps"><w:r><w:noBreakHyphen/></w:r></mc:Choice>'
+            "<mc:Fallback><w:r><w:t>?</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:r><w:r><w:t>9</w:t></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "W-9"
+
 
 class TestPowerPoint:
     def test_slide_runs_join_without_a_space(self):
