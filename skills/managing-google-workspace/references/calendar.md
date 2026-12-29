@@ -79,7 +79,7 @@ still send some emails when `send_updates="none"`.
 | destination_calendar_id | string | for move | | New organizer calendar ID |
 | description | string | no | | Event description |
 | location | string | no | | Event location |
-| attendees | array | no | | Email strings or attendee objects |
+| attendees | array | no | | Email strings or attendee objects. On update, replaces the guest list; `[]` removes everyone |
 | timezone | string | no | | IANA zone for both boundaries, e.g. `Australia/Melbourne`. Overridden per boundary by `start_timezone`/`end_timezone` |
 | start_timezone | string | no | | IANA zone for the start only (e.g. a flight departing in another zone) |
 | end_timezone | string | no | | IANA zone for the end only |
