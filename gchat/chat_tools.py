@@ -36,6 +36,7 @@ from gchat.chat_helpers import (
     _format_search_message_ids,
     _format_space_members,
     _get_chat_message_json,
+    _message_text,
     _name_spaces,
     _none_if_blank,
     _none_if_null_sentinel,
@@ -193,7 +194,7 @@ async def get_messages(
     message_id: Optional[str] = None,
 ) -> str:
     """
-    Lists Chat messages, or retrieves one message as JSON including cards and buttons.
+    Lists Chat messages with card text and links, or retrieves one message as JSON.
 
     Args:
         message_filter: Optional filter string using the Chat API filter syntax.
@@ -272,7 +273,7 @@ async def get_messages(
             people_service, sender_obj, user_google_email
         )
         create_time = msg.get("createTime", "Unknown Time")
-        text_content = msg.get("text", "No text content")
+        text_content = _message_text(msg) or "No text content"
         msg_name = msg.get("name", "")
 
         output.append(f"[{create_time}] {sender}:")
@@ -480,7 +481,7 @@ async def search_messages(
     max_spaces: int = 10,
 ) -> str:
     """
-    Searches for messages in Google Chat spaces by text content and/or time range.
+    Searches Google Chat spaces by message and card text and/or time range.
 
     Args:
         query: Optional text to search for. If omitted, only time_filter is applied.
@@ -639,17 +640,20 @@ async def search_messages(
             context = "all accessible spaces"
 
     # Client-side text filtering (text: operator is not supported by the API)
-    if query:
-        query_lower = query.lower()
-        messages = [m for m in messages if query_lower in (m.get("text") or "").lower()]
+    query_lower = (query or "").lower()
+    matches = []
+    for msg in messages:
+        text = _message_text(msg)
+        if not query_lower or query_lower in text.lower():
+            matches.append((msg, text))
 
-    if not messages:
+    if not matches:
         return f"No messages found matching '{search_desc}' in {context}.{skipped_note}"
 
     # Resolve senders sequentially. The underlying googleapiclient/httplib2
     # service objects are not safe to fan out heavily and can trigger SSL churn.
     sender_lookup = {}
-    for msg in messages:
+    for msg, _ in matches:
         s = msg.get("sender", {})
         key = s.get("name", "")
         if key and key not in sender_lookup:
@@ -663,23 +667,23 @@ async def search_messages(
     space_names = await _name_spaces(
         chat_service,
         people_service,
-        [msg["_space"] for msg in messages if msg.get("_space")],
+        [msg["_space"] for msg, _ in matches if msg.get("_space")],
         user_google_email,
     )
 
-    output = [f"Found {len(messages)} messages matching '{search_desc}' in {context}:"]
-    for msg in messages:
+    output = [f"Found {len(matches)} messages matching '{search_desc}' in {context}:"]
+    for msg, text_content in matches:
         sender_obj = msg.get("sender", {})
         sender_key = sender_obj.get("name", "")
         sender = sender_map.get(sender_key) or await _resolve_sender(
             people_service, sender_obj, user_google_email
         )
         create_time = msg.get("createTime", "Unknown Time")
-        text_content = msg.get("text", "No text content")
+        text_content = text_content or "No text content"
         space_name = space_names.get(msg.get("_space", {}).get("name"), "Unknown Space")
 
-        # Truncate long messages
-        if len(text_content) > 100:
+        # Keep card details and action links even when they follow a long message.
+        if not msg.get("cardsV2") and len(text_content) > 100:
             text_content = text_content[:100] + "..."
 
         rich_links = _extract_rich_links(msg)

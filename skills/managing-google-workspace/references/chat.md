@@ -22,7 +22,7 @@ Lists one page of Google Chat spaces (rooms and direct messages) accessible to t
 ## Messages
 
 ### get_messages
-Retrieves one page of messages from a Google Chat space; use the `Next page token` from the response as `page_token` to retrieve more.
+Retrieves one page of messages from a Google Chat space, including card headings, text and button links. Use the `Next page token` from the response as `page_token` to retrieve more.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -35,7 +35,7 @@ Retrieves one page of messages from a Google Chat space; use the `Next page toke
 | message_id | string | no | | Full message resource name (e.g. `spaces/X/messages/Y`) from the same space. Returns that one message as JSON, including any cards and buttons, instead of listing messages; listing parameters are ignored |
 
 ### search_messages
-Searches for messages in Google Chat spaces by text content and/or time range.
+Searches Google Chat spaces by message and card text and/or time range. For example, a query for `critical` also finds alerts where the severity appears only in a card.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
