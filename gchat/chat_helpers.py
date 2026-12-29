@@ -324,6 +324,14 @@ async def _format_space_members(
     return "\n".join(lines)
 
 
+def _message_text_body(text: str, markup_syntax: Optional[str]) -> Dict[str, str]:
+    """Build a message body; markupSyntax is sent only when the caller chose one."""
+    body = {"text": text}
+    if markup_syntax:
+        body["markupSyntax"] = f"MARKUP_SYNTAX_{markup_syntax.upper()}"
+    return body
+
+
 def _none_if_null_sentinel(value: Optional[str]) -> Optional[str]:
     """Map the literal "null"/"None" some clients send for an omitted arg to None."""
     if value is not None and value.strip().lower() in ("null", "none"):

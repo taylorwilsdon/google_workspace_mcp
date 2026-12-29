@@ -8,7 +8,7 @@ import base64
 import logging
 import asyncio
 import ssl
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import httpx
 from fastmcp.exceptions import ToolError
@@ -36,6 +36,7 @@ from gchat.chat_helpers import (
     _format_search_message_ids,
     _format_space_members,
     _get_chat_message_json,
+    _message_text_body,
     _name_spaces,
     _none_if_blank,
     _none_if_null_sentinel,
@@ -337,6 +338,7 @@ async def send_message(
     create_space_name: Optional[str] = None,
     member_emails: Optional[List[str]] = None,
     pin: bool = False,
+    markup_syntax: Optional[Literal["markdown", "chat"]] = None,
 ) -> str:
     """
     Sends a message to a Google Chat space, or edits a message already sent there.
@@ -356,6 +358,8 @@ async def send_message(
         member_emails: With create_space_name, email addresses of people (not
             groups) to add to the new space, at most 49. You are added automatically.
         pin: Pin the sent or edited message in its space.
+        markup_syntax: How Chat reads message_text: "markdown" (headings, tables,
+            numbered lists) or "chat". Omit to keep the server default.
 
     Returns:
         str: Confirmation message with the sent or updated message details.
@@ -393,7 +397,7 @@ async def send_message(
             .patch(
                 name=message_name,
                 updateMask="text",
-                body={"text": message_text},
+                body=_message_text_body(message_text, markup_syntax),
             )
             .execute
         )
@@ -417,7 +421,7 @@ async def send_message(
             service, create_space_name, member_emails
         )
 
-    message_body = {"text": message_text}
+    message_body = _message_text_body(message_text, markup_syntax)
 
     request_params = {"parent": space_id, "body": message_body}
 
