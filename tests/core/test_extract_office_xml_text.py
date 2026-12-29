@@ -8,6 +8,8 @@ is worse than no search — it produces a confident "not present" that is wrong.
 import io
 import struct
 import zipfile
+from collections.abc import Callable
+from unittest.mock import Mock
 
 import pytest
 
@@ -960,14 +962,45 @@ class TestChoiceNamespaceScope:
             "CHOICE-1\nFALLBACK-2\nFALLBACK-3\nCHOICE-4"
         )
 
-    def test_choices_in_an_unchanged_scope_share_one_map(self):
+    def test_a_choice_keeps_only_the_prefixes_it_requires(self):
         """Copying the map per Choice cost (prefixes x Choice elements)."""
         root, maps = utils._parse_xml_with_choice_namespaces(self._document().encode())
-        first, second, third, fourth = root.iter(f"{{{self._MC}}}Choice")
-        assert maps[second] is maps[third]
-        assert maps[first] is not maps[second]
-        assert maps[fourth] is not maps[third]
-        assert maps[first] == maps[fourth]
+        assert all(
+            set(maps[choice]) == {"x"} for choice in root.iter(f"{{{self._MC}}}Choice")
+        )
+
+
+class TestDeepNesting:
+    """Extraction work must not grow with the square of the nesting depth."""
+
+    @staticmethod
+    def _calls(monkeypatch: pytest.MonkeyPatch, body: str) -> int:
+        """Extract ``body`` and return how many tag names were examined."""
+        xml_name = Mock(side_effect=utils._xml_name)
+        with monkeypatch.context() as patch:
+            patch.setattr(utils, "_xml_name", xml_name)
+            assert extract_office_xml_text(_docx(body), DOCX_MIME)
+        return xml_name.call_count
+
+    @staticmethod
+    def _nested_runs(depth: int) -> str:
+        return "<w:r>" * depth + "<w:t>x</w:t>" * depth + "</w:r>" * depth
+
+    @staticmethod
+    def _nested_choices(depth: int) -> str:
+        return (
+            '<mc:AlternateContent><mc:Choice Requires="wps">' * depth
+            + _p("<w:r><w:t>x</w:t></w:r>")
+            + "</mc:Choice></mc:AlternateContent>" * depth
+        )
+
+    @pytest.mark.parametrize("build", [_nested_runs, _nested_choices])
+    def test_work_scales_linearly_with_depth(
+        self, monkeypatch: pytest.MonkeyPatch, build: Callable[[int], str]
+    ) -> None:
+        shallow = self._calls(monkeypatch, build(100))
+        deep = self._calls(monkeypatch, build(400))
+        assert deep < shallow * 5
 
 
 STRICT_SHEET_NS = 'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"'

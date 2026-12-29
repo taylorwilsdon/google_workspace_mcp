@@ -1,5 +1,6 @@
 """Tool-level coverage for opt-in semantic context and compatibility."""
 
+import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -153,6 +154,33 @@ async def test_office_extraction_is_unaffected(monkeypatch, preserve_context):
     download.assert_awaited_once()
     extract.assert_called_once()
     docs.documents.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_office_extraction_runs_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drive, docs = _services(
+        {}, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    monkeypatch.setattr(
+        docs_tools, "download_media_bytes", AsyncMock(return_value=b"office bytes")
+    )
+    threads: list[int] = []
+
+    def extract(_content: bytes, _mime_type: str) -> str:
+        threads.append(threading.get_ident())
+        return "Office text"
+
+    monkeypatch.setattr(docs_tools, "extract_office_xml_text", extract)
+    await _unwrap(docs_tools.get_doc_content)(
+        drive_service=drive,
+        docs_service=docs,
+        user_google_email="reader@example.com",
+        document_id="file-1",
+    )
+    assert len(threads) == 1
+    assert threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio

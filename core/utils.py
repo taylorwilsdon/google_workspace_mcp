@@ -679,19 +679,15 @@ def _xml_name(tag: str) -> tuple[Optional[str], str]:
 
 def _parse_xml_with_choice_namespaces(
     xml_content: bytes,
-) -> tuple[Any, dict[Any, dict[str, str]]]:
-    """Parse XML and retain the in-scope prefix map for each mc:Choice.
+) -> tuple[Any, dict[Any, dict[str, Optional[str]]]]:
+    """Parse XML and resolve the prefixes each mc:Choice names in Requires.
 
-    The maps are read-only and may be shared: every mc:Choice that starts while
-    the scope is unchanged gets the SAME dict. Copying the map per element cost
-    (declared prefixes x Choice elements), which a document controls on both
-    sides.
+    Only those prefixes are kept. Copying the whole in-scope map per element
+    costs (declared prefixes x Choice elements), and a document controls both.
     """
     namespaces: dict[str, str] = {}
     namespace_stack: list[tuple[str, Any]] = []
-    choice_namespaces: dict[Any, dict[str, str]] = {}
-    # A copy of `namespaces` as of the last scope change, made on demand.
-    snapshot: Optional[dict[str, str]] = None
+    choice_namespaces: dict[Any, dict[str, Optional[str]]] = {}
     missing = object()
     xml_root = None
 
@@ -703,22 +699,21 @@ def _parse_xml_with_choice_namespaces(
             prefix = prefix or ""
             namespace_stack.append((prefix, namespaces.get(prefix, missing)))
             namespaces[prefix] = uri
-            snapshot = None
         elif event == "end-ns":
             prefix, previous = namespace_stack.pop()
             if previous is missing:
                 namespaces.pop(prefix, None)
             else:
                 namespaces[prefix] = previous
-            snapshot = None
         else:
             element = value
             if xml_root is None:
                 xml_root = element
             if element.tag == f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}Choice":
-                if snapshot is None:
-                    snapshot = namespaces.copy()
-                choice_namespaces[element] = snapshot
+                choice_namespaces[element] = {
+                    prefix: namespaces.get(prefix)
+                    for prefix in element.get("Requires", "").split()
+                }
 
     if xml_root is None:
         raise ET.ParseError("XML member has no root element")
@@ -823,38 +818,34 @@ def _word_related_text_targets(
     return targets
 
 
-def _branch_has_extractable_text(branch: Any) -> bool:
-    """Whether an AlternateContent branch has text or an explicit separator."""
-    parents = {child: parent for parent in branch.iter() for child in parent}
-    for element in branch.iter():
-        namespace, local_name = _xml_name(element.tag)
-        if local_name == "t" and element.text:
-            return True
-        if namespace in _WORDPROCESSINGML_NAMESPACES and local_name in {
-            "tab",
-            "br",
-            "cr",
-        }:
-            parent = parents.get(element)
-            if parent is not None and _xml_name(parent.tag)[1] == "r":
-                return True
-        if namespace in _DRAWINGML_NAMESPACES and local_name == "br":
-            parent = parents.get(element)
-            if parent is not None and _xml_name(parent.tag)[1] == "p":
-                return True
-    return False
+def _text_piece(node: Any, parent: Any) -> Optional[str]:
+    """Text or explicit separator that ``node`` itself contributes, if any."""
+    namespace, local_name = _xml_name(node.tag)
+    if local_name == "t":
+        return node.text or None
+    parent_name = None if parent is None else _xml_name(parent.tag)[1]
+    if namespace in _WORDPROCESSINGML_NAMESPACES and parent_name == "r":
+        # w:tab under w:pPr/w:tabs is a tab stop, not content.
+        return {"tab": "\t", "br": "\n", "cr": "\n"}.get(local_name)
+    if namespace in _DRAWINGML_NAMESPACES and parent_name == "p":
+        return "\n" if local_name == "br" else None
+    return None
 
 
 def _alternate_content_skip_set(
-    xml_root: Any, choice_namespaces: dict[Any, dict[str, str]]
-) -> set[int]:
-    """Return node IDs belonging to unselected mc:AlternateContent branches."""
+    xml_root: Any,
+    choice_namespaces: dict[Any, dict[str, Optional[str]]],
+    nodes_with_text: set[Any],
+) -> set[Any]:
+    """Return the nodes belonging to unselected mc:AlternateContent branches."""
     alternate_tag = f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}AlternateContent"
     choice_tag = f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}Choice"
     fallback_tag = f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}Fallback"
-    skip: set[int] = set()
+    skip: set[Any] = set()
 
     for alternate in xml_root.iter(alternate_tag):
+        if alternate in skip:
+            continue
         children = list(alternate)
         choices = [child for child in children if child.tag == choice_tag]
         fallback = next(
@@ -863,26 +854,22 @@ def _alternate_content_skip_set(
         selected = None
         last_resort = None
         for choice in choices:
-            prefixes = choice.get("Requires", "").split()
-            namespaces = choice_namespaces.get(choice, {})
-            if prefixes and all(
-                namespaces.get(prefix) in _SUPPORTED_TEXT_CHOICE_NAMESPACES
-                for prefix in prefixes
+            if choice not in nodes_with_text:
+                continue
+            required = choice_namespaces.get(choice, {}).values()
+            if required and all(
+                namespace in _SUPPORTED_TEXT_CHOICE_NAMESPACES for namespace in required
             ):
-                if _branch_has_extractable_text(choice):
-                    selected = choice
-                    break
-            elif last_resort is None and _branch_has_extractable_text(choice):
+                selected = choice
+                break
+            if last_resort is None:
                 last_resort = choice
-        if selected is None and fallback is not None:
-            selected = fallback
-        if selected is None and last_resort is not None:
-            selected = last_resort
+        if selected is None:
+            selected = fallback if fallback is not None else last_resort
 
         for branch in choices + ([fallback] if fallback is not None else []):
-            if branch is selected:
-                continue
-            skip.update(id(node) for node in branch.iter())
+            if branch is not selected:
+                skip.update(branch.iter())
 
     return skip
 
@@ -981,34 +968,43 @@ def _spreadsheet_texts(
 
 
 def _paragraph_texts(
-    xml_root: Any, choice_namespaces: dict[Any, dict[str, str]]
+    xml_root: Any, choice_namespaces: dict[Any, dict[str, Optional[str]]]
 ) -> List[str]:
     """Return one line per Word/PowerPoint paragraph.
 
     Runs concatenate without a separator because Word splits tokens across runs.
     A nested text-box paragraph flushes its outer paragraph so XML order holds
     without emitting the nested text twice.
+
+    Every step is linear in the number of elements, however deeply they nest.
     """
-    parents = {child: parent for parent in xml_root.iter() for child in parent}
+    parents: dict[Any, Any] = {}
+    # Closest paragraph ancestor, else nearest non-run container. A parent comes
+    # before its children in document order, so each level extends the last.
+    line_owners: dict[Any, Any] = {}
+    for parent in xml_root.iter():
+        local_name = _xml_name(parent.tag)[1]
+        owner = line_owners.get(parent)
+        in_paragraph = owner is not None and _xml_name(owner.tag)[1] == "p"
+        if local_name == "p" or (local_name != "r" and not in_paragraph):
+            owner = parent
+        for child in parent:
+            parents[child] = parent
+            if owner is not None:
+                line_owners[child] = owner
 
-    def line_owner(node: Any) -> Any:
-        """Closest paragraph ancestor, else nearest non-run container."""
-        cur = parents.get(node)
-        nearest_non_run = None
-        while cur is not None:
-            local_name = _xml_name(cur.tag)[1]
-            if local_name == "p":
-                return cur
-            if nearest_non_run is None and local_name != "r":
-                nearest_non_run = cur
-            cur = parents.get(cur)
-        return nearest_non_run
+    pieces: dict[Any, str] = {}
+    nodes_with_text: set[Any] = set()
+    for node in xml_root.iter():
+        piece = _text_piece(node, parents.get(node))
+        if piece is None:
+            continue
+        pieces[node] = piece
+        while node is not None and node not in nodes_with_text:
+            nodes_with_text.add(node)
+            node = parents.get(node)
 
-    def parent_name(node: Any) -> Optional[str]:
-        parent = parents.get(node)
-        return None if parent is None else _xml_name(parent.tag)[1]
-
-    skip = _alternate_content_skip_set(xml_root, choice_namespaces)
+    skip = _alternate_content_skip_set(xml_root, choice_namespaces, nodes_with_text)
     lines: List[str] = []
     current_owner = None
     current_parts: List[str] = []
@@ -1019,27 +1015,10 @@ def _paragraph_texts(
         if line:
             lines.append(line)
 
-    for node in xml_root.iter():
-        if id(node) in skip:
+    for node, piece in pieces.items():
+        if node in skip:
             continue
-        namespace, local_name = _xml_name(node.tag)
-        piece = None
-        if local_name == "t" and node.text:
-            piece = node.text
-        elif namespace in _WORDPROCESSINGML_NAMESPACES and local_name in {
-            "tab",
-            "br",
-            "cr",
-        }:
-            # w:tab under w:pPr/w:tabs is a tab stop, not content.
-            if parent_name(node) == "r":
-                piece = "\t" if local_name == "tab" else "\n"
-        elif namespace in _DRAWINGML_NAMESPACES and local_name == "br":
-            if parent_name(node) == "p":
-                piece = "\n"
-        if piece is None:
-            continue
-        owner = line_owner(node) or node
+        owner = line_owners.get(node, node)
         if current_owner is not None and owner is not current_owner:
             flush_line()
             current_parts = []
@@ -1068,7 +1047,9 @@ def extract_office_xml_text(file_bytes: bytes, mime_type: str) -> Optional[str]:
 
     try:
         with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
-            parsed_members: dict[str, tuple[Any, dict[Any, dict[str, str]]]] = {}
+            parsed_members: dict[
+                str, tuple[Any, dict[Any, dict[str, Optional[str]]]]
+            ] = {}
             shared_strings: Optional[List[str]] = None
             if mime_type == _DOCX_MIME:
                 document = _parse_xml_with_choice_namespaces(
