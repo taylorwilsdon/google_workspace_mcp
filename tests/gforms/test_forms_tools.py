@@ -693,7 +693,7 @@ async def test_create_form_description_failure_returns_created_form_id():
 
 
 @pytest.mark.asyncio
-async def test_get_form_structured_index_matches_location_index():
+async def test_get_form_structured_index_matches_location_index() -> None:
     """The structured index must be usable as-is in deleteItem/moveItem."""
     mock_service = Mock()
     mock_service.forms().get().execute.return_value = {
