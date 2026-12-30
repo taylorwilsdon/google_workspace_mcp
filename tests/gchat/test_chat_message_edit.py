@@ -195,7 +195,9 @@ async def test_send_message_allows_edit_when_thread_params_coerced_to_null_strin
 
 
 @pytest.mark.asyncio
-async def test_send_message_passes_markup_syntax_on_create_and_patch(chat_service):
+async def test_send_message_passes_markup_syntax_on_create_and_patch(
+    chat_service: Mock,
+) -> None:
     messages = chat_service.spaces.return_value.messages.return_value
     messages.create.return_value.execute.return_value = {
         "name": "spaces/S/messages/MD1",
@@ -230,6 +232,6 @@ async def test_send_message_passes_markup_syntax_on_create_and_patch(chat_servic
     )
     messages.patch.assert_called_once_with(
         name="spaces/S/messages/MD1",
-        updateMask="text",
+        updateMask="text,markupSyntax",
         body={"text": "**Edited**", "markupSyntax": "MARKUP_SYNTAX_MARKDOWN"},
     )

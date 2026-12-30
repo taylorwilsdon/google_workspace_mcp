@@ -357,6 +357,9 @@ async def send_message(
         member_emails: With create_space_name, email addresses of people (not
             groups) to add to the new space, at most 49. You are added automatically.
         pin: Pin the sent or edited message in its space.
+        markup_syntax: Optional Google Chat markup syntax (e.g.
+            ``MARKUP_SYNTAX_MARKDOWN`` or ``MARKUP_SYNTAX_CHAT``). When
+            omitted, Google Chat uses its default syntax.
 
     Returns:
         str: Confirmation message with the sent or updated message details.
@@ -390,15 +393,17 @@ async def send_message(
             )
 
         patch_body = {"text": message_text}
+        update_mask = "text"
         if markup_syntax is not None:
             patch_body["markupSyntax"] = markup_syntax
+            update_mask = "text,markupSyntax"
 
         message = await asyncio.to_thread(
             service.spaces()
             .messages()
             .patch(
                 name=message_name,
-                updateMask="text",
+                updateMask=update_mask,
                 body=patch_body,
             )
             .execute
