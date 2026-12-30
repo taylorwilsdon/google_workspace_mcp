@@ -7,9 +7,14 @@ to simplify the implementation of document editing tools.
 
 import asyncio
 import logging
+from contextlib import closing
 from datetime import datetime, timezone as dt_timezone
 from typing import Dict, Any, Optional, List
 from zoneinfo import ZoneInfo
+
+import google.auth.credentials
+import google_auth_httplib2
+import httplib2
 
 from auth.google_auth import get_google_api_timeout
 
@@ -2355,43 +2360,75 @@ def snapshot_paragraph_range(
 
 
 def request_receipt_range(
-    requests: List[Dict[str, Any]], start_index: int, end_index: int
+    requests: List[Dict[str, Any]],
+    start_index: int,
+    end_index: int,
+    removed_leading_tabs: int = 0,
 ) -> tuple[int, int]:
-    """Widest range covered by built requests, including nested-list shifts.
+    """Return the post-write paragraph range without widening it.
 
-    create_bullet_list_request inserts literal tab characters at paragraph
-    starts before applying createParagraphBullets, so its request range can end
-    after the caller's original end_index. Using the widest range keeps the
-    post-write snapshot from clipping trailing paragraphs.
+    createParagraphBullets removes pre-existing leading tabs as well as any tabs
+    inserted for nesting, so request ranges can end after the final edited
+    paragraph. Callers that know how many pre-existing leading tabs were removed
+    can pass that count; otherwise the caller range remains best-effort without
+    adding an extra document read.
     """
-    starts = [start_index]
-    ends = [end_index]
-    for request in requests:
-        for value in request.values():
-            if not isinstance(value, dict):
-                continue
-            range_obj = value.get("range")
-            if not isinstance(range_obj, dict):
-                continue
-            req_start = range_obj.get("startIndex")
-            req_end = range_obj.get("endIndex")
-            if isinstance(req_start, int) and isinstance(req_end, int):
-                starts.append(req_start)
-                ends.append(req_end)
-    return min(starts), max(ends)
+    if removed_leading_tabs < 0:
+        removed_leading_tabs = 0
+    return start_index, max(start_index, end_index - removed_leading_tabs)
+
+
+def _service_http_credentials(
+    service: Any,
+) -> Optional[google.auth.credentials.Credentials]:
+    """Return credentials owned by the service HTTP object, when present."""
+    http = getattr(service, "_http", None)
+    credentials = getattr(http, "credentials", None)
+    if isinstance(credentials, google.auth.credentials.Credentials):
+        return credentials
+    return None
+
+
+def _execute_document_get(
+    service: Any,
+    get_kwargs: Dict[str, Any],
+    timeout: float,
+) -> Any:
+    """Execute one documents.get on a transport owned by this worker only."""
+    request = service.documents().get(**get_kwargs)
+    credentials = _service_http_credentials(service)
+    if credentials is None:
+        return request.execute()
+    with closing(
+        google_auth_httplib2.AuthorizedHttp(
+            credentials,
+            http=httplib2.Http(timeout=timeout),
+        )
+    ) as transport:
+        request.http = transport
+        return request.execute()
+
+
+async def _run_bounded_document_get(
+    service: Any,
+    get_kwargs: Dict[str, Any],
+    timeout: float,
+) -> Any:
+    """Run one bounded read; a timed-out worker closes its own transport."""
+    return await asyncio.wait_for(
+        asyncio.to_thread(_execute_document_get, service, get_kwargs, timeout),
+        timeout=timeout,
+    )
 
 
 async def get_document_revision(service: Any, document_id: str) -> Optional[str]:
     """Read the pre-write revision with a timeout; never fail the write."""
     try:
         timeout = get_google_api_timeout()
-        doc = await asyncio.wait_for(
-            asyncio.to_thread(
-                service.documents()
-                .get(documentId=document_id, fields="revisionId")
-                .execute
-            ),
-            timeout=timeout,
+        doc = await _run_bounded_document_get(
+            service,
+            {"documentId": document_id, "fields": "revisionId"},
+            timeout,
         )
         if not isinstance(doc, dict):
             raise TypeError("unexpected documents.get response")
@@ -2427,10 +2464,7 @@ async def read_paragraph_write_receipt(
     try:
         timeout = get_google_api_timeout()
         get_kwargs = receipt_get_kwargs(document_id, tab_id, segment_id)
-        doc = await asyncio.wait_for(
-            asyncio.to_thread(service.documents().get(**get_kwargs).execute),
-            timeout=timeout,
-        )
+        doc = await _run_bounded_document_get(service, get_kwargs, timeout)
         if not isinstance(doc, dict):
             raise TypeError("unexpected documents.get response")
         metadata["revision_after"] = doc.get("revisionId")
@@ -2497,5 +2531,10 @@ def format_paragraph_style_receipt(
                 f'{entry["named_style"] or "UNKNOWN"}{bullet}: "{preview}"'
             )
         parts.append("\n")
+    else:
+        parts.append(
+            "\nNo top-level paragraph snapshot available for this range "
+            "(table cells are not inspected)."
+        )
     parts.append(f" Link: {link}")
     return "".join(parts)

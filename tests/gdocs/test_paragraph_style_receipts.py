@@ -2,10 +2,13 @@
 
 import asyncio
 import logging
+import threading
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import Mock
 
 import pytest
+from google.auth.credentials import AnonymousCredentials
 
 from gdocs import docs_helpers, docs_tools
 from gdocs.docs_helpers import (
@@ -97,6 +100,26 @@ def _patch_slow_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(docs_helpers.asyncio, "to_thread", slow_to_thread)
 
 
+def _service_with_isolated_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Mock, Mock, Mock, Mock, Mock, Mock]:
+    service = Mock()
+    service._http = SimpleNamespace(credentials=AnonymousCredentials())
+    request = Mock()
+    service.documents.return_value.get.return_value = request
+    raw_http = Mock()
+    transport = Mock()
+    http_factory = Mock(return_value=raw_http)
+    authorized_factory = Mock(return_value=transport)
+    monkeypatch.setattr(docs_helpers, "httplib2", SimpleNamespace(Http=http_factory))
+    monkeypatch.setattr(
+        docs_helpers,
+        "google_auth_httplib2",
+        SimpleNamespace(AuthorizedHttp=authorized_factory),
+    )
+    return service, request, transport, raw_http, http_factory, authorized_factory
+
+
 class TestReceiptGetKwargs:
     def test_default_body_mask(self) -> None:
         kwargs = receipt_get_kwargs(DOC_ID)
@@ -150,6 +173,67 @@ class TestPreWriteRevisionRead:
 
         assert revision == "rev-1"
         get_mock.assert_called_once_with(documentId=DOC_ID, fields="revisionId")
+
+    @pytest.mark.asyncio
+    async def test_uses_isolated_transport_and_closes_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (
+            service,
+            request,
+            transport,
+            raw_http,
+            http_factory,
+            authorized_factory,
+        ) = _service_with_isolated_transport(monkeypatch)
+        request.execute.return_value = {"revisionId": "rev-1"}
+        monkeypatch.setattr(docs_helpers, "get_google_api_timeout", lambda: 7)
+
+        revision = await get_document_revision(service, DOC_ID)
+
+        assert revision == "rev-1"
+        http_factory.assert_called_once_with(timeout=7)
+        authorized_factory.assert_called_once_with(
+            service._http.credentials, http=raw_http
+        )
+        assert request.http is transport
+        request.execute.assert_called_once_with()
+        transport.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_timed_out_read_closes_isolated_transport_after_worker_finishes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (
+            service,
+            request,
+            transport,
+            _raw_http,
+            _http_factory,
+            _authorized_factory,
+        ) = _service_with_isolated_transport(monkeypatch)
+        release_worker = threading.Event()
+        transport_closed = threading.Event()
+        transport.close.side_effect = transport_closed.set
+
+        def slow_execute() -> Dict[str, Any]:
+            release_worker.wait(timeout=2)
+            return {"revisionId": "rev-1"}
+
+        request.execute.side_effect = slow_execute
+        monkeypatch.setattr(docs_helpers, "get_google_api_timeout", lambda: 0.001)
+
+        try:
+            revision = await get_document_revision(service, DOC_ID)
+            assert revision is None
+            transport.close.assert_not_called()
+        finally:
+            release_worker.set()
+
+        assert await asyncio.wait_for(
+            asyncio.to_thread(transport_closed.wait, 2), timeout=3
+        )
+        transport.close.assert_called_once_with()
 
     @pytest.mark.asyncio
     async def test_returns_none_on_timeout(
@@ -369,6 +453,58 @@ class TestPostWriteReadback:
         assert metadata["affected_range"][0]["text_preview"] == "Header\n"
 
     @pytest.mark.asyncio
+    async def test_uses_isolated_transport_and_closes_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (
+            service,
+            request,
+            transport,
+            raw_http,
+            http_factory,
+            authorized_factory,
+        ) = _service_with_isolated_transport(monkeypatch)
+        request.execute.return_value = {
+            "revisionId": "rev-2",
+            "body": {
+                "content": [_paragraph_element(1, 10, "Title\n", style="HEADING_1")]
+            },
+        }
+        monkeypatch.setattr(docs_helpers, "get_google_api_timeout", lambda: 7)
+
+        metadata = await read_paragraph_write_receipt(service, DOC_ID, 1, 10)
+
+        assert metadata["revision_after"] == "rev-2"
+        assert metadata["readback_available"] is True
+        http_factory.assert_called_once_with(timeout=7)
+        authorized_factory.assert_called_once_with(
+            service._http.credentials, http=raw_http
+        )
+        assert request.http is transport
+        request.execute.assert_called_once_with()
+        transport.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_successful_read_without_top_level_paragraphs_is_not_failed(
+        self,
+    ) -> None:
+        service = Mock()
+        service.documents.return_value.get.return_value.execute.return_value = {
+            "revisionId": "rev-2",
+            "body": {
+                "content": [
+                    {"startIndex": 1, "endIndex": 5, "table": {"rows": 1, "columns": 1}}
+                ]
+            },
+        }
+
+        metadata = await read_paragraph_write_receipt(service, DOC_ID, 1, 5)
+
+        assert metadata["revision_after"] == "rev-2"
+        assert metadata["readback_available"] is True
+        assert metadata["affected_range"] == []
+
+    @pytest.mark.asyncio
     async def test_timeout_returns_unavailable_metadata(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -474,6 +610,27 @@ class TestParagraphStyleReceiptFormatting:
             "timed out); the write succeeded." in result
         )
         assert "RuntimeError" not in result
+        assert result.endswith(f"Link: {URL}")
+
+    def test_empty_snapshot_has_distinct_notice_from_read_failure(self) -> None:
+        result = format_paragraph_style_receipt(
+            "Applied paragraph formatting (HEADING_1) to range 1-10.",
+            URL,
+            {
+                "revision_before": "rev-1",
+                "revision_after": "rev-2",
+                "readback_available": True,
+                "affected_range": [],
+            },
+        )
+
+        assert "Revision: rev-1 -> rev-2." in result
+        assert (
+            "No top-level paragraph snapshot available for this range "
+            "(table cells are not inspected)." in result
+        )
+        assert "Verification snapshot unavailable" not in result
+        assert "failed or timed out" not in result
         assert result.endswith(f"Link: {URL}")
 
     def test_snapshot_formatting_includes_target_style_and_preview(self) -> None:
@@ -896,7 +1053,7 @@ class TestSnapshotAndRangeHelpers:
             }
         ]
 
-    def test_request_receipt_range_accounts_for_nested_list_tab_insertion(
+    def test_request_receipt_range_does_not_widen_for_nested_list_tab_insertion(
         self,
     ) -> None:
         requests = create_bullet_list_request(
@@ -913,19 +1070,31 @@ class TestSnapshotAndRangeHelpers:
         )
 
         assert bullets["range"]["endIndex"] == 34
-        assert request_receipt_range(requests, 1, 30) == (1, 34)
+        assert request_receipt_range(requests, 1, 30) == (1, 30)
 
         shifted_trailing = _paragraph_element(32, 36, "Trailing\n")
-        assert snapshot_paragraph_range([shifted_trailing], 1, 34) == [
+        assert snapshot_paragraph_range([shifted_trailing], 1, 30) == []
+
+    def test_request_receipt_range_reduces_end_for_removed_leading_tabs(
+        self,
+    ) -> None:
+        requests = create_bullet_list_request(1, 4, "UNORDERED", nesting_level=0)
+
+        assert request_receipt_range(requests, 1, 4, removed_leading_tabs=1) == (1, 3)
+
+        paragraphs = [
+            _paragraph_element(1, 3, "A\n"),
+            _paragraph_element(3, 5, "B\n"),
+        ]
+        assert snapshot_paragraph_range(paragraphs, 1, 3) == [
             {
-                "start_index": 32,
-                "end_index": 36,
+                "start_index": 1,
+                "end_index": 3,
                 "named_style": "NORMAL_TEXT",
                 "in_list": False,
-                "text_preview": "Trailing\n",
+                "text_preview": "A\n",
             }
         ]
-        assert snapshot_paragraph_range([shifted_trailing], 1, 30) == []
 
     def test_request_receipt_range_keeps_caller_range_when_requests_do_not_expand(
         self,
