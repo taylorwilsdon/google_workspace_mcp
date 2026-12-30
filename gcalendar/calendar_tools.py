@@ -1001,7 +1001,7 @@ async def manage_event(
         destination_calendar_id (Optional[str]): Calendar to move the event to, which becomes its organizer (required for move). Only default events can be moved, and the user needs access to both calendars.
         description (Optional[str]): Event description.
         location (Optional[str]): Event location.
-        attendees (Optional[List[Union[str, Dict[str, Any]]]]): Attendee email addresses, attendee objects (e.g. {"email": ..., "responseStatus": "accepted"}), or a mix of both.
+        attendees (Optional[List[Union[str, Dict[str, Any]]]]): Attendee email addresses, attendee objects (e.g. {"email": ..., "responseStatus": "accepted"}), or a mix of both. On update, replaces the guest list; [] removes everyone.
         timezone (Optional[str]): IANA timezone applied to both boundaries (e.g.,
             "America/New_York"). Converts offset-bearing timestamps without changing their
             instant; interprets offset-free timestamps as local times in this zone.

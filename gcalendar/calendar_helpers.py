@@ -1125,7 +1125,8 @@ def _normalize_attendees(
     - List of attendee objects: [{"email": "user@example.com", "responseStatus": "accepted"}]
     - Mixed list of both formats
 
-    Returns list of attendee dicts with at minimum 'email' key.
+    Returns list of attendee dicts with at minimum 'email' key. An empty list stays
+    empty rather than becoming None, because on update it removes every guest.
 
     Raises:
         UserInputError: If an attendee is neither an email string nor a
@@ -1145,7 +1146,7 @@ def _normalize_attendees(
                 "Each attendee must be an email string or an object with an "
                 f"'email' key; got {type(att).__name__}"
             )
-    return normalized if normalized else None
+    return normalized
 
 
 def _status_event_time_entry(

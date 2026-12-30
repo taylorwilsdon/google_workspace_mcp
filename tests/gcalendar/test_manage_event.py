@@ -579,6 +579,31 @@ async def test_create_event_rejects_attendee_without_email():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("attendees", [[], "[]"])
+async def test_modify_event_empty_attendees_removes_all_guests(attendees):
+    mock_service = _create_mock_service()
+    mock_service.events().get().execute = Mock(
+        return_value={
+            "id": "evt123",
+            "summary": "Salary review",
+            "attendees": [{"email": "guest@example.com"}],
+        }
+    )
+    mock_service.events().patch().execute = Mock(return_value={"id": "evt123"})
+    annotation = inspect.signature(manage_event).parameters["attendees"].annotation
+
+    await _unwrap(manage_event)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        action="update",
+        event_id="evt123",
+        attendees=TypeAdapter(annotation).validate_python(attendees),
+    )
+
+    assert mock_service.events().patch.call_args.kwargs["body"]["attendees"] == []
+
+
+@pytest.mark.asyncio
 async def test_modify_event_rejects_attendee_without_email():
     mock_service = _create_mock_service()
 
@@ -802,6 +827,23 @@ async def test_this_and_following_moved_instance_keeps_series_slot():
         "dateTime": "2026-05-11T13:00:00-04:00",
         "timeZone": _NY,
     }
+
+
+@pytest.mark.asyncio
+async def test_this_and_following_empty_attendees_removes_all_guests():
+    service, events = _series_service(_INSTANCE, _SERIES)
+
+    await _modify_event_impl(
+        service=service,
+        user_google_email="user@example.com",
+        event_id=_INSTANCE["id"],
+        summary="Focus block",
+        attendees=[],
+        recurrence=["RRULE:FREQ=WEEKLY;BYDAY=MO"],
+        this_and_following=True,
+    )
+
+    assert events.insert.call_args.kwargs["body"]["attendees"] == []
 
 
 @pytest.mark.asyncio
