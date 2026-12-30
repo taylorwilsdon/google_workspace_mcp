@@ -6,11 +6,22 @@ Separated from service_decorator.py to avoid circular imports.
 """
 
 import logging
+from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
 # Global variable to store enabled tools (set by main.py)
 _ENABLED_TOOLS = None
+
+# Exact scope set for --only-tools (set by main.py); None uses the service maps.
+_EXPLICIT_SCOPES: Optional[set[str]] = None
+
+
+def set_explicit_scopes(scopes: Optional[Iterable[str]]) -> None:
+    """Set the exact scopes to request on top of BASE_SCOPES, or None to clear."""
+    global _EXPLICIT_SCOPES
+    _EXPLICIT_SCOPES = set(scopes) if scopes is not None else None
+
 
 # Individual OAuth Scope Constants
 USERINFO_EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
@@ -265,7 +276,7 @@ def set_enabled_tools(enabled_tools):
     global _ENABLED_TOOLS
     _ENABLED_TOOLS = enabled_tools
     # Debug level: the startup screen already reports the loaded service count.
-    logger.debug(f"Scope management active for {len(enabled_tools)} services")
+    logger.debug(f"Scope management active for {len(enabled_tools or ())} services")
 
 
 # Global variable to store read-only mode (set by main.py)
@@ -324,6 +335,9 @@ def get_scopes_for_tools(enabled_tools=None):
     Returns:
         List of unique scopes for the enabled tools plus base scopes.
     """
+    if _EXPLICIT_SCOPES is not None:
+        return list(set(BASE_SCOPES) | _EXPLICIT_SCOPES)
+
     # Granular permissions mode overrides both full and read-only scope maps.
     # Lazy import with guard to avoid circular dependency during module init
     # (SCOPES = get_scopes_for_tools() runs at import time before auth.permissions
