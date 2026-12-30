@@ -212,20 +212,42 @@ class TestPreWriteRevisionRead:
             _http_factory,
             _authorized_factory,
         ) = _service_with_isolated_transport(monkeypatch)
+        started = threading.Event()
         release_worker = threading.Event()
         transport_closed = threading.Event()
         transport.close.side_effect = transport_closed.set
 
         def slow_execute() -> Dict[str, Any]:
+            started.set()
             release_worker.wait(timeout=2)
             return {"revisionId": "rev-1"}
 
+        async def wait_for_after_started(awaitable: Any, timeout: float) -> Any:
+            assert timeout == 7
+            task = asyncio.ensure_future(awaitable)
+            assert await asyncio.to_thread(started.wait, 2)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            raise TimeoutError("test timeout after worker started")
+
         request.execute.side_effect = slow_execute
-        monkeypatch.setattr(docs_helpers, "get_google_api_timeout", lambda: 0.001)
+        monkeypatch.setattr(docs_helpers, "get_google_api_timeout", lambda: 7)
+        monkeypatch.setattr(
+            docs_helpers,
+            "asyncio",
+            SimpleNamespace(
+                to_thread=asyncio.to_thread,
+                wait_for=wait_for_after_started,
+            ),
+        )
 
         try:
             revision = await get_document_revision(service, DOC_ID)
             assert revision is None
+            assert started.is_set()
             transport.close.assert_not_called()
         finally:
             release_worker.set()
