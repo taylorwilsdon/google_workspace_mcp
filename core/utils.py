@@ -827,7 +827,9 @@ def _text_piece(node: Any, parent: Any) -> Optional[str]:
     parent_name = None if parent is None else _xml_name(parent.tag)[1]
     if namespace in _WORDPROCESSINGML_NAMESPACES and parent_name == "r":
         # w:tab under w:pPr/w:tabs is a tab stop, not content.
-        return {"tab": "\t", "br": "\n", "cr": "\n"}.get(local_name)
+        return {"tab": "\t", "br": "\n", "cr": "\n", "noBreakHyphen": "-"}.get(
+            local_name
+        )
     if namespace in _DRAWINGML_NAMESPACES and parent_name == "p":
         return "\n" if local_name == "br" else None
     return None
@@ -836,42 +838,52 @@ def _text_piece(node: Any, parent: Any) -> Optional[str]:
 def _alternate_content_skip_set(
     xml_root: Any,
     choice_namespaces: dict[Any, dict[str, Optional[str]]],
-    nodes_with_text: set[Any],
+    pieces: dict[Any, str],
 ) -> set[Any]:
     """Return the nodes belonging to unselected mc:AlternateContent branches."""
     alternate_tag = f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}AlternateContent"
     choice_tag = f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}Choice"
     fallback_tag = f"{{{_MARKUP_COMPATIBILITY_NAMESPACE}}}Fallback"
+    nodes = list(xml_root.iter())
+    nodes_with_text: set[Any] = set()
+    unselected: set[Any] = set()
+
+    # Innermost first: a branch has text only if its selected content does.
+    for node in reversed(nodes):
+        children = list(node)
+        if node.tag == alternate_tag:
+            choices = [child for child in children if child.tag == choice_tag]
+            fallback = next(
+                (child for child in children if child.tag == fallback_tag), None
+            )
+            selected = None
+            last_resort = None
+            for choice in choices:
+                if choice not in nodes_with_text:
+                    continue
+                required = choice_namespaces.get(choice, {}).values()
+                if required and all(
+                    namespace in _SUPPORTED_TEXT_CHOICE_NAMESPACES
+                    for namespace in required
+                ):
+                    selected = choice
+                    break
+                if last_resort is None:
+                    last_resort = choice
+            if selected is None:
+                selected = fallback if fallback is not None else last_resort
+            for branch in choices + ([fallback] if fallback is not None else []):
+                if branch is not selected:
+                    unselected.add(branch)
+        if node in pieces or any(
+            child in nodes_with_text and child not in unselected for child in children
+        ):
+            nodes_with_text.add(node)
+
     skip: set[Any] = set()
-
-    for alternate in xml_root.iter(alternate_tag):
-        if alternate in skip:
-            continue
-        children = list(alternate)
-        choices = [child for child in children if child.tag == choice_tag]
-        fallback = next(
-            (child for child in children if child.tag == fallback_tag), None
-        )
-        selected = None
-        last_resort = None
-        for choice in choices:
-            if choice not in nodes_with_text:
-                continue
-            required = choice_namespaces.get(choice, {}).values()
-            if required and all(
-                namespace in _SUPPORTED_TEXT_CHOICE_NAMESPACES for namespace in required
-            ):
-                selected = choice
-                break
-            if last_resort is None:
-                last_resort = choice
-        if selected is None:
-            selected = fallback if fallback is not None else last_resort
-
-        for branch in choices + ([fallback] if fallback is not None else []):
-            if branch is not selected:
-                skip.update(branch.iter())
-
+    for node in nodes:
+        if node in unselected and node not in skip:
+            skip.update(node.iter())
     return skip
 
 
@@ -983,8 +995,13 @@ def _paragraph_texts(
     # Closest paragraph ancestor, else nearest non-run container. A parent comes
     # before its children in document order, so each level extends the last.
     line_owners: dict[Any, Any] = {}
+    deleted: set[Any] = set()
     for parent in xml_root.iter():
-        local_name = _xml_name(parent.tag)[1]
+        namespace, local_name = _xml_name(parent.tag)
+        if parent in deleted or (
+            namespace in _WORDPROCESSINGML_NAMESPACES and local_name == "del"
+        ):
+            deleted.update(parent)
         owner = line_owners.get(parent)
         in_paragraph = owner is not None and _xml_name(owner.tag)[1] == "p"
         if local_name == "p" or (local_name != "r" and not in_paragraph):
@@ -995,17 +1012,14 @@ def _paragraph_texts(
                 line_owners[child] = owner
 
     pieces: dict[Any, str] = {}
-    nodes_with_text: set[Any] = set()
     for node in xml_root.iter():
-        piece = _text_piece(node, parents.get(node))
-        if piece is None:
+        if node in deleted:
             continue
-        pieces[node] = piece
-        while node is not None and node not in nodes_with_text:
-            nodes_with_text.add(node)
-            node = parents.get(node)
+        piece = _text_piece(node, parents.get(node))
+        if piece is not None:
+            pieces[node] = piece
 
-    skip = _alternate_content_skip_set(xml_root, choice_namespaces, nodes_with_text)
+    skip = _alternate_content_skip_set(xml_root, choice_namespaces, pieces)
     lines: List[str] = []
     current_owner = None
     current_parts: List[str] = []

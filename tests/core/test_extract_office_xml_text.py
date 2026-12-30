@@ -447,6 +447,60 @@ class TestTabsAndBreaks:
         )
 
 
+class TestNonBreakingHyphen:
+    def test_becomes_a_hyphen_within_a_run(self) -> None:
+        run = "<w:r><w:t>Allowed range: 5</w:t><w:noBreakHyphen/><w:t>10 mg</w:t></w:r>"
+        assert (
+            extract_office_xml_text(_docx(f"<w:p>{run}</w:p>"), DOCX_MIME)
+            == "Allowed range: 5-10 mg"
+        )
+
+    @pytest.mark.parametrize(
+        "deleted",
+        [
+            "<w:r><w:noBreakHyphen/></w:r>",
+            "<w:r><w:noBreakHyphen/><w:delText>10</w:delText></w:r>",
+            "<w:sdt><w:sdtContent><w:r><w:noBreakHyphen/></w:r></w:sdtContent></w:sdt>",
+            "<w:r><w:tab/><w:br/></w:r>",
+        ],
+    )
+    def test_tracked_deletion_is_left_out(self, deleted: str) -> None:
+        body = (
+            '<w:p><w:r><w:t xml:space="preserve">Offset: </w:t></w:r>'
+            f"<w:del>{deleted}</w:del><w:r><w:t>5 mg</w:t></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "Offset: 5 mg"
+
+    def test_joins_text_split_across_runs(self) -> None:
+        body = (
+            "<w:p><w:r><w:t>form W</w:t></w:r><w:r><w:noBreakHyphen/></w:r>"
+            "<w:r><w:t>9</w:t></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "form W-9"
+
+    def test_choice_with_only_a_hyphen_is_kept(self) -> None:
+        body = (
+            "<w:p><w:r><w:t>W</w:t></w:r><w:r><mc:AlternateContent>"
+            '<mc:Choice Requires="wps"><w:r><w:noBreakHyphen/></w:r></mc:Choice>'
+            "<mc:Fallback><w:r><w:t>?</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:r><w:r><w:t>9</w:t></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "W-9"
+
+    @pytest.mark.parametrize("content", ["<w:noBreakHyphen/>", "<w:t>hidden</w:t>"])
+    def test_unselected_nested_content_does_not_hide_the_fallback(
+        self, content: str
+    ) -> None:
+        body = (
+            '<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps">'
+            '<mc:AlternateContent><mc:Choice Requires="future">'
+            f"<w:r>{content}</w:r></mc:Choice><mc:Fallback/></mc:AlternateContent>"
+            "</mc:Choice><mc:Fallback><w:r><w:t>FALLBACK</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "FALLBACK"
+
+
 class TestPowerPoint:
     def test_slide_runs_join_without_a_space(self):
         buf = io.BytesIO()
@@ -1025,10 +1079,10 @@ class TestDeepNesting:
             parser=parser,
         )
 
-        skipped = utils._alternate_content_skip_set(root, {}, set())
+        skipped = utils._alternate_content_skip_set(root, {}, {})
 
         assert len(skipped) == depth * 2 - 1
-        assert visited <= depth * 3
+        assert visited <= depth * 5
 
     def test_header_references_are_not_compared_with_each_other(self) -> None:
         comparisons = 0
