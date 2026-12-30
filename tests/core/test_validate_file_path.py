@@ -1,6 +1,8 @@
+import ntpath
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import fastmcp
 import pytest
@@ -243,16 +245,26 @@ def test_validate_file_path_rejects_network_paths_before_resolving(
     assert touched == []
 
 
-def test_network_path_inside_allowed_dir_is_permitted(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "path, disallowed",
+    [
+        (r"\\files.example\share\allowed\a.pdf", False),
+        ("//FILES.example/Share/allowed/a.pdf", False),
+        (r"\\files.example\share\allowed\..\other\a.pdf", True),
+        (r"\\other.example\share\allowed\a.pdf", True),
+        (r"C:\Users\me\a.pdf", False),
+    ],
+)
+def test_network_path_allowlist_uses_windows_semantics(
+    monkeypatch: pytest.MonkeyPatch, path: str, disallowed: bool
 ) -> None:
+    allowed = PureWindowsPath(r"\\files.example\share\allowed")
     monkeypatch.setattr(sys, "platform", "win32")
-    share = Path("//files.example/share")
-    monkeypatch.setattr("core.utils._get_allowed_file_dirs", lambda: [share])
+    monkeypatch.setattr("core.utils.os", SimpleNamespace(path=ntpath))
+    monkeypatch.setattr("core.utils.Path", PureWindowsPath)
+    monkeypatch.setattr("core.utils._get_allowed_file_dirs", lambda: [allowed])
 
-    assert not _is_disallowed_network_path("//files.example/share/a.pdf")
-    assert _is_disallowed_network_path("//files.example/share/../other/a.pdf")
-    assert _is_disallowed_network_path("//other.example/share/a.pdf")
+    assert _is_disallowed_network_path(path) is disallowed
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX path semantics")
