@@ -85,6 +85,7 @@ from gmail.gmail_helpers import (
     _extract_headers,
     _fetch_draft_metadata,
     _fetch_with_retry,
+    _fill_recipient_names,
     _format_id_list,
     _generate_gmail_web_url,
     _get_send_as_identity_and_signature,
@@ -3098,6 +3099,11 @@ async def send_gmail_message(
         )
     if thread_id and not (subject or "").strip():
         subject = _inherit_reply_subject(thread_id, target_reply)
+    if reply_context:
+        to, cc, bcc = (
+            _fill_recipient_names(value, reply_context["messages"])
+            for value in (to, cc, bcc)
+        )
 
     enforce_recipients([to, cc, bcc], "send_gmail_message")
 
@@ -3318,6 +3324,12 @@ async def _forward_gmail_message_impl(
         subject,
         direction,
     )
+
+    headers = _extract_headers(payload, ["From", "Reply-To", "To", "Cc"])
+    original = {
+        name.lower().replace("-", "_"): value for name, value in headers.items()
+    }
+    to, cc, bcc = (_fill_recipient_names(value, [original]) for value in (to, cc, bcc))
 
     # --- Prepare and send the message ---
     sender_email = from_email or user_google_email
@@ -4037,6 +4049,11 @@ async def draft_gmail_message(
         to = target_reply.get("reply_to") or target_reply.get("from") or to
     if thread_id and not (subject or "").strip() and not is_update:
         subject = _inherit_reply_subject(thread_id, target_reply)
+    if reply_context:
+        to, cc, bcc = (
+            _fill_recipient_names(value, reply_context["messages"])
+            for value in (to, cc, bcc)
+        )
 
     resolved_attachments = carried_attachments or await _resolve_url_attachments(
         attachments

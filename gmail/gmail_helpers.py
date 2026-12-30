@@ -936,6 +936,57 @@ def _format_recipient(name: str, addr: str) -> str:
     return recipient if survives else addr
 
 
+def _fill_recipient_names(
+    value: Optional[str], messages: Iterable[Mapping[str, Any]]
+) -> Optional[str]:
+    """Add display names found in the conversation's headers to bare addresses.
+
+    The caller's other entries stay as written; the list is returned unchanged
+    if sending it with the added names would alter one of them. A sender's own
+    From name beats what others call them, and newer messages beat older ones.
+    Names in received mail are untrusted: ``_format_recipient`` cleans them, and
+    one containing an "@" is skipped because it could pass for a different address.
+    """
+    if not value or "\r" in value or "\n" in value:
+        return value  # Line breaks are rejected when the message is built.
+    try:
+        groups = parse_address_list(value)
+    except ValueError:
+        return value  # Rejected when the message is built.
+    # The closing quote is optional so that unmatched quotes are scanned only once.
+    quoted = r'"(?:[^"\\]|\\.?)*"?'
+    if "(" in re.sub(quoted, "", value) or any(group for group, _members in groups):
+        return value  # Comments and groups can hold commas of their own.
+
+    newest_first = list(messages)[::-1]
+    headers = [message.get("from") for message in newest_first]
+    for message in newest_first:
+        headers += [message.get(field) for field in ("reply_to", "to", "cc")]
+    names: Dict[str, str] = {}
+    for header in headers:
+        for name, addr in getaddresses([header or ""]):
+            name = parseaddr(_format_recipient(name, addr))[0]
+            if name and "@" not in name:
+                names.setdefault(addr.lower(), name)
+
+    entries = re.findall(rf'(?:{quoted}|[^",])+', value)
+    entries = [entry.strip() for entry in entries if entry.strip()]
+    given = [mailbox for _group, members in groups for mailbox in members]
+    wanted = [(name or names.get(addr.lower(), ""), addr) for name, addr in given]
+    if wanted == given:
+        return value
+    try:
+        filled = ", ".join(
+            entry if old == new else _format_recipient(*new)
+            for entry, old, new in zip(entries, given, wanted, strict=True)
+        )
+        sent = parse_address_list(format_address_list(filled).replace("\r\n", ""))
+    except ValueError:
+        return value
+    # Sending the list must not change any entry the caller wrote.
+    return filled if sent == [(None, [mailbox]) for mailbox in wanted] else value
+
+
 def thread_message_status(message: Mapping[str, Any]) -> str:
     """Return a header suffix such as " [DRAFT, NOT SENT]" for draft or trashed mail."""
     labels = set(message.get("labelIds") or ())
