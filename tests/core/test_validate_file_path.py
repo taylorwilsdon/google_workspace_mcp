@@ -231,6 +231,7 @@ def test_validate_file_path_blocks_default_credentials_dir_when_overridden(
 def test_validate_file_path_rejects_network_paths_before_resolving(
     monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.delenv("ALLOWED_FILE_DIRS", raising=False)
     touched: list[str] = []
     monkeypatch.setattr(Path, "resolve", lambda self, *a, **k: touched.append(self))
@@ -245,12 +246,24 @@ def test_validate_file_path_rejects_network_paths_before_resolving(
 def test_network_path_inside_allowed_dir_is_permitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     share = Path("//files.example/share")
     monkeypatch.setattr("core.utils._get_allowed_file_dirs", lambda: [share])
 
     assert not _is_disallowed_network_path("//files.example/share/a.pdf")
     assert _is_disallowed_network_path("//files.example/share/../other/a.pdf")
     assert _is_disallowed_network_path("//other.example/share/a.pdf")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX path semantics")
+def test_validate_file_path_accepts_posix_double_slash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    file_path = tmp_path / "report.txt"
+    file_path.write_text("report", encoding="utf-8")
+
+    assert validate_file_path(f"/{file_path}") == file_path.resolve()
 
 
 def test_validate_file_path_blocks_differently_cased_sensitive_dir(

@@ -305,10 +305,12 @@ def _file_identity(path: Path) -> Optional[tuple[int, int]]:
 
 
 def _is_disallowed_network_path(file_path: str) -> bool:
-    """Return True for a UNC or device path outside the allowed directories.
+    """Return True for a Windows UNC or device path outside the allowed directories.
 
-    Purely lexical: on Windows, resolving such a path contacts the named host.
+    Purely lexical: resolving such a path contacts the named host.
     """
+    if sys.platform != "win32":
+        return False
     if not file_path.replace("\\", "/").startswith(("//", "/??/")):
         return False
     absolute = Path(os.path.abspath(file_path))
