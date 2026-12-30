@@ -285,11 +285,11 @@ class HeaderFooterManager:
             Tuple of (success, message)
         """
         content_elements = section.get("content", []) if section else []
-        first_para = self._find_first_paragraph(content_elements)
         has_meaningful_content = self._segment_has_meaningful_content(content_elements)
-        if first_para:
-            start_index = first_para.get("startIndex", 0)
-            end_index = first_para.get("endIndex", 0)
+        if content_elements:
+            # Span the whole segment, which may hold more than one paragraph.
+            start_index = content_elements[0].get("startIndex", 0)
+            end_index = content_elements[-1].get("endIndex", 0)
         else:
             start_index = 0
             end_index = 0
@@ -311,7 +311,7 @@ class HeaderFooterManager:
             )
 
         # Insert new content
-        if first_para and has_meaningful_content:
+        if has_meaningful_content:
             requests.append(
                 create_insert_text_request(
                     start_index,
@@ -399,15 +399,6 @@ class HeaderFooterManager:
         if section_type == "header":
             return reply.get("createHeader", {}).get("headerId")
         return reply.get("createFooter", {}).get("footerId")
-
-    def _find_first_paragraph(
-        self, content_elements: list[dict[str, Any]]
-    ) -> Optional[dict[str, Any]]:
-        """Find the first paragraph element in content."""
-        for element in content_elements:
-            if "paragraph" in element:
-                return element
-        return None
 
     async def get_header_footer_info(self, document_id: str) -> dict[str, Any]:
         """
