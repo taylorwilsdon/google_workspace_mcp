@@ -836,6 +836,9 @@ async def modify_doc_text(
     if write_mode_error:
         return write_mode_error
 
+    # clear_link=False asks for no change, the same as leaving it out.
+    clear_link = clear_link or None
+
     # Validate that we have something to do
     formatting_params = [
         bold,
