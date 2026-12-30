@@ -222,6 +222,17 @@ class LocalDirectoryCredentialStore(CredentialStore):
         """Store credentials to local JSON file."""
         creds_path = self._get_credential_path(user_email)
 
+        # If the credential path is a symlink, update its resolved target so the
+        # symlink remains intact. Validate containment to prevent writes outside
+        # base_dir through an escaping symlink.
+        write_path = creds_path
+        if os.path.islink(creds_path):
+            target_path = os.path.realpath(creds_path)
+            base_resolved = os.path.realpath(str(self.base_dir))
+            if not target_path.startswith(base_resolved + os.sep):
+                raise ValueError(f"Invalid credential path: {creds_path}")
+            write_path = target_path
+
         creds_data = {
             "token": credentials.token,
             "refresh_token": credentials.refresh_token,
@@ -235,15 +246,15 @@ class LocalDirectoryCredentialStore(CredentialStore):
         tmp_path = None
         try:
             fd, tmp_path = tempfile.mkstemp(
-                dir=os.path.dirname(creds_path), prefix=".", suffix=".tmp"
+                dir=os.path.dirname(write_path), prefix=".", suffix=".tmp"
             )
             with os.fdopen(fd, "w") as f:
                 json.dump(creds_data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, creds_path)
+            os.replace(tmp_path, write_path)
             tmp_path = None
-            logger.info(f"Stored credentials for {user_email} to {creds_path}")
+            logger.info(f"Stored credentials for {user_email} to {write_path}")
             return True
         except IOError as e:
             logger.error(
