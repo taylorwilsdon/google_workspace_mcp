@@ -240,6 +240,80 @@ async def test_update_leaves_untouched_boundary_absent():
     assert "end" not in body
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing, changes, expected",
+    [
+        pytest.param(
+            {"start": {"date": "2026-09-17"}, "end": {"date": "2026-09-18"}},
+            {
+                "start_time": "2026-09-17T10:00:00",
+                "end_time": "2026-09-17T11:00:00",
+                "timezone": "America/New_York",
+            },
+            {
+                "start": {
+                    "date": None,
+                    "dateTime": "2026-09-17T10:00:00",
+                    "timeZone": "America/New_York",
+                },
+                "end": {
+                    "date": None,
+                    "dateTime": "2026-09-17T11:00:00",
+                    "timeZone": "America/New_York",
+                },
+            },
+            id="all-day-to-timed",
+        ),
+        pytest.param(
+            {
+                "start": {
+                    "dateTime": "2026-09-17T10:00:00-04:00",
+                    "timeZone": "America/New_York",
+                },
+                "end": {
+                    "dateTime": "2026-09-17T11:00:00-04:00",
+                    "timeZone": "America/New_York",
+                },
+            },
+            {"start_time": "2026-09-17", "end_time": "2026-09-18"},
+            {
+                "start": {"date": "2026-09-17", "dateTime": None, "timeZone": None},
+                "end": {"date": "2026-09-18", "dateTime": None, "timeZone": None},
+            },
+            id="timed-to-all-day",
+        ),
+        pytest.param(
+            {
+                "start": {
+                    "dateTime": "2026-09-17T10:00:00-04:00",
+                    "timeZone": "America/New_York",
+                },
+                "end": {
+                    "dateTime": "2026-09-17T11:00:00-04:00",
+                    "timeZone": "America/New_York",
+                },
+            },
+            {"end_time": "2026-09-17T12:00:00-04:00"},
+            {"end": {"dateTime": "2026-09-17T12:00:00-04:00"}},
+            id="timed-stays-timed",
+        ),
+    ],
+)
+async def test_update_clears_the_old_kind_of_boundary(existing, changes, expected):
+    """Patch merges start/end, so a leftover date or dateTime must be nulled."""
+    service = _create_mock_service()
+    service.events().get().execute.return_value = existing
+    await _modify_event_impl(
+        service=service,
+        user_google_email="user@example.com",
+        event_id="evt1",
+        **changes,
+    )
+    body = _sent_body(service, "patch")
+    assert {k: body[k] for k in ("start", "end") if k in body} == expected
+
+
 # --- backward compatibility --------------------------------------------------
 
 
