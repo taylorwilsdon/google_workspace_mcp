@@ -11,6 +11,7 @@ import logging
 import re
 import ssl
 import uuid
+from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 
 import fastmcp
@@ -401,6 +402,74 @@ async def _execute_chat_request(
                 delay,
             )
             await asyncio.sleep(delay)
+
+
+class _CardHTMLParser(HTMLParser):
+    """Keep visible text, line breaks and link targets from Chat's card markup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.href: str | None = None
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("br", "li", "p"):
+            self.parts.append("\n")
+        elif tag == "a":
+            self.href = dict(attrs).get("href")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self.href:
+            self.parts.append(f" ({self.href})")
+            self.href = None
+
+
+def _card_plain_text(text: str) -> str:
+    if not text:
+        return ""
+    parser = _CardHTMLParser()
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.parts).strip()
+
+
+def _card_button_text(button: dict) -> str:
+    label = button.get("text") or button.get("altText") or ""
+    url = button.get("onClick", {}).get("openLink", {}).get("url")
+    return f"{label} ({url})" if label and url else label or url or ""
+
+
+def _card_widget_lines(widget: dict) -> list[str]:
+    if paragraph := widget.get("textParagraph"):
+        return [_card_plain_text(paragraph.get("text", ""))]
+    if item := widget.get("decoratedText"):
+        lines = [
+            item.get("topLabel", ""),
+            _card_plain_text(item.get("text", "")),
+            item.get("bottomLabel", ""),
+        ]
+        if button := item.get("button"):
+            lines.append(_card_button_text(button))
+        return lines
+    buttons = widget.get("buttonList") or {}
+    return [_card_button_text(button) for button in buttons.get("buttons") or []]
+
+
+def _message_text(message: dict) -> str:
+    """Render searchable text in display order, excluding non-visible action data."""
+    lines = [message.get("text", "")]
+    for entry in message.get("cardsV2") or []:
+        card = entry.get("card") or {}
+        header = card.get("header") or {}
+        lines.extend([header.get("title", ""), header.get("subtitle", "")])
+        for section in card.get("sections") or []:
+            lines.append(_card_plain_text(section.get("header", "")))
+            for widget in section.get("widgets") or []:
+                lines.extend(_card_widget_lines(widget))
+    return "\n".join(filter(None, lines))
 
 
 def _extract_rich_links(msg: dict) -> List[str]:

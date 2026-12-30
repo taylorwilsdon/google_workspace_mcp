@@ -64,8 +64,105 @@ def _unwrap(tool):
 
 
 # ---------------------------------------------------------------------------
-# get_messages: attachment metadata appears in output
+# get_messages and search_messages: card content
 # ---------------------------------------------------------------------------
+
+
+def _chat_with_messages(*messages: dict) -> Mock:
+    chat = Mock()
+    space = {"name": "spaces/S", "displayName": "Alerts"}
+    chat.spaces().get().execute.return_value = space
+    chat.spaces().list().execute.return_value = {"spaces": [space]}
+    chat.spaces().messages().list().execute.return_value = {"messages": messages}
+    return chat
+
+
+@pytest.mark.asyncio
+async def test_get_messages_lists_card_content_in_order() -> None:
+    message = _make_message(attachments=[_make_attachment()])
+    del message["text"]
+    alert = {
+        "header": {"title": "Database", "subtitle": "Production"},
+        "sections": [
+            {
+                "header": "<b>Health</b>",
+                "widgets": [
+                    {"divider": {}},
+                    {"textParagraph": {"text": "Reads &amp; writes<br>Failing"}},
+                ],
+            },
+            {
+                "widgets": [
+                    {
+                        "decoratedText": {
+                            "topLabel": "Severity",
+                            "text": "<b>Critical</b>",
+                            "bottomLabel": "Since 12:00",
+                        }
+                    },
+                ]
+            },
+        ],
+    }
+    button = {
+        "text": "Runbook",
+        "onClick": {"openLink": {"url": "https://example.org/runbook"}},
+    }
+    actions = {"widgets": [{"buttonList": {"buttons": [button]}}]}
+    message["cardsV2"] = [{"card": alert}, {"card": {"sections": [actions]}}]
+
+    chat = _chat_with_messages(message)
+    result = await _unwrap(get_messages)(chat, Mock(), "test@example.com", "S")
+
+    assert "No text content" not in result
+    assert (
+        "Database\nProduction\nHealth\nReads & writes\nFailing\n"
+        "Severity\nCritical\nSince 12:00\nRunbook (https://example.org/runbook)"
+    ) in result
+    assert "[attachment 0: image.png (image/png)]" in result
+
+    search = await _unwrap(search_messages)(
+        chat, Mock(), "test@example.com", query="critical", space_id="S"
+    )
+    assert "Database Production" in search
+    assert "Runbook (https://example.org/runbook)" in search
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("space_id", [None, "S"])
+async def test_search_messages_matches_card_text_and_keeps_links(space_id) -> None:
+    message = _make_message(text="Incident " + "x" * 100)
+    paragraph = {
+        "text": 'Service <b>Recovered</b> <a href="https://example.org/log">logs</a>'
+    }
+    button = {"text": "View", "onClick": {"openLink": {"url": "https://example.org"}}}
+    widgets = [{"textParagraph": paragraph}, {"buttonList": {"buttons": [button]}}]
+    message["cardsV2"] = [{"card": {"sections": [{"widgets": widgets}]}}]
+    chat = _chat_with_messages(message, _make_message(text="Unrelated"))
+
+    result = await _unwrap(search_messages)(
+        chat, Mock(), "test@example.com", query="service recovered", space_id=space_id
+    )
+
+    assert "Found 1 messages" in result
+    assert "Incident" in result
+    assert "Service Recovered logs (https://example.org/log)" in result
+    assert "View (https://example.org)" in result
+    assert "[message_id: spaces/S/messages/M]" in result
+
+
+@pytest.mark.asyncio
+async def test_empty_and_unsupported_cards_keep_text_fallbacks() -> None:
+    empty = {"cardsV2": [{}, {"card": {"sections": [{"widgets": [{"divider": {}}]}]}}]}
+    chat = _chat_with_messages(empty, _make_message("x" * 101))
+    listing = await _unwrap(get_messages)(chat, Mock(), "test@example.com", "S")
+    assert "No text content" in listing
+    assert "x" * 101 in listing
+    search = await _unwrap(search_messages)(
+        chat, Mock(), "test@example.com", space_id="S"
+    )
+    assert "No text content" in search
+    assert "x" * 100 + "..." in search
 
 
 @pytest.mark.asyncio
