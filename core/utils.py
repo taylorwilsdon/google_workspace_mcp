@@ -995,8 +995,13 @@ def _paragraph_texts(
     # Closest paragraph ancestor, else nearest non-run container. A parent comes
     # before its children in document order, so each level extends the last.
     line_owners: dict[Any, Any] = {}
+    deleted: set[Any] = set()
     for parent in xml_root.iter():
-        local_name = _xml_name(parent.tag)[1]
+        namespace, local_name = _xml_name(parent.tag)
+        if parent in deleted or (
+            namespace in _WORDPROCESSINGML_NAMESPACES and local_name == "del"
+        ):
+            deleted.update(parent)
         owner = line_owners.get(parent)
         in_paragraph = owner is not None and _xml_name(owner.tag)[1] == "p"
         if local_name == "p" or (local_name != "r" and not in_paragraph):
@@ -1008,6 +1013,8 @@ def _paragraph_texts(
 
     pieces: dict[Any, str] = {}
     for node in xml_root.iter():
+        if node in deleted:
+            continue
         piece = _text_piece(node, parents.get(node))
         if piece is not None:
             pieces[node] = piece

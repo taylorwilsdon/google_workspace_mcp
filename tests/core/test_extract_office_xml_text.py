@@ -455,6 +455,22 @@ class TestNonBreakingHyphen:
             == "Allowed range: 5-10 mg"
         )
 
+    @pytest.mark.parametrize(
+        "deleted",
+        [
+            "<w:r><w:noBreakHyphen/></w:r>",
+            "<w:r><w:noBreakHyphen/><w:delText>10</w:delText></w:r>",
+            "<w:sdt><w:sdtContent><w:r><w:noBreakHyphen/></w:r></w:sdtContent></w:sdt>",
+            "<w:r><w:tab/><w:br/></w:r>",
+        ],
+    )
+    def test_tracked_deletion_is_left_out(self, deleted: str) -> None:
+        body = (
+            '<w:p><w:r><w:t xml:space="preserve">Offset: </w:t></w:r>'
+            f"<w:del>{deleted}</w:del><w:r><w:t>5 mg</w:t></w:r></w:p>"
+        )
+        assert extract_office_xml_text(_docx(body), DOCX_MIME) == "Offset: 5 mg"
+
     def test_joins_text_split_across_runs(self) -> None:
         body = (
             "<w:p><w:r><w:t>form W</w:t></w:r><w:r><w:noBreakHyphen/></w:r>"
