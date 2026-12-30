@@ -232,6 +232,6 @@ async def test_send_message_passes_markup_syntax_on_create_and_patch(
     )
     messages.patch.assert_called_once_with(
         name="spaces/S/messages/MD1",
-        updateMask="text,markupSyntax",
+        updateMask="text",
         body={"text": "**Edited**", "markupSyntax": "MARKUP_SYNTAX_MARKDOWN"},
     )

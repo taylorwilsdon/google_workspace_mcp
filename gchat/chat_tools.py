@@ -393,17 +393,15 @@ async def send_message(
             )
 
         patch_body = {"text": message_text}
-        update_mask = "text"
         if markup_syntax is not None:
             patch_body["markupSyntax"] = markup_syntax
-            update_mask = "text,markupSyntax"
 
         message = await asyncio.to_thread(
             service.spaces()
             .messages()
             .patch(
                 name=message_name,
-                updateMask=update_mask,
+                updateMask="text",
                 body=patch_body,
             )
             .execute
