@@ -337,6 +337,7 @@ async def send_message(
     create_space_name: Optional[str] = None,
     member_emails: Optional[List[str]] = None,
     pin: bool = False,
+    markup_syntax: Optional[str] = None,
 ) -> str:
     """
     Sends a message to a Google Chat space, or edits a message already sent there.
@@ -368,6 +369,7 @@ async def send_message(
     message_name = _none_if_null_sentinel(message_name)
     create_space_name = _none_if_blank(create_space_name)
     member_emails = _clean_emails(member_emails, user_google_email)
+    markup_syntax = _none_if_null_sentinel(markup_syntax)
     logger.info(f"[send_message] Email: '{user_google_email}', Space: '{space_id}'")
 
     _validate_space_target(
@@ -387,13 +389,17 @@ async def send_message(
                 "Expected the full resource name, e.g. spaces/X/messages/Y."
             )
 
+        patch_body = {"text": message_text}
+        if markup_syntax is not None:
+            patch_body["markupSyntax"] = markup_syntax
+
         message = await asyncio.to_thread(
             service.spaces()
             .messages()
             .patch(
                 name=message_name,
                 updateMask="text",
-                body={"text": message_text},
+                body=patch_body,
             )
             .execute
         )
@@ -418,6 +424,8 @@ async def send_message(
         )
 
     message_body = {"text": message_text}
+    if markup_syntax is not None:
+        message_body["markupSyntax"] = markup_syntax
 
     request_params = {"parent": space_id, "body": message_body}
 
