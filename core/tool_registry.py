@@ -13,8 +13,13 @@ from typing import Callable, Iterable, Optional, Set
 from fastmcp import FastMCP
 
 from auth.oauth_config import is_oauth21_enabled
-from auth.permissions import is_permissions_mode, get_allowed_scopes_set
+from auth.permissions import (
+    get_allowed_scopes_set,
+    get_permissions,
+    is_permissions_mode,
+)
 from auth.scopes import is_read_only_mode, get_all_read_only_scopes
+from core.tool_tier_loader import get_tools_for_tier
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +230,17 @@ def filter_server_tools(server) -> int:
     # "organize" permission level intentionally excludes gmail.send).
     if permissions_mode:
         perm_allowed = get_allowed_scopes_set() or set()
+        read_only_allowed = perm_allowed.intersection(get_all_read_only_scopes())
+        read_only_tools = set(
+            get_tools_for_tier(
+                "complete",
+                [
+                    service
+                    for service, level in (get_permissions() or {}).items()
+                    if set(level.split("+")) == {"readonly"}
+                ],
+            )
+        )
 
         for tool_name, tool_obj in tool_components.items():
             if tool_name in tools_to_remove:
@@ -236,7 +252,10 @@ def filter_server_tools(server) -> int:
 
             required_scopes = getattr(func_to_check, "_required_google_scopes", [])
             if required_scopes:
-                if not all(scope in perm_allowed for scope in required_scopes):
+                tool_allowed = (
+                    read_only_allowed if tool_name in read_only_tools else perm_allowed
+                )
+                if not all(scope in tool_allowed for scope in required_scopes):
                     logger.debug(
                         "Permissions mode: Disabling tool '%s' (requires: %s)",
                         tool_name,
