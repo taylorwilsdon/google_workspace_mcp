@@ -786,7 +786,9 @@ async def test_manage_event_this_and_following_splits_series():
         ("2026-11-01T01:30:00-05:00", "20261101T062959Z"),
     ],
 )
-async def test_this_and_following_cuts_one_second_before_dst_boundary(start, until):
+async def test_this_and_following_cuts_one_second_before_dst_boundary(
+    start: str, until: str
+) -> None:
     instance = {**_INSTANCE, "originalStartTime": {"dateTime": start, "timeZone": _NY}}
     # Set the daily series on the same local clock time as the target occurrence.
     clock = start[11:16]
