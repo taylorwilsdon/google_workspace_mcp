@@ -14,7 +14,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from core.server import server
 from core.utils import UserInputError
-from gsheets.sheets_tools import _format_sheet_range_impl, format_sheet_range
+from gsheets.sheets_tools import (
+    _format_sheet_range_impl,
+    format_sheet_range,
+    manage_conditional_formatting,
+)
 
 
 def _unwrap(fn):
@@ -33,6 +37,95 @@ def create_mock_service():
     mock_service.spreadsheets().batchUpdate().execute = Mock(return_value={})
 
     return mock_service
+
+
+async def _update_conditional_format(rule_format, **colors):
+    """Update a rule that has ``rule_format`` and return the format sent back."""
+    mock_service = create_mock_service()
+    mock_service.spreadsheets().get().execute.return_value = {
+        "sheets": [
+            {
+                "properties": {"sheetId": 0, "title": "Sheet1"},
+                "conditionalFormats": [
+                    {
+                        "ranges": [{"sheetId": 0}],
+                        "booleanRule": {
+                            "condition": {"type": "NOT_BLANK"},
+                            "format": rule_format,
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+    await _unwrap(manage_conditional_formatting)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        spreadsheet_id="test_spreadsheet_123",
+        action="update",
+        rule_index=0,
+        **colors,
+    )
+
+    body = mock_service.spreadsheets().batchUpdate.call_args[1]["body"]
+    rule = body["requests"][0]["updateConditionalFormatRule"]["rule"]
+    return rule["booleanRule"]["format"]
+
+
+def _rule_format():
+    """A rule format with a theme background and red bold text."""
+    return {
+        "backgroundColor": {"red": 1},
+        "backgroundColorStyle": {"themeColor": "ACCENT1"},
+        "textFormat": {
+            "bold": True,
+            "foregroundColor": {"red": 1},
+            "foregroundColorStyle": {"rgbColor": {"red": 1}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_update_conditional_format_replaces_existing_colors():
+    """The rule's old *ColorStyle fields must not override the new colors."""
+    sent = await _update_conditional_format(
+        _rule_format(), background_color="#00FF00", text_color="#0000FF"
+    )
+
+    assert sent == {
+        "backgroundColor": {"red": 0.0, "green": 1.0, "blue": 0.0},
+        "textFormat": {
+            "bold": True,
+            "foregroundColor": {"red": 0.0, "green": 0.0, "blue": 1.0},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_update_conditional_format_keeps_colors_not_passed():
+    sent = await _update_conditional_format(_rule_format(), text_color="#0000FF")
+
+    assert sent["backgroundColor"] == {"red": 1}
+    assert sent["backgroundColorStyle"] == {"themeColor": "ACCENT1"}
+
+
+@pytest.mark.asyncio
+async def test_update_conditional_format_clears_a_color():
+    sent = await _update_conditional_format(_rule_format(), background_color="")
+
+    assert sent == {"textFormat": _rule_format()["textFormat"]}
+
+
+@pytest.mark.asyncio
+async def test_update_conditional_format_requires_a_remaining_format():
+    rule_format = {
+        "backgroundColor": {"red": 1},
+        "backgroundColorStyle": {"rgbColor": {"red": 1}},
+    }
+
+    with pytest.raises(UserInputError, match="At least one format option"):
+        await _update_conditional_format(rule_format, background_color="")
 
 
 @pytest.mark.asyncio

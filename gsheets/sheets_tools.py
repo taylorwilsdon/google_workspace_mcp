@@ -1407,6 +1407,8 @@ async def manage_conditional_formatting(
             new_format = copy.deepcopy(existing_format) if existing_format else {}
             if background_color is not None:
                 bg_color_parsed = _parse_hex_color(background_color)
+                # The API prefers the *ColorStyle fields, so drop the old ones.
+                new_format.pop("backgroundColorStyle", None)
                 if bg_color_parsed:
                     new_format["backgroundColor"] = bg_color_parsed
                 elif "backgroundColor" in new_format:
@@ -1414,6 +1416,7 @@ async def manage_conditional_formatting(
             if text_color is not None:
                 text_color_parsed = _parse_hex_color(text_color)
                 text_format = copy.deepcopy(new_format.get("textFormat", {}))
+                text_format.pop("foregroundColorStyle", None)
                 if text_color_parsed:
                     text_format["foregroundColor"] = text_color_parsed
                 elif "foregroundColor" in text_format:
