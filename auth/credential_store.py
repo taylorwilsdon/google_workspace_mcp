@@ -5,10 +5,11 @@ This module provides a standardized interface for credential storage and retriev
 supporting multiple backends configurable via environment variables.
 """
 
+import contextlib
 import json
 import logging
 import os
-import re
+import tempfile
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import List, Optional
@@ -120,11 +121,6 @@ class LocalDirectoryCredentialStore(CredentialStore):
             f"LocalDirectoryCredentialStore initialized with base_dir: {base_dir}"
         )
 
-    @staticmethod
-    def _legacy_safe_email(user_email: str) -> str:
-        """Return the pre-URL-encoding filename form for backward compatibility."""
-        return re.sub(r"[^a-zA-Z0-9@._-]", "_", user_email)
-
     def _resolve_credential_path(self, filename: str) -> str:
         """Resolve a credential filename under base_dir and enforce containment."""
         creds_path = os.path.join(self.base_dir, filename)
@@ -140,18 +136,10 @@ class LocalDirectoryCredentialStore(CredentialStore):
     def _get_credential_path(self, user_email: str) -> str:
         """Get the file path for a user's credentials.
 
-        The address is lower-cased first, so that callers passing a differently
-        capitalized spelling of the same account (Google treats the local part
-        as case-insensitive) resolve to a single credential file rather than
-        missing it on a case-sensitive filesystem and reporting a spurious
-        "authentication needed".
-
-        URL-encodes user_email to prevent path traversal while preserving a
-        collision-free mapping from email address to filename. For backward
-        compatibility, pre-existing legacy filenames from the older regex-based
-        sanitization scheme, and pre-existing mixed-case filenames written
-        before normalization, are still discovered if the normalized file does
-        not exist yet. The resolved path is validated to remain under base_dir.
+        The address is lower-cased, because Google treats every capitalization
+        as the same account, and URL-encoded to prevent path traversal while
+        keeping one file per account. A file stored under another capitalization
+        is used when there is no lower-case one.
         """
         if not user_email or not user_email.strip():
             raise ValueError("user_email must be a non-empty string")
@@ -160,56 +148,24 @@ class LocalDirectoryCredentialStore(CredentialStore):
             os.makedirs(self.base_dir, mode=0o700, exist_ok=True)
             logger.info(f"Created credentials directory: {self.base_dir}")
 
-        normalized_email = user_email.strip().lower()
-
-        safe_email = quote(normalized_email, safe="@._-")
-        creds_path = self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
-
+        creds_path = self._encoded_path(user_email.strip().lower())
         if os.path.exists(creds_path):
             return creds_path
+        return next(iter(self._stored_paths(user_email)), creds_path)
 
-        # Candidate fallbacks for credentials written by earlier versions:
-        # the legacy regex-sanitized form, and the caller's original casing.
-        fallback_names = [self._legacy_safe_email(normalized_email)]
-        if user_email.strip() != normalized_email:
-            fallback_names.append(quote(user_email.strip(), safe="@._-"))
-            fallback_names.append(self._legacy_safe_email(user_email.strip()))
+    def _encoded_path(self, user_email: str) -> str:
+        """Return the path for exactly this spelling of an address."""
+        safe_email = quote(user_email, safe="@._-")
+        return self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
 
-        for fallback_name in fallback_names:
-            if fallback_name == safe_email:
-                continue
-            fallback_path = self._resolve_credential_path(
-                f"{fallback_name}{self.FILE_EXTENSION}"
-            )
-            if os.path.exists(fallback_path):
-                logger.info(
-                    "Using legacy credential filename for %s at %s",
-                    user_email,
-                    fallback_path,
-                )
-                return fallback_path
-
-        # Final fallback: a credential written before normalization may be
-        # stored under any casing. Match case-insensitively so those remain
-        # readable instead of appearing unauthenticated.
-        target_filename = f"{safe_email}{self.FILE_EXTENSION}".lower()
-        try:
-            existing_filenames = os.listdir(self.base_dir)
-        except OSError:
-            existing_filenames = []
-        for filename in sorted(existing_filenames):
-            if filename.lower() != target_filename:
-                continue
-            legacy_case_path = self._resolve_credential_path(filename)
-            if os.path.exists(legacy_case_path):
-                logger.info(
-                    "Using legacy mixed-case credential filename for %s at %s",
-                    user_email,
-                    legacy_case_path,
-                )
-                return legacy_case_path
-
-        return creds_path
+    def _stored_paths(self, user_email: str) -> List[str]:
+        """Return the path of every stored capitalization of an address."""
+        normalized_email = user_email.strip().lower()
+        return [
+            self._encoded_path(stored)
+            for stored in self.list_users()
+            if stored.lower() == normalized_email
+        ]
 
     def get_credential(self, user_email: str) -> Optional[Credentials]:
         """Get credentials from local JSON file."""
@@ -267,10 +223,17 @@ class LocalDirectoryCredentialStore(CredentialStore):
             "expiry": credentials.expiry.isoformat() if credentials.expiry else None,
         }
 
+        tmp_path = None
         try:
-            fd = os.open(str(creds_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd, tmp_path = tempfile.mkstemp(
+                dir=os.path.dirname(creds_path), prefix=".", suffix=".tmp"
+            )
             with os.fdopen(fd, "w") as f:
                 json.dump(creds_data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, creds_path)
+            tmp_path = None
             logger.info(f"Stored credentials for {user_email} to {creds_path}")
             return True
         except IOError as e:
@@ -278,21 +241,21 @@ class LocalDirectoryCredentialStore(CredentialStore):
                 f"Error storing credentials for {user_email} to {creds_path}: {e}"
             )
             return False
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
 
     def delete_credential(self, user_email: str) -> bool:
-        """Delete credential file for a user."""
+        """Delete every stored capitalization of a user's credential file."""
         creds_path = self._get_credential_path(user_email)
 
         try:
-            if os.path.exists(creds_path):
-                os.remove(creds_path)
-                logger.info(f"Deleted credentials for {user_email} from {creds_path}")
-                return True
-            else:
-                logger.debug(
-                    f"No credential file to delete for {user_email} at {creds_path}"
-                )
-                return True  # Consider it a success if file doesn't exist
+            for path in [creds_path, *self._stored_paths(user_email)]:
+                if os.path.lexists(path):
+                    os.remove(path)
+                    logger.info(f"Deleted credentials for {user_email} from {path}")
+            return True  # Consider it a success if no file exists
         except IOError as e:
             logger.error(
                 f"Error deleting credentials for {user_email} from {creds_path}: {e}"

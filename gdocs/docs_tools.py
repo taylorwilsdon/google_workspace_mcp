@@ -7,27 +7,39 @@ This module provides MCP tools for interacting with Google Docs API and managing
 import logging
 import asyncio
 import io
-import inspect
 import re
+from contextlib import closing
 from typing import List, Any, Literal, Optional, Union
+from urllib.parse import parse_qs, urlsplit
 
 from typing_extensions import TypedDict
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
+from googleapiclient.http import MediaIoBaseUpload
 
 from mcp.types import ToolAnnotations
 
 # Auth & server utilities
+from auth.google_auth import get_google_api_timeout
 from auth.service_decorator import require_google_service, require_multiple_services
+from core.file_limits import (
+    FileTooLargeError,
+    download_media_bytes,
+    ensure_within_file_size_limit,
+)
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
+    OfficeXmlExtractionError,
+    OfficeXmlTooLargeError,
     extract_office_xml_text,
     handle_http_errors,
     UserInputError,
 )
 from core.server import server
 from core.comments import create_comment_tools
+from gdocs.docs_comments import insert_anchored_comment
 
 # Import helper functions for document operations
 from gdocs.docs_helpers import (
@@ -39,11 +51,19 @@ from gdocs.docs_helpers import (
     create_insert_page_break_request,
     create_insert_image_request,
     create_bullet_list_request,
+    create_delete_bullet_list_request,
     create_insert_doc_tab_request,
     create_update_doc_tab_request,
     create_delete_doc_tab_request,
     validate_suggestions_view_mode,
+    validate_write_mode,
+    build_batch_update_body,
+    suggestion_save_error,
     create_update_paragraph_style_request,
+    extract_text_from_elements,
+    process_tab_hierarchy,
+    utf16_length,
+    _normalize_body_start_index,
 )
 
 # Import document structure and table utilities
@@ -51,16 +71,28 @@ from gdocs.docs_structure import (
     parse_document_structure,
     find_tables,
     analyze_document_complexity,
+    summarize_paragraph_layout,
+    truncate_preview,
+    find_text_ranges,
+    validate_find_text,
+    find_heading_section,
+    heading_section_document,
 )
 from gdocs.docs_tables import extract_table_as_data
 from gdocs.docs_markdown import (
     convert_doc_to_markdown,
     format_comments_inline,
     format_comments_appendix,
+    parse_checklist_states,
     parse_drive_comments,
 )
-from gdocs.docs_markdown_writer import markdown_to_docs_requests
-from gdocs.operation_schemas import BatchDocOperations
+from gdocs.docs_markdown_writer import (
+    build_markdown_insert_requests,
+    build_section_markdown_requests,
+    markdown_to_docs_requests,
+)
+from gdocs.docs_plain_text import render_doc_to_plain_text
+from gdocs.operation_schemas import BatchDocOperations, ParagraphBorderEdge
 
 # Import operation managers for complex business logic
 from gdocs.managers import (
@@ -69,10 +101,83 @@ from gdocs.managers import (
     ValidationManager,
     BatchOperationManager,
 )
+from gdrive.drive_helpers import (
+    escape_drive_query_value,
+    flag_incomplete_search,
+    move_new_file_to_folder,
+)
 import json
 
 logger = logging.getLogger(__name__)
 HEADER_FOOTER_RUNTIME_CANARY = "docs-hf-canary-20260328b"
+
+# Field mask for inspect_doc_structure. It must name every field the structure
+# parser reads and nothing more: dropping per-run textStyle and the suggestion
+# bookkeeping stops a summary call from paying to serialize the whole document
+# (issue #1052). Keep in sync with gdocs/docs_structure.py.
+_STRUCTURE_CONTENT_FIELDS = (
+    "content("
+    "startIndex,endIndex,"
+    "paragraph(elements(startIndex,endIndex,textRun/content),paragraphStyle,bullet,"
+    "positionedObjectIds,suggestedPositionedObjectIds),"
+    "table(tableRows/tableCells(startIndex,endIndex,content),tableStyle),"
+    "sectionBreak/sectionStyle,"
+    "tableOfContents"
+    ")"
+)
+# headers/footers are maps and childTabs is recursive, so neither is sub-masked:
+# both stay whole, which costs little and cannot silently drop content.
+# With includeTabsContent=True the API rejects legacy top-level text fields in
+# the mask (issue #1108), so everything but the title is read from tabs.
+_STRUCTURE_FIELDS = (
+    f"title,tabs(tabProperties,childTabs,documentTab("
+    f"documentStyle,namedRanges,headers,footers,body({_STRUCTURE_CONTENT_FIELDS})))"
+)
+
+
+def _find_tab(tabs: list, target_tab_id: str) -> Optional[dict]:
+    """Find a tab by ID anywhere in the document's tab tree."""
+    for tab in tabs:
+        if tab.get("tabProperties", {}).get("tabId") == target_tab_id:
+            return tab
+        found = _find_tab(tab.get("childTabs", []), target_tab_id)
+        if found:
+            return found
+    return None
+
+
+def _tab_title(tab: dict) -> str:
+    """Human-readable title for a tab, for use in output headers."""
+    return tab.get("tabProperties", {}).get("title", "Untitled Tab")
+
+
+def _parse_doc_reference(
+    document_id: str, tab_id: Optional[str]
+) -> tuple[str, Optional[str], bool]:
+    """Split a document ID or URL into (document_id, tab_id, tab_from_url).
+
+    A URL's ?tab= selects that tab unless tab_id was passed explicitly.
+    """
+    url_match = re.search(r"/d/([\w-]+)", document_id)
+    if not url_match:
+        return document_id, tab_id, False
+    url_tabs = parse_qs(urlsplit(document_id).query).get("tab", [])
+    if tab_id is None and url_tabs:
+        return url_match.group(1), url_tabs[0], True
+    return url_match.group(1), tab_id, False
+
+
+def _url_tab_notice(tabs: list, tab: dict, tab_id: str) -> str:
+    """Say when a tab picked from a URL hid other tabs.
+
+    Browsers add ?tab= to every Docs URL, so the caller may not expect it.
+    """
+    if tabs == [tab] and not tab.get("childTabs"):
+        return ""
+    return (
+        f"Showing only tab '{_tab_title(tab)}' ({tab_id}) from the URL; "
+        'pass tab_id="" to read every tab.'
+    )
 
 
 @server.tool(
@@ -91,38 +196,61 @@ async def search_docs(
     user_google_email: str,
     query: str,
     page_size: int = 10,
+    page_token: Optional[str] = None,
+    corpora: Optional[str] = None,
+    drive_id: Optional[str] = None,
 ) -> str:
     """
     Searches for Google Docs by name using Drive API (mimeType filter).
 
+    Args:
+        user_google_email: The user's Google email address.
+        query: Text to search for in document names.
+        page_size: Maximum number of documents to return. Defaults to 10.
+        page_token: Page token from a previous response's nextPageToken to
+            retrieve the next page of results.
+        corpora: Corpus to search ('user', 'domain', 'drive', 'allDrives').
+            Defaults to 'drive' when drive_id is set, otherwise 'allDrives'.
+        drive_id: Optional shared drive ID to search.
+
     Returns:
         str: A formatted list of Google Docs matching the search query.
+            Includes a nextPageToken line when more results are available.
     """
-    logger.info(f"[search_docs] Email={user_google_email}, Query='{query}'")
+    logger.info(f"[search_docs] Email={user_google_email}, query_len={len(query)}")
+    logger.debug(f"[search_docs] Query='{query}'")
 
-    escaped_query = query.replace("'", "\\'")
+    escaped_query = escape_drive_query_value(query)
 
     response = await asyncio.to_thread(
         service.files()
         .list(
             q=f"name contains '{escaped_query}' and mimeType='application/vnd.google-apps.document' and trashed=false",
             pageSize=page_size,
-            fields="files(id, name, createdTime, modifiedTime, webViewLink)",
+            pageToken=page_token,
+            fields="nextPageToken, incompleteSearch, files(id, name, createdTime, modifiedTime, webViewLink)",
             supportsAllDrives=True,
             includeItemsFromAllDrives=True,
+            corpora=corpora or ("drive" if drive_id else "allDrives"),
+            driveId=drive_id,
         )
         .execute
     )
     files = response.get("files", [])
-    if not files:
-        return f"No Google Docs found matching '{query}'."
+    next_token = response.get("nextPageToken")
+    if not files and not next_token:
+        return flag_incomplete_search(
+            f"No Google Docs found matching '{query}'.", response
+        )
 
     output = [f"Found {len(files)} Google Docs matching '{query}':"]
     for f in files:
         output.append(
             f"- {f['name']} (ID: {f['id']}) Modified: {f.get('modifiedTime')} Link: {f.get('webViewLink')}"
         )
-    return "\n".join(output)
+    if next_token:
+        output.append(f"nextPageToken: {next_token}")
+    return flag_incomplete_search("\n".join(output), response)
 
 
 @server.tool(
@@ -151,20 +279,57 @@ async def get_doc_content(
     user_google_email: str,
     document_id: str,
     suggestions_view_mode: str = "DEFAULT_FOR_CURRENT_ACCESS",
+    tab_id: Optional[str] = None,
+    preserve_context: bool = False,
+    heading: Optional[str] = None,
+    heading_level: Optional[int] = None,
 ) -> str:
     """
     Retrieves content of a Google Doc or a Drive file (like .docx) identified by document_id.
     - Native Google Docs: Fetches content via Docs API.
     - Office files (.docx, etc.) stored in Drive: Downloads via Drive API and extracts text.
 
+    By default, native Google Docs text is index-aligned with the document:
+    empty paragraphs are preserved and every non-text element that occupies an
+    index (inline object, page break, footnote reference, ...) is rendered as one
+    U+FFFC placeholder per index. The document body starts at index 1, so an
+    offset n into the text that follows "--- CONTENT ---" is document index n + 1,
+    and that index can be passed straight to format_text or delete_text. Tables
+    and multi-tab documents interleave separators, so alignment holds up to the
+    first table or tab header.
+
+    Set preserve_context=True for readable link destinations, internal targets,
+    smart-chip values, table boundaries, headers, footers, footnotes, and object
+    context exposed by the Docs API. This output is plain text, not Markdown,
+    and its offsets must not be used as document editing indices. Comments,
+    revision history, exact visual layout, and chip details hidden by the API
+    are not included. Use get_doc_as_markdown for formatting or comments.
+
     Args:
         user_google_email: User's Google email address
-        document_id: ID of the Google Doc (or full URL)
+        document_id: ID of the Google Doc or Drive file (or full URL). A Docs
+            URL's ?tab= selects that tab unless tab_id is also specified.
         suggestions_view_mode: How to render suggestions in the returned content:
             - "DEFAULT_FOR_CURRENT_ACCESS": Default based on user's access level
             - "SUGGESTIONS_INLINE": Suggested changes appear inline in the document
             - "PREVIEW_SUGGESTIONS_ACCEPTED": Preview as if all suggestions were accepted
             - "PREVIEW_WITHOUT_SUGGESTIONS": Preview as if all suggestions were rejected
+        tab_id: Optional ID of a single tab to read (from inspect_doc_structure).
+            When given, only that tab's content is returned with no tab separator,
+            so the default output stays index-aligned with that tab. When
+            omitted, every tab is returned with "--- TAB: ... ---" markers.
+            Pass "" to read every tab of a URL that carries ?tab=. This
+            filters output only: the whole document is still fetched.
+        preserve_context: Include readable semantic annotations for native Docs.
+            Defaults to False to retain index alignment. Office extraction is
+            unaffected. With tab_id, only the selected tab is rendered.
+        heading: Text of a body heading (case-insensitive, must match exactly one)
+            whose section to return instead of the whole document: the heading and
+            everything below it up to the next heading of equal or shallower level.
+            The header reports the section's start index s, and in the default
+            output offset n is document index n + s. Native Google Docs only;
+            tab_id is required when the doc has multiple tabs.
+        heading_level: Optional 1-6 heading level to narrow the heading match.
 
     Returns:
         str: The document content with metadata header.
@@ -172,15 +337,16 @@ async def get_doc_content(
     validation_error = validate_suggestions_view_mode(suggestions_view_mode)
     if validation_error:
         return validation_error
+    document_id, tab_id, tab_from_url = _parse_doc_reference(document_id, tab_id)
     logger.info(
-        f"[get_doc_content] Invoked. Document/File ID: '{document_id}' for user '{user_google_email}'"
+        f"[get_doc_content] Invoked. Document/File ID: '{document_id}', tab: '{tab_id}' for user '{user_google_email}'"
     )
 
     file_metadata = await asyncio.to_thread(
         drive_service.files()
         .get(
             fileId=document_id,
-            fields="id, name, mimeType, webViewLink",
+            fields="id, name, mimeType, webViewLink, size",
             supportsAllDrives=True,
         )
         .execute
@@ -194,6 +360,7 @@ async def get_doc_content(
     )
 
     body_text = ""
+    notice = ""
 
     if mime_type == "application/vnd.google-apps.document":
         logger.info("[get_doc_content] Processing as native Google Doc.")
@@ -206,77 +373,61 @@ async def get_doc_content(
             )
             .execute
         )
-        TAB_HEADER_FORMAT = "\n--- TAB: {tab_name} (ID: {tab_id}) ---\n"
-
-        def extract_text_from_elements(elements, tab_name=None, tab_id=None, depth=0):
-            """Extract text from document elements (paragraphs, tables, etc.)"""
-            if depth > 5:
-                return ""
-            text_lines = []
-            if tab_name:
-                text_lines.append(
-                    TAB_HEADER_FORMAT.format(tab_name=tab_name, tab_id=tab_id)
+        if heading is not None:
+            section = heading_section_document(doc_data, heading, heading_level, tab_id)
+            content = section["body"]["content"]
+            notice = (
+                f"Showing only the section under heading {heading!r}, "
+                f"starting at document index {content[0]['startIndex']}."
+            )
+            if tab_from_url:
+                tabs = doc_data.get("tabs", [])
+                tab_notice = _url_tab_notice(tabs, _find_tab(tabs, tab_id), tab_id)
+                notice = f"{tab_notice} {notice}".lstrip()
+            body_text = (
+                render_doc_to_plain_text(section, tab_id)
+                if preserve_context
+                else extract_text_from_elements(content)
+            )
+        elif tab_id:
+            tabs = doc_data.get("tabs", [])
+            tab = _find_tab(tabs, tab_id)
+            if tab is None:
+                return f"Error: Tab {tab_id} not found in document."
+            if "documentTab" not in tab:
+                return f"Error: Tab {tab_id} is not a document tab and has no body content."
+            if tab_from_url:
+                notice = _url_tab_notice(tabs, tab, tab_id)
+            # No tab separator: the caller named one tab. The default output
+            # stays index-aligned; context annotations are opt-in.
+            file_name = f"{file_name} [tab: {_tab_title(tab)}]"
+            if preserve_context:
+                body_text = render_doc_to_plain_text(tab["documentTab"], tab_id)
+            else:
+                body_text = extract_text_from_elements(
+                    tab["documentTab"].get("body", {}).get("content", [])
                 )
+        elif preserve_context:
+            body_text = render_doc_to_plain_text(doc_data)
+        else:
+            processed_text_lines = []
 
-            for element in elements:
-                if "paragraph" in element:
-                    paragraph = element.get("paragraph", {})
-                    para_elements = paragraph.get("elements", [])
-                    current_line_text = ""
-                    for pe in para_elements:
-                        text_run = pe.get("textRun", {})
-                        if text_run and "content" in text_run:
-                            current_line_text += text_run["content"]
-                    if current_line_text.strip():
-                        text_lines.append(current_line_text)
-                elif "table" in element:
-                    # Handle table content
-                    table = element.get("table", {})
-                    table_rows = table.get("tableRows", [])
-                    for row in table_rows:
-                        row_cells = row.get("tableCells", [])
-                        for cell in row_cells:
-                            cell_content = cell.get("content", [])
-                            cell_text = extract_text_from_elements(
-                                cell_content, depth=depth + 1
-                            )
-                            if cell_text.strip():
-                                text_lines.append(cell_text)
-            return "".join(text_lines)
+            # Truthiness, not .strip(): a body or tab made up entirely of empty
+            # paragraphs still occupies indices, so dropping it would reintroduce
+            # the drift this alignment exists to prevent.
+            body_elements = doc_data.get("body", {}).get("content", [])
+            main_content = extract_text_from_elements(body_elements)
+            if main_content:
+                processed_text_lines.append(main_content)
 
-        def process_tab_hierarchy(tab, level=0):
-            """Process a tab and its nested child tabs recursively"""
-            tab_text = ""
+            for tab in doc_data.get("tabs", []):
+                tab_content = process_tab_hierarchy(tab)
+                if tab_content:
+                    processed_text_lines.append(tab_content)
 
-            if "documentTab" in tab:
-                props = tab.get("tabProperties", {})
-                tab_title = props.get("title", "Untitled Tab")
-                tab_id = props.get("tabId", "Unknown ID")
-                if level > 0:
-                    tab_title = "    " * level + f"{tab_title}"
-                tab_body = tab.get("documentTab", {}).get("body", {}).get("content", [])
-                tab_text += extract_text_from_elements(tab_body, tab_title, tab_id)
-
-            child_tabs = tab.get("childTabs", [])
-            for child_tab in child_tabs:
-                tab_text += process_tab_hierarchy(child_tab, level + 1)
-
-            return tab_text
-
-        processed_text_lines = []
-
-        body_elements = doc_data.get("body", {}).get("content", [])
-        main_content = extract_text_from_elements(body_elements)
-        if main_content.strip():
-            processed_text_lines.append(main_content)
-
-        tabs = doc_data.get("tabs", [])
-        for tab in tabs:
-            tab_content = process_tab_hierarchy(tab)
-            if tab_content.strip():
-                processed_text_lines.append(tab_content)
-
-        body_text = "".join(processed_text_lines)
+            body_text = "".join(processed_text_lines)
+    elif heading is not None:
+        return "Error: 'heading' is only supported for native Google Docs."
     else:
         logger.info(
             f"[get_doc_content] Processing as Drive file (e.g., .docx, other). MimeType: {mime_type}"
@@ -288,6 +439,18 @@ async def get_doc_content(
             # was intended to export them. For .docx, direct download is used.
         }
         effective_export_mime = export_mime_type_map.get(mime_type)
+
+        # Declared Drive size applies to binary downloads (not GSuite exports).
+        if not effective_export_mime:
+            try:
+                ensure_within_file_size_limit(
+                    file_metadata.get("size"),
+                    file_name=file_name,
+                    file_id=document_id,
+                    web_view_link=web_view_link,
+                )
+            except FileTooLargeError as e:
+                return str(e)
 
         request_obj = (
             drive_service.files().export_media(
@@ -301,16 +464,26 @@ async def get_doc_content(
             )
         )
 
-        fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request_obj)
-        loop = asyncio.get_event_loop()
-        done = False
-        while not done:
-            status, done = await loop.run_in_executor(None, downloader.next_chunk)
+        try:
+            file_content_bytes = await download_media_bytes(
+                request_obj,
+                file_name=file_name,
+                file_id=document_id,
+                web_view_link=web_view_link,
+            )
+        except FileTooLargeError as e:
+            return str(e)
 
-        file_content_bytes = fh.getvalue()
-
-        office_text = extract_office_xml_text(file_content_bytes, mime_type)
+        try:
+            office_text = extract_office_xml_text(file_content_bytes, mime_type)
+        except OfficeXmlTooLargeError as e:
+            # Not damaged, and not to be retried as raw text: say what happened.
+            office_text = f"[Could not read '{mime_type}' file - {e}]"
+        except OfficeXmlExtractionError as e:
+            office_text = (
+                f"[Could not read '{mime_type}' file - it appears damaged or is "
+                f"not a valid Office document: {e}]"
+            )
         if office_text:
             body_text = office_text
         else:
@@ -322,9 +495,13 @@ async def get_doc_content(
                     f"{len(file_content_bytes)} bytes]"
                 )
 
+    # The notice stays above the content marker so content offsets keep their
+    # alignment with document indices.
     header = (
         f'File: "{file_name}" (ID: {document_id}, Type: {mime_type})\n'
-        f"Link: {web_view_link}\n\n--- CONTENT ---\n"
+        f"Link: {web_view_link}\n"
+        + (f"{notice}\n" if notice else "")
+        + "\n--- CONTENT ---\n"
     )
     return header + body_text
 
@@ -341,13 +518,25 @@ async def get_doc_content(
 @handle_http_errors("list_docs_in_folder", is_read_only=True, service_type="docs")
 @require_google_service("drive", "drive_read")
 async def list_docs_in_folder(
-    service: Any, user_google_email: str, folder_id: str = "root", page_size: int = 100
+    service: Any,
+    user_google_email: str,
+    folder_id: str = "root",
+    page_size: int = 100,
+    page_token: Optional[str] = None,
 ) -> str:
     """
     Lists Google Docs within a specific Drive folder.
 
+    Args:
+        user_google_email: The user's Google email address.
+        folder_id: ID of the Drive folder to list. Defaults to 'root'.
+        page_size: Maximum number of documents to return. Defaults to 100.
+        page_token: Page token from a previous response's nextPageToken to
+            retrieve the next page of results.
+
     Returns:
         str: A formatted list of Google Docs in the specified folder.
+            Includes a nextPageToken line when more results are available.
     """
     logger.info(
         f"[list_docs_in_folder] Invoked. Email: '{user_google_email}', Folder ID: '{folder_id}'"
@@ -358,20 +547,24 @@ async def list_docs_in_folder(
         .list(
             q=f"'{folder_id}' in parents and mimeType='application/vnd.google-apps.document' and trashed=false",
             pageSize=page_size,
-            fields="files(id, name, modifiedTime, webViewLink)",
+            pageToken=page_token,
+            fields="nextPageToken, files(id, name, modifiedTime, webViewLink)",
             supportsAllDrives=True,
             includeItemsFromAllDrives=True,
         )
         .execute
     )
     items = rsp.get("files", [])
-    if not items:
+    next_token = rsp.get("nextPageToken")
+    if not items and not next_token:
         return f"No Google Docs found in folder '{folder_id}'."
     out = [f"Found {len(items)} Docs in folder '{folder_id}':"]
     for f in items:
         out.append(
             f"- {f['name']} (ID: {f['id']}) Modified: {f.get('modifiedTime')} Link: {f.get('webViewLink')}"
         )
+    if next_token:
+        out.append(f"nextPageToken: {next_token}")
     return "\n".join(out)
 
 
@@ -391,9 +584,13 @@ async def create_doc(
     user_google_email: str,
     title: str,
     content: str = "",
+    folder_id: str = "root",
 ) -> str:
     """
     Creates a new Google Doc and optionally inserts initial content.
+
+    `content` is inserted as plain text (Markdown is not rendered); use
+    import_to_google_doc to create a doc from Markdown.
 
     After creation, the document body starts at index 1. A new empty doc
     has total length 2 (one section break at index 0, one newline at index 1).
@@ -407,16 +604,26 @@ async def create_doc(
         user_google_email: User's Google email address
         title: Title of the new document
         content: Optional initial plain text content to insert
+        folder_id: The ID of the parent folder. Defaults to 'root'. For shared
+            drives, this must be a folder ID within the shared drive.
 
     Returns:
         str: Confirmation message with document ID, link, and initial document state.
     """
-    logger.info(f"[create_doc] Invoked. Email: '{user_google_email}', Title='{title}'")
+    logger.info(
+        f"[create_doc] Invoked. Email: '{user_google_email}', title_len={len(title)}, "
+        f"folder_id='{folder_id}'"
+    )
 
     doc = await asyncio.to_thread(
         service.documents().create(body={"title": title}).execute
     )
     doc_id = doc.get("documentId")
+
+    placement_note = await move_new_file_to_folder(
+        user_google_email, doc_id, folder_id, "create_doc"
+    )
+
     if content:
         requests = [{"insertText": {"location": {"index": 1}, "text": content}}]
         await asyncio.to_thread(
@@ -430,15 +637,99 @@ async def create_doc(
     else:
         content_note = "Document is empty (body starts at index 1, total length 2)."
     msg = (
-        f"Created Google Doc '{title}' (ID: {doc_id}) for {user_google_email}. "
+        f"Created Google Doc '{title}' (ID: {doc_id}) for {user_google_email}."
+        f"{placement_note} "
         f"{content_note} "
         f"Use batch_update_doc with end_of_segment=true to append content. "
         f"Link: {link}"
     )
     logger.info(
-        f"Successfully created Google Doc '{title}' (ID: {doc_id}) for {user_google_email}. Link: {link}"
+        f"Successfully created Google Doc (ID: {doc_id}) for {user_google_email}. Link: {link}"
     )
     return msg
+
+
+async def _modify_doc_text_by_heading(
+    service: Any,
+    document_id: str,
+    heading: str,
+    heading_level: Optional[int],
+    text: Optional[str],
+    tab_id: Optional[str],
+    segment_id: Optional[str],
+    start_index: Optional[int],
+    end_index: Optional[int],
+    end_of_segment: bool,
+    formatting_params: list,
+    validator: ValidationManager,
+    write_mode: str,
+) -> str:
+    """Replace, append to, or format the section under ``heading`` in one guarded write."""
+    has_formatting = any(p is not None for p in formatting_params)
+    if not heading.strip():
+        return "Error: 'heading' must not be empty."
+    if start_index is not None or end_index is not None:
+        return "Error: 'start_index'/'end_index' cannot be combined with 'heading'; the section range is resolved from the heading."
+    if segment_id is not None:
+        return "Error: 'heading' addresses the document body only; 'segment_id' cannot be combined with it."
+    if heading_level is not None and not 1 <= heading_level <= 6:
+        return "Error: 'heading_level' must be between 1 and 6."
+    if text is not None and has_formatting:
+        return "Error: In heading mode 'text' is rendered as Markdown; use Markdown syntax for inline formatting instead of formatting parameters."
+    if text is None and end_of_segment:
+        return "Error: end_of_segment cannot be used when applying formatting."
+    if has_formatting:
+        is_valid, error_msg = validator.validate_text_formatting_params(
+            *formatting_params
+        )
+        if not is_valid:
+            return f"Error: {error_msg}"
+
+    doc = await asyncio.to_thread(
+        service.documents().get(documentId=document_id, includeTabsContent=True).execute
+    )
+    section = find_heading_section(doc, heading, heading_level, tab_id)
+    body_start, section_end = section["body_start"], section["section_end"]
+    body_is_empty = section_end <= body_start
+
+    if text is None:
+        if body_is_empty:
+            return f"Error: The section under heading {heading!r} has no content to format."
+        requests = [
+            create_format_text_request(
+                body_start, section_end, *formatting_params, tab_id, None
+            )
+        ]
+        operation = f"Applied formatting to section {body_start}-{section_end} under heading {heading!r}"
+    else:
+        if not end_of_segment and section["footnote_refs"]:
+            raise UserInputError(
+                f"The section under heading {heading!r} contains "
+                f"{section['footnote_refs']} footnote reference(s); replacing it would "
+                "detach them. Use end_of_segment=true to append, or edit by index."
+            )
+        requests = build_section_markdown_requests(
+            section, text, end_of_segment, tab_id
+        )
+        if not requests:
+            return "Error: 'text' rendered to no content; nothing to insert."
+        verb = "Appended to" if end_of_segment or body_is_empty else "Replaced"
+        operation = f"{verb} section under heading {heading!r}"
+
+    body = build_batch_update_body(requests, write_mode)
+    if doc.get("revisionId"):
+        body.setdefault("writeControl", {})["requiredRevisionId"] = doc["revisionId"]
+    result = await asyncio.to_thread(
+        service.documents().batchUpdate(documentId=document_id, body=body).execute
+    )
+    save_error = suggestion_save_error(result, write_mode)
+    if save_error:
+        return f"Error: {save_error}"
+
+    if write_mode == "SUGGEST":
+        operation = f"Suggested: {operation}"
+    link = f"https://docs.google.com/document/d/{document_id}/edit"
+    return f"{operation} in document {document_id}. Link: {link}"
 
 
 @server.tool(
@@ -456,31 +747,39 @@ async def modify_doc_text(
     service: Any,
     user_google_email: str,
     document_id: str,
-    start_index: int,
-    end_index: int = None,
-    text: str = None,
-    tab_id: str = None,
-    segment_id: str = None,
+    start_index: Optional[int] = None,
+    end_index: Optional[int] = None,
+    text: Optional[str] = None,
+    heading: Optional[str] = None,
+    heading_level: Optional[int] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
     end_of_segment: bool = False,
-    bold: bool = None,
-    italic: bool = None,
-    underline: bool = None,
-    strikethrough: bool = None,
-    font_size: int = None,
-    font_family: str = None,
-    font_weight: int = None,
-    text_color: str = None,
-    background_color: str = None,
-    link_url: str = None,
-    clear_link: bool = None,
-    baseline_offset: str = None,
-    small_caps: bool = None,
+    bold: Optional[bool] = None,
+    italic: Optional[bool] = None,
+    underline: Optional[bool] = None,
+    strikethrough: Optional[bool] = None,
+    font_size: Optional[float] = None,
+    font_family: Optional[str] = None,
+    font_weight: Optional[int] = None,
+    text_color: Optional[str] = None,
+    background_color: Optional[str] = None,
+    link_url: Optional[str] = None,
+    clear_link: Optional[bool] = None,
+    baseline_offset: Optional[str] = None,
+    small_caps: Optional[bool] = None,
+    write_mode: str = "EDIT",
 ) -> str:
     """
     Modifies text in a Google Doc - can insert/replace text and/or apply formatting in a single operation.
 
     TIP: To append text to the end of the document without calculating indices,
     set end_of_segment=true. This avoids index calculation errors.
+
+    HEADING MODE: Pass heading instead of start_index to edit the body below a
+    heading, up to the next heading of equal or shallower level. text is
+    rendered as Markdown and replaces that body; end_of_segment=true appends
+    instead. Formatting parameters without text format the whole body.
 
     For ordinary header/footer text, prefer update_doc_headers_footers.
     Only pass segment_id when you already have a real header/footer/footnote
@@ -492,10 +791,14 @@ async def modify_doc_text(
         document_id: ID of the document to update
         start_index: Start position for operation using Docs API indices from
             inspect_doc_structure. For the main body, 0 is also accepted as an
-            alias for the first writable position.
+            alias for the first writable position. Required unless heading is set.
         end_index: End position for text replacement/formatting (if not provided with text, text is inserted)
-        text: New text to insert or replace with (optional - can format existing text without changing it)
-        tab_id: Optional document tab ID to target
+        text: New text to insert or replace with (optional - can format existing text without changing it).
+            Rendered as Markdown when heading is set.
+        heading: Text of a body heading (case-insensitive, must match exactly one) whose
+            section to edit instead of start_index/end_index
+        heading_level: Optional 1-6 heading level to narrow the heading match
+        tab_id: Optional document tab ID to target (required with heading when the doc has multiple tabs)
         segment_id: Optional header/footer/footnote segment ID to target
         end_of_segment: Insert text at the end of the targeted segment instead of start_index
         bold: Whether to make text bold (True/False/None to leave unchanged)
@@ -511,6 +814,8 @@ async def modify_doc_text(
         clear_link: Remove hyperlink from the target range
         baseline_offset: One of NONE, SUPERSCRIPT, SUBSCRIPT
         small_caps: Whether to apply small caps
+        write_mode: "EDIT" (default) applies the change directly; "SUGGEST"
+            records it as a suggested edit that collaborators can accept or reject
 
     Returns:
         str: Confirmation message with operation details
@@ -526,6 +831,10 @@ async def modify_doc_text(
     is_valid, error_msg = validator.validate_document_id(document_id)
     if not is_valid:
         return f"Error: {error_msg}"
+
+    write_mode_error = validate_write_mode(write_mode)
+    if write_mode_error:
+        return write_mode_error
 
     # Validate that we have something to do
     formatting_params = [
@@ -544,7 +853,26 @@ async def modify_doc_text(
         small_caps,
     ]
     if text is None and not any(p is not None for p in formatting_params):
-        return "Error: Must provide either 'text' to insert/replace, or formatting parameters (bold, italic, underline, strikethrough, font_size, font_family, text_color, background_color, link_url)."
+        return "Error: Must provide either 'text' to insert/replace, or formatting parameters (bold, italic, underline, strikethrough, font_size, font_family, font_weight, text_color, background_color, link_url, clear_link, baseline_offset, small_caps)."
+
+    if heading is not None:
+        return await _modify_doc_text_by_heading(
+            service,
+            document_id,
+            heading,
+            heading_level,
+            text,
+            tab_id,
+            segment_id,
+            start_index,
+            end_index,
+            end_of_segment,
+            formatting_params,
+            validator,
+            write_mode,
+        )
+    if start_index is None:
+        return "Error: 'start_index' is required unless 'heading' is provided."
 
     # Validate text formatting params if provided
     if any(p is not None for p in formatting_params):
@@ -591,10 +919,11 @@ async def modify_doc_text(
                 requests.append(
                     create_insert_text_request(1, text, tab_id, segment_id=segment_id)
                 )
-                adjusted_end = end_index + len(text)
+                text_utf16_len = utf16_length(text)
+                adjusted_end = end_index + text_utf16_len
                 requests.append(
                     create_delete_range_request(
-                        1 + len(text), adjusted_end, tab_id, segment_id=segment_id
+                        1 + text_utf16_len, adjusted_end, tab_id, segment_id=segment_id
                     )
                 )
                 operations.append(
@@ -643,24 +972,9 @@ async def modify_doc_text(
 
     # Handle formatting
     if any(p is not None for p in formatting_params):
-        # Adjust range for formatting based on text operations
-        format_start = start_index
-        format_end = end_index
-
-        if text is not None:
-            if end_index is not None and end_index > start_index:
-                # Text was replaced - format the new text
-                format_end = start_index + len(text)
-            else:
-                # Text was inserted - format the inserted text
-                actual_index = 1 if start_index == 0 else start_index
-                format_start = actual_index
-                format_end = actual_index + len(text)
-
-        # Handle special case for formatting at index 0
-        if format_start == 0 and segment_id is None and tab_id is None:
-            format_start = 1
-        if format_end is not None and format_end <= format_start:
+        format_start = _normalize_body_start_index(start_index, tab_id, segment_id)
+        format_end = end_index if text is None else format_start + utf16_length(text)
+        if format_end <= format_start:
             format_end = format_start + 1
 
         requests.append(
@@ -710,15 +1024,24 @@ async def modify_doc_text(
         )
 
     try:
-        await asyncio.to_thread(
+        result = await asyncio.to_thread(
             service.documents()
-            .batchUpdate(documentId=document_id, body={"requests": requests})
+            .batchUpdate(
+                documentId=document_id,
+                body=build_batch_update_body(requests, write_mode),
+            )
             .execute
         )
     except HttpError as error:
         raise _rewrite_modify_doc_text_http_error(error, segment_id) from error
 
+    save_error = suggestion_save_error(result, write_mode)
+    if save_error:
+        return f"Error: {save_error}"
+
     link = f"https://docs.google.com/document/d/{document_id}/edit"
+    if write_mode == "SUGGEST":
+        operations = [f"Suggested: {operation}" for operation in operations]
     operation_summary = "; ".join(operations)
     text_info = f" Text length: {len(text)} characters." if text else ""
     return f"{operation_summary} in document {document_id}.{text_info} Link: {link}"
@@ -743,6 +1066,7 @@ async def find_and_replace_doc(
     replace_text: str,
     match_case: bool = False,
     tab_id: Optional[str] = None,
+    write_mode: str = "EDIT",
 ) -> str:
     """
     Finds and replaces text throughout a Google Doc. No index calculation required.
@@ -763,13 +1087,20 @@ async def find_and_replace_doc(
         replace_text: Text to replace with
         match_case: Whether to match case exactly
         tab_id: Optional ID of the tab to target
+        write_mode: "EDIT" (default) applies the replacements directly; "SUGGEST"
+            records them as suggested edits that collaborators can accept or reject
 
     Returns:
         str: Confirmation message with replacement count
     """
     logger.info(
-        f"[find_and_replace_doc] Doc={document_id}, find='{find_text}', replace='{replace_text}', tab='{tab_id}'"
+        f"[find_and_replace_doc] Doc={document_id}, find_len={len(find_text)}, replace_len={len(replace_text)}, tab='{tab_id}'"
     )
+    logger.debug(f"[find_and_replace_doc] find='{find_text}', replace='{replace_text}'")
+
+    write_mode_error = validate_write_mode(write_mode)
+    if write_mode_error:
+        return write_mode_error
 
     requests = [
         create_find_replace_request(find_text, replace_text, match_case, tab_id)
@@ -777,9 +1108,16 @@ async def find_and_replace_doc(
 
     result = await asyncio.to_thread(
         service.documents()
-        .batchUpdate(documentId=document_id, body={"requests": requests})
+        .batchUpdate(
+            documentId=document_id,
+            body=build_batch_update_body(requests, write_mode),
+        )
         .execute
     )
+
+    save_error = suggestion_save_error(result, write_mode)
+    if save_error:
+        return f"Error: {save_error}"
 
     # Extract number of replacements from response
     replacements = 0
@@ -789,7 +1127,8 @@ async def find_and_replace_doc(
             replacements = reply["replaceAllText"].get("occurrencesChanged", 0)
 
     link = f"https://docs.google.com/document/d/{document_id}/edit"
-    return f"Replaced {replacements} occurrence(s) of '{find_text}' with '{replace_text}' in document {document_id}. Link: {link}"
+    verb = "Suggested replacing" if write_mode == "SUGGEST" else "Replaced"
+    return f"{verb} {replacements} occurrence(s) of '{find_text}' with '{replace_text}' in document {document_id}. Link: {link}"
 
 
 @server.tool(
@@ -809,10 +1148,10 @@ async def insert_doc_elements(
     document_id: str,
     element_type: str,
     index: int,
-    rows: int = None,
-    columns: int = None,
-    list_type: str = None,
-    text: str = None,
+    rows: Optional[int] = None,
+    columns: Optional[int] = None,
+    list_type: Optional[str] = None,
+    text: Optional[str] = None,
 ) -> str:
     """
     Inserts structural elements like tables, lists, or page breaks into a Google Doc.
@@ -857,11 +1196,9 @@ async def insert_doc_elements(
             text = "List item"
 
         # Insert text first, then create list
+        requests.append(create_insert_text_request(index, text + "\n"))
         requests.extend(
-            [
-                create_insert_text_request(index, text + "\n"),
-                create_bullet_list_request(index, index + len(text), list_type),
-            ]
+            create_bullet_list_request(index, index + utf16_length(text), list_type)
         )
         description = f"{list_type.lower()} list"
 
@@ -1076,6 +1413,7 @@ async def batch_update_doc(
     user_google_email: str,
     document_id: str,
     operations: BatchDocOperations,
+    write_mode: str = "EDIT",
 ) -> str:
     """
     Executes multiple low-level document operations in a single atomic batch update.
@@ -1126,6 +1464,19 @@ async def batch_update_doc(
         {"type": "find_replace", "find_text": "{{BODY}}", "replace_text": "The results show..."}
       ]
 
+    ALTERNATIVE - SEMANTIC ANCHORS (target existing structure without indices):
+      Insertion operations accept after_heading, before_heading, or anchor_text with
+      anchor_position instead of index. Each is resolved against the document at
+      execution time, so it cannot go stale the way a pre-computed index can, and
+      an anchor matching zero or several places is refused rather than guessed.
+      Submit anchored insertions in their own batch; they execute from highest
+      index to lowest to keep targets stable. [
+        {"type": "insert_text", "after_heading": "Results",
+         "text": "Revenue grew 15%.\\n"},
+        {"type": "insert_text", "anchor_text": "Conclusion",
+         "anchor_position": "before", "text": "See appendix.\\n"}
+      ]
+
     WARNING - AVOID THIS ANTI-PATTERN:
       Do NOT pre-compute sequential indices for multiple insert_text operations.
       Each insertion shifts all subsequent indices and manual calculation is error-prone.
@@ -1140,6 +1491,10 @@ async def batch_update_doc(
         document_id: ID of the document to update
         operations: List of operation dicts. Each operation MUST have a 'type' field.
                     All operations accept an optional 'tab_id' to target a specific tab.
+        write_mode: "EDIT" (default) applies the batch directly; "SUGGEST" records
+                    every operation as a suggested edit that collaborators can accept
+                    or reject. The Docs API rejects some operations in SUGGEST mode,
+                    such as named range and tab changes.
 
     Supported operation types and their parameters:
 
@@ -1165,14 +1520,17 @@ async def batch_update_doc(
                                    space_above, space_below, named_style_type,
                                    direction, keep_lines_together, keep_with_next,
                                    avoid_widow_and_orphan, page_break_before,
-                                   spacing_mode, shading_color, tab_id, segment_id
+                                   spacing_mode, shading_color, border_edges,
+                                   border_color, border_width, border_padding,
+                                   border_dash, tab_id, segment_id
       update_table_cell_style
                        - required: table_start_index (int)
                          optional: background_color, border_color, border_width,
                                    padding_top, padding_bottom, padding_left,
                                    padding_right (float, points),
                                    content_alignment ("TOP"|"MIDDLE"|"BOTTOM"),
-                                   row_index, column_index, row_span, column_span
+                                   row_index, column_index, row_span, column_span,
+                                   border_edges ("top"|"bottom"|"left"|"right")
                          Use inspect_doc_structure to find table_start_index from
                          table_details[].start_index. If row/column values are
                          omitted, the style is applied to the entire table.
@@ -1200,7 +1558,33 @@ async def batch_update_doc(
                        - required: table_start_index (int), column_indices (list[int])
                          optional: width (float, points), width_type
                                    (FIXED_WIDTH|EVENLY_DISTRIBUTED), tab_id
+      update_table_row_style
+                       - required: table_start_index (int), row_indices (list[int])
+                         optional: min_row_height (float, points), tab_id
+      pin_table_header_rows
+                       - required: table_start_index (int),
+                                   pinned_header_rows_count (int)
+                         optional: tab_id
+                         Set pinned_header_rows_count=1 to repeat the first row as
+                         a header across page breaks (0 unpins all rows). This is
+                         the writable request for the tableHeader state reported
+                         in TableRowStyle.
       insert_page_break- optional: index (int), end_of_segment, tab_id
+      insert_person    - required: email (str)
+                         optional: index (int), end_of_segment, tab_id, segment_id
+                         Inserts an @mention person smart chip.
+      create_dropdown_definition - required: title, options (2-50 choices)
+                        optional: dropdown_definition_id, tab_id
+                        Each choice: display_value; optional option_id, text_color,
+                        background_color (six-digit hex). IDs may be server-generated.
+      insert_dropdown  - required: dropdown_definition_id and one insertion location
+                        optional: selected_option_id (defaults to first option),
+                        tab_id, segment_id; supports semantic anchors.
+                        Definition and chip must be in the same tab.
+      insert_date      - required: date (str, YYYY-MM-DD or ISO 8601 with a time zone)
+                         optional: index (int), end_of_segment, tab_id, segment_id,
+                         date_format, time_format, timezone
+                         Inserts a date smart chip.
       insert_section_break
                        - optional: index (int), end_of_segment, section_type
                                    ('CONTINUOUS'|'NEXT_PAGE')
@@ -1233,10 +1617,10 @@ async def batch_update_doc(
                                    page_number_start, use_first_page_header_footer,
                                    flip_page_orientation, content_direction,
                                    column_count, column_spacing,
-                                   column_separator_style
+                                   column_separator_style, tab_id
       create_header_footer
                        - required: section_type ('header'|'footer')
-                         optional: header_footer_type, section_break_index
+                         optional: header_footer_type, section_break_index, tab_id
                          Advanced only. For ordinary header/footer text, use
                          update_doc_headers_footers instead.
       insert_image     - required: image_uri (str)
@@ -1303,11 +1687,15 @@ async def batch_update_doc(
     if not is_valid:
         return f"Error: {error_msg}"
 
+    write_mode_error = validate_write_mode(write_mode)
+    if write_mode_error:
+        return write_mode_error
+
     # Use BatchOperationManager to handle the complex logic
     batch_manager = BatchOperationManager(service)
 
     success, message, metadata = await batch_manager.execute_batch_operations(
-        document_id, normalized_operations
+        document_id, normalized_operations, write_mode
     )
 
     if success:
@@ -1315,12 +1703,55 @@ async def batch_update_doc(
         replies_count = metadata.get("replies_count", 0)
         doc_length = metadata.get("document_length")
         length_info = f" Document length: {doc_length}." if doc_length else ""
-        return (
-            f"{message} on document {document_id}. "
-            f"API replies: {replies_count}.{length_info} "
-            f"To apply formatting, call inspect_doc_structure to get exact text positions. "
+
+        parts = [
+            f"{message} on document {document_id}. ",
+            f"API replies: {replies_count}.{length_info}",
+        ]
+
+        revision_before = metadata.get("revision_before")
+        revision_after = metadata.get("revision_after")
+        if revision_before or revision_after:
+            parts.append(
+                f" Revision: {revision_before or 'unknown'} -> "
+                f"{revision_after or 'unknown'}."
+            )
+
+        if metadata.get("dropdown_results"):
+            parts.append(
+                f"\nDropdown results: {json.dumps(metadata['dropdown_results'])}\n"
+            )
+
+        # Reporting what the edited range now looks like lets the caller confirm
+        # styles and list membership landed without a second round trip.
+        for target in metadata.get("target_ranges", [metadata]):
+            if (
+                target.get("tab_id")
+                or target.get("segment_id")
+                or len(metadata.get("target_ranges", [])) > 1
+            ):
+                parts.append(
+                    f"\nTarget tab: {target.get('tab_id') or 'first'}, "
+                    f"segment: {target.get('segment_id') or 'body'}. "
+                    f"Document length: {target.get('document_length')}."
+                )
+            affected = target.get("affected_range")
+            if affected:
+                parts.append("\nAffected range after edit:")
+                for entry in affected:
+                    bullet = ", in list" if entry["in_list"] else ""
+                    preview = entry["text_preview"].replace("\n", " ").strip()
+                    parts.append(
+                        f"\n  [{entry['start_index']}-{entry['end_index']}] "
+                        f'{entry["named_style"] or "UNKNOWN"}{bullet}: "{preview}"'
+                    )
+                parts.append("\n")
+
+        parts.append(
+            f" To apply formatting, call inspect_doc_structure to get exact text positions. "
             f"Link: {link}"
         )
+        return "".join(parts)
     else:
         return f"Error: {message}"
 
@@ -1341,7 +1772,9 @@ async def inspect_doc_structure(
     user_google_email: str,
     document_id: str,
     detailed: bool = False,
-    tab_id: str = None,
+    tab_id: Optional[str] = None,
+    preview_chars: Optional[int] = 100,
+    find_text: Optional[str] = None,
 ) -> str:
     """
     Essential tool for finding safe insertion points and understanding document structure.
@@ -1363,6 +1796,18 @@ async def inspect_doc_structure(
     - table_details: Position and dimensions of each table
     - headers / footers: Real segment IDs and previews for header/footer editing
     - tabs: List of available tabs in the document (if no tab_id specified)
+    - empty_paragraphs: newline-only count, excluding existing/suggested object anchors
+    - empty_paragraph_ranges: start/end extents, capped at 100
+    - empty_paragraph_ranges_truncated: whether ranges were omitted
+    - last_paragraph: is_list_item and is_empty, or null if no body paragraphs
+
+    Paragraph statistics cover top-level body paragraphs and appear at the top
+    level in basic mode or under "statistics" in detailed mode.
+    Ranges can include required empty paragraphs. Before cleanup, use detailed=true
+    to check adjacent elements, formatting, and object anchors. Preserve the final
+    newline and newlines before tables, tables of contents, or section breaks.
+    If the body ends with an empty paragraph, that paragraph's range has
+    end == total_length; truncation may omit that range.
 
     WORKFLOW FOR TABLE INSERTION:
     Step 1: Call this function
@@ -1385,39 +1830,55 @@ async def inspect_doc_structure(
     with text_preview for each paragraph, making it easy to identify which
     ranges to format.
 
+    SUB-PARAGRAPH FORMATTING:
+    Pass find_text to get text_matches: the start_index and end_index of each
+    occurrence in the inspected tab's body paragraphs and table cells, ready for
+    format_text, update_paragraph_style or delete_text. For delete_text, keep the
+    final newline of a body or table cell and any newline before a table, table of
+    contents or section break.
+
     Args:
         user_google_email: User's Google email address
         document_id: ID of the document to inspect
         detailed: Whether to return detailed structure information
         tab_id: Optional ID of the tab to inspect. If not provided, inspects main document.
+        preview_chars: Maximum characters of paragraph, header and footer text
+            preview. Pass 0 or None for the full text, needed to locate a token inside a
+            paragraph longer than the default 100 characters.
+        find_text: Optional literal text to locate; adds text_matches with an exact
+            count and at most 50 matches.
 
     Returns:
         str: JSON string containing document structure and safe insertion indices
     """
+    find_text = find_text or None
+    find_text_error = validate_find_text(find_text)
+    if find_text_error:
+        return find_text_error
+
     logger.debug(
-        f"[inspect_doc_structure] Doc={document_id}, detailed={detailed}, tab_id={tab_id}"
+        f"[inspect_doc_structure] Doc={document_id}, detailed={detailed}, "
+        f"tab_id={tab_id}, preview_chars={preview_chars}, find_text={find_text!r}"
     )
 
-    # Get the document
+    # Get the document. The field mask keeps this summary call from paying to
+    # serialize every text run's styling, which made inspecting a document cost
+    # the same as reading it.
     doc = await asyncio.to_thread(
-        service.documents().get(documentId=document_id, includeTabsContent=True).execute
+        service.documents()
+        .get(
+            documentId=document_id,
+            includeTabsContent=True,
+            fields=_STRUCTURE_FIELDS,
+        )
+        .execute
     )
 
     # If tab_id is specified, find the tab and use its content
     target_content = doc.get("body", {})
 
-    def find_tab(tabs, target_id):
-        for tab in tabs:
-            if tab.get("tabProperties", {}).get("tabId") == target_id:
-                return tab
-            if "childTabs" in tab:
-                found = find_tab(tab["childTabs"], target_id)
-                if found:
-                    return found
-        return None
-
     if tab_id:
-        tab = find_tab(doc.get("tabs", []), tab_id)
+        tab = _find_tab(doc.get("tabs", []), tab_id)
         if tab and "documentTab" in tab:
             document_tab = tab["documentTab"]
             target_content = document_tab.get("body", {})
@@ -1451,11 +1912,13 @@ async def inspect_doc_structure(
 
         first_tab_doc = first_document_tab(doc.get("tabs", []))
         if first_tab_doc:
+            analysis_doc["body"] = first_tab_doc.get("body", {})
+            analysis_doc["namedRanges"] = first_tab_doc.get("namedRanges", {})
             analysis_doc["headers"] = first_tab_doc.get("headers", {})
             analysis_doc["footers"] = first_tab_doc.get("footers", {})
             analysis_doc["documentStyle"] = first_tab_doc.get("documentStyle", {})
 
-    structure = parse_document_structure(analysis_doc)
+    structure = parse_document_structure(analysis_doc, preview_chars)
 
     if detailed:
         # Return full parsed structure
@@ -1473,6 +1936,7 @@ async def inspect_doc_structure(
                 "named_ranges": len(structure["named_ranges"]),
                 "has_headers": bool(structure["headers"]),
                 "has_footers": bool(structure["footers"]),
+                **summarize_paragraph_layout(structure),
             },
             "elements": [],
         }
@@ -1490,7 +1954,13 @@ async def inspect_doc_structure(
                 elem_summary["columns"] = element["columns"]
                 elem_summary["cell_count"] = len(element.get("cells", []))
             elif element["type"] == "paragraph":
-                elem_summary["text_preview"] = element.get("text", "")[:100]
+                elem_summary["text_preview"] = truncate_preview(
+                    element.get("text", ""), preview_chars
+                )
+                elem_summary["is_list_item"] = bool(element.get("is_list_item"))
+                for key in ("positioned_object_ids", "suggested_positioned_object_ids"):
+                    if key in element:
+                        elem_summary[key] = element[key]
 
             result["elements"].append(elem_summary)
 
@@ -1546,18 +2016,29 @@ async def inspect_doc_structure(
                     }
                 )
 
+    if find_text is not None:
+        result["text_matches"] = find_text_ranges(analysis_doc, find_text)
+
     if structure["headers"]:
-        result["headers"] = _build_segment_inspection_entries(doc, structure, "header")
+        result["headers"] = _build_segment_inspection_entries(
+            analysis_doc, structure, "header"
+        )
 
     else:
-        header_entries = _build_segment_inspection_entries(doc, structure, "header")
+        header_entries = _build_segment_inspection_entries(
+            analysis_doc, structure, "header"
+        )
         if header_entries:
             result["headers"] = header_entries
 
     if structure["footers"]:
-        result["footers"] = _build_segment_inspection_entries(doc, structure, "footer")
+        result["footers"] = _build_segment_inspection_entries(
+            analysis_doc, structure, "footer"
+        )
     else:
-        footer_entries = _build_segment_inspection_entries(doc, structure, "footer")
+        footer_entries = _build_segment_inspection_entries(
+            analysis_doc, structure, "footer"
+        )
         if footer_entries:
             result["footers"] = footer_entries
 
@@ -1674,43 +2155,6 @@ def _build_segment_inspection_entries(
 
 
 @server.tool(
-    title="Debug Docs Runtime Info",
-    annotations=ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
-    ),
-)
-@handle_http_errors("debug_docs_runtime_info", is_read_only=True, service_type="docs")
-@require_google_service("docs", "docs_read")
-async def debug_docs_runtime_info(
-    service: Any,
-    user_google_email: str,
-) -> str:
-    """
-    Return runtime/source information for diagnosing stale MCP server instances.
-
-    This is a temporary diagnostic tool intended to verify which code checkout
-    the running MCP server has loaded.
-    """
-    import gdocs.managers.header_footer_manager as header_footer_manager_module
-
-    return json.dumps(
-        {
-            "runtime_canary": HEADER_FOOTER_RUNTIME_CANARY,
-            "docs_tools_file": inspect.getsourcefile(
-                inspect.getmodule(debug_docs_runtime_info)
-            ),
-            "header_footer_manager_file": inspect.getsourcefile(
-                header_footer_manager_module
-            ),
-        },
-        indent=2,
-    )
-
-
-@server.tool(
     title="Create Table with Data",
     annotations=ToolAnnotations(
         readOnlyHint=False,
@@ -1729,6 +2173,7 @@ async def create_table_with_data(
     index: int,
     bold_headers: bool = True,
     tab_id: Optional[str] = None,
+    header_rows: int = 0,
 ) -> str:
     """
     Creates a table and populates it with data in one reliable operation.
@@ -1768,6 +2213,9 @@ async def create_table_with_data(
         index: Document position (MANDATORY: get from inspect_doc_structure 'total_length')
         bold_headers: Whether to make first row bold (default: true)
         tab_id: Optional tab ID to create the table in a specific tab
+        header_rows: Number of leading rows to mark as a repeating header that
+            reappears after each page break. Must be between 0 and the number of
+            table rows (default: 0 = none)
 
     Returns:
         str: Confirmation with table details and link
@@ -1793,8 +2241,9 @@ async def create_table_with_data(
     table_manager = TableOperationManager(service)
 
     # Try to create the table, and if it fails due to index being at document end, retry with index-1
+    effective_index = index
     success, message, metadata = await table_manager.create_and_populate_table(
-        document_id, table_data, index, bold_headers, tab_id
+        document_id, table_data, index, bold_headers, tab_id, header_rows
     )
 
     # If it failed due to index being at or beyond document end, retry with adjusted index
@@ -1802,18 +2251,23 @@ async def create_table_with_data(
         logger.debug(
             f"Index {index} is at document boundary, retrying with index {index - 1}"
         )
+        effective_index = index - 1
         success, message, metadata = await table_manager.create_and_populate_table(
-            document_id, table_data, index - 1, bold_headers, tab_id
+            document_id,
+            table_data,
+            effective_index,
+            bold_headers,
+            tab_id,
+            header_rows,
         )
 
     if success:
         link = f"https://docs.google.com/document/d/{document_id}/edit"
         rows = metadata.get("rows", 0)
         columns = metadata.get("columns", 0)
+        status = "PARTIAL SUCCESS" if metadata.get("partial_success") else "SUCCESS"
 
-        return (
-            f"SUCCESS: {message}. Table: {rows}x{columns}, Index: {index}. Link: {link}"
-        )
+        return f"{status}: {message}. Table: {rows}x{columns}, Index: {effective_index}. Link: {link}"
     else:
         return f"ERROR: {message}"
 
@@ -1834,6 +2288,7 @@ async def debug_table_structure(
     user_google_email: str,
     document_id: str,
     table_index: int = 0,
+    tab_id: Optional[str] = None,
 ) -> str:
     """
     ESSENTIAL DEBUGGING TOOL - Use this whenever tables don't work as expected.
@@ -1843,7 +2298,7 @@ async def debug_table_structure(
     - You get "table not found" errors
     - Data appears concatenated in first cell
     - Need to understand existing table structure
-    - Planning to use populate_existing_table
+    - Planning to fill existing cells with modify_doc_text at their insertion_index
 
     WHAT THIS SHOWS YOU:
     - Exact table dimensions (rows × columns)
@@ -1868,18 +2323,31 @@ async def debug_table_structure(
         user_google_email: User's Google email address
         document_id: ID of the document to inspect
         table_index: Which table to debug (0 = first table, 1 = second table, etc.)
+        tab_id: Optional ID of the tab containing the table (from inspect_doc_structure).
+            If not provided, inspects the first tab.
 
     Returns:
         str: Detailed JSON structure showing table layout, cell positions, and current content
     """
     logger.debug(
-        f"[debug_table_structure] Doc={document_id}, table_index={table_index}"
+        f"[debug_table_structure] Doc={document_id}, table_index={table_index}, "
+        f"tab_id={tab_id}"
     )
 
     # Get the document
     doc = await asyncio.to_thread(
-        service.documents().get(documentId=document_id).execute
+        service.documents()
+        .get(documentId=document_id, includeTabsContent=bool(tab_id))
+        .execute
     )
+
+    if tab_id:
+        tab = _find_tab(doc.get("tabs", []), tab_id)
+        if not tab:
+            return f"Error: Tab {tab_id} not found in document."
+        if "documentTab" not in tab:
+            return f"Error: Tab {tab_id} is not a document tab and has no body content."
+        doc = tab["documentTab"]
 
     # Find tables
     tables = find_tables(doc)
@@ -1928,8 +2396,8 @@ async def export_doc_to_pdf(
     service: Any,
     user_google_email: str,
     document_id: str,
-    pdf_filename: str = None,
-    folder_id: str = None,
+    pdf_filename: Optional[str] = None,
+    folder_id: Optional[str] = None,
 ) -> str:
     """
     Exports a Google Doc to PDF format and saves it to Google Drive.
@@ -1969,7 +2437,7 @@ async def export_doc_to_pdf(
     if mime_type != "application/vnd.google-apps.document":
         return f"Error: File '{original_name}' is not a Google Doc (MIME type: {mime_type}). Only native Google Docs can be exported to PDF."
 
-    logger.info(f"[export_doc_to_pdf] Exporting '{original_name}' to PDF")
+    logger.info(f"[export_doc_to_pdf] Exporting doc {document_id} to PDF")
 
     # Export the document as PDF
     try:
@@ -1977,15 +2445,18 @@ async def export_doc_to_pdf(
             fileId=document_id, mimeType="application/pdf"
         )
 
-        fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request_obj)
+        try:
+            pdf_content = await download_media_bytes(
+                request_obj,
+                file_name=original_name,
+                file_id=document_id,
+                web_view_link=web_view_link,
+            )
+        except FileTooLargeError as e:
+            return str(e)
 
-        done = False
-        while not done:
-            _, done = await asyncio.to_thread(downloader.next_chunk)
-
-        pdf_content = fh.getvalue()
         pdf_size = len(pdf_content)
+        fh = io.BytesIO(pdf_content)
 
     except Exception as e:
         return f"Error: Failed to export document to PDF: {str(e)}"
@@ -1998,8 +2469,6 @@ async def export_doc_to_pdf(
 
     # Upload PDF to Drive
     try:
-        # Reuse the existing BytesIO object by resetting to the beginning
-        fh.seek(0)
         # Create media upload object
         media = MediaIoBaseUpload(fh, mimetype="application/pdf", resumable=True)
 
@@ -2094,27 +2563,32 @@ async def update_paragraph_style(
     document_id: str,
     start_index: int,
     end_index: int,
-    heading_level: int = None,
-    alignment: str = None,
-    line_spacing: float = None,
-    indent_first_line: float = None,
-    indent_start: float = None,
-    indent_end: float = None,
-    space_above: float = None,
-    space_below: float = None,
-    named_style_type: str = None,
-    tab_id: str = None,
-    segment_id: str = None,
-    direction: str = None,
-    keep_lines_together: bool = None,
-    keep_with_next: bool = None,
-    avoid_widow_and_orphan: bool = None,
-    page_break_before: bool = None,
-    spacing_mode: str = None,
-    shading_color: str = None,
-    list_type: str = None,
-    list_nesting_level: int = None,
-    bullet_preset: str = None,
+    heading_level: Optional[int] = None,
+    alignment: Optional[str] = None,
+    line_spacing: Optional[float] = None,
+    indent_first_line: Optional[float] = None,
+    indent_start: Optional[float] = None,
+    indent_end: Optional[float] = None,
+    space_above: Optional[float] = None,
+    space_below: Optional[float] = None,
+    named_style_type: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    direction: Optional[str] = None,
+    keep_lines_together: Optional[bool] = None,
+    keep_with_next: Optional[bool] = None,
+    avoid_widow_and_orphan: Optional[bool] = None,
+    page_break_before: Optional[bool] = None,
+    spacing_mode: Optional[str] = None,
+    shading_color: Optional[str] = None,
+    border_edges: Optional[list[ParagraphBorderEdge]] = None,
+    border_color: Optional[str] = None,
+    border_width: Optional[float] = None,
+    border_padding: Optional[float] = None,
+    border_dash: Optional[str] = None,
+    list_type: Optional[str] = None,
+    list_nesting_level: Optional[int] = None,
+    bullet_preset: Optional[str] = None,
 ) -> str:
     """
     Apply paragraph-level formatting, heading styles, and/or list formatting to a range in a Google Doc.
@@ -2151,7 +2625,13 @@ async def update_paragraph_style(
         page_break_before: Start the paragraph on a new page
         spacing_mode: 'NEVER_COLLAPSE' or 'COLLAPSE_LISTS'
         shading_color: Paragraph shading/background color (#RRGGBB)
-        list_type: Create a list from existing paragraphs ('UNORDERED' for bullets, 'ORDERED' for numbers, 'CHECKBOX' for checklists)
+        border_edges: Paragraph border edges to update ('top', 'bottom', 'left',
+                      'right', or 'between'); omit to update all four outer edges
+        border_color: Border color (#RRGGBB; defaults to black)
+        border_width: Border width in points (defaults to 1)
+        border_padding: Border padding in points (defaults to 4)
+        border_dash: Border dash style ('SOLID', 'DOT', or 'DASH'; defaults to 'SOLID')
+        list_type: Create a list from existing paragraphs ('UNORDERED' for bullets, 'ORDERED' for numbers, 'CHECKBOX' for checklists), or 'NONE' to remove existing list formatting from the range. Use 'NONE' when text inserted after a list has inherited its bullets: setting named_style_type or heading_level does not clear list membership, only 'NONE' does.
         list_nesting_level: Nesting level for lists (0-8, where 0 is top level, default is 0)
                            Use higher levels for nested/indented list items
         bullet_preset: Optional explicit Google Docs bullet preset
@@ -2195,7 +2675,7 @@ async def update_paragraph_style(
         # Coerce non-string inputs to string before normalization to avoid AttributeError
         if not isinstance(list_type_value, str):
             list_type_value = str(list_type_value)
-        valid_list_types = ["UNORDERED", "ORDERED", "CHECKBOX"]
+        valid_list_types = ["UNORDERED", "ORDERED", "CHECKBOX", "NONE"]
         normalized_list_type = list_type_value.upper()
         if normalized_list_type not in valid_list_types:
             return f"Error: list_type must be one of: {', '.join(valid_list_types)}"
@@ -2205,36 +2685,47 @@ async def update_paragraph_style(
     if list_nesting_level is not None:
         if list_type_value is None:
             return "Error: list_nesting_level requires list_type parameter"
+        if list_type_value == "NONE":
+            return "Error: list_nesting_level cannot be used with list_type='NONE'"
         if not isinstance(list_nesting_level, int):
             return "Error: list_nesting_level must be an integer"
         if list_nesting_level < 0 or list_nesting_level > 8:
             return "Error: list_nesting_level must be between 0 and 8"
 
-    # Validate named_style_type
-    if named_style_type is not None and heading_level is not None:
-        return "Error: heading_level and named_style_type are mutually exclusive; provide only one"
+    if bullet_preset is not None and list_type_value in (None, "NONE"):
+        return "Error: bullet_preset requires list_type 'UNORDERED', 'ORDERED', or 'CHECKBOX'"
 
-    validator = ValidationManager()
-    is_valid, error_msg = validator.validate_paragraph_style_params(
-        heading_level=heading_level,
-        alignment=alignment,
-        line_spacing=line_spacing,
-        indent_first_line=indent_first_line,
-        indent_start=indent_start,
-        indent_end=indent_end,
-        space_above=space_above,
-        space_below=space_below,
-        named_style_type=named_style_type,
-        direction=direction,
-        keep_lines_together=keep_lines_together,
-        keep_with_next=keep_with_next,
-        avoid_widow_and_orphan=avoid_widow_and_orphan,
-        page_break_before=page_break_before,
-        spacing_mode=spacing_mode,
-        shading_color=shading_color,
-    )
-    if not is_valid and list_type_value is None:
-        return f"Error: {error_msg}"
+    style_params = {
+        "heading_level": heading_level,
+        "alignment": alignment,
+        "line_spacing": line_spacing,
+        "indent_first_line": indent_first_line,
+        "indent_start": indent_start,
+        "indent_end": indent_end,
+        "space_above": space_above,
+        "space_below": space_below,
+        "named_style_type": named_style_type,
+        "direction": direction,
+        "keep_lines_together": keep_lines_together,
+        "keep_with_next": keep_with_next,
+        "avoid_widow_and_orphan": avoid_widow_and_orphan,
+        "page_break_before": page_break_before,
+        "spacing_mode": spacing_mode,
+        "shading_color": shading_color,
+        "border_edges": border_edges,
+        "border_color": border_color,
+        "border_width": border_width,
+        "border_padding": border_padding,
+        "border_dash": border_dash,
+    }
+    # A list-only call has no style params, so skip the validator's
+    # "at least one style param" check rather than discarding its errors.
+    if list_type_value is None or any(v is not None for v in style_params.values()):
+        is_valid, error_msg = ValidationManager().validate_paragraph_style_params(
+            **style_params
+        )
+        if not is_valid:
+            return f"Error: {error_msg}"
 
     # Create batch update requests
     requests = []
@@ -2261,12 +2752,25 @@ async def update_paragraph_style(
         page_break_before,
         spacing_mode,
         shading_color,
+        border_edges,
+        border_color,
+        border_width,
+        border_padding,
+        border_dash,
     )
     if paragraph_style_request:
         requests.append(paragraph_style_request)
 
-    # Add list creation if requested
-    if list_type_value is not None:
+    # Add list creation or removal if requested
+    if list_type_value == "NONE":
+        # Docs continues list membership into text inserted after a list, and a
+        # named-style change does not clear it. Only deleteParagraphBullets does.
+        requests.append(
+            create_delete_bullet_list_request(
+                start_index, end_index, tab_id, segment_id=segment_id
+            )
+        )
+    elif list_type_value is not None:
         # Default to level 0 if not specified
         nesting_level = list_nesting_level if list_nesting_level is not None else 0
         try:
@@ -2309,23 +2813,8 @@ async def update_paragraph_style(
         )
     detail_labels = [
         name
-        for name, value in [
-            ("alignment", alignment),
-            ("line_spacing", line_spacing),
-            ("indent_first_line", indent_first_line),
-            ("indent_start", indent_start),
-            ("indent_end", indent_end),
-            ("space_above", space_above),
-            ("space_below", space_below),
-            ("direction", direction),
-            ("keep_lines_together", keep_lines_together),
-            ("keep_with_next", keep_with_next),
-            ("avoid_widow_and_orphan", avoid_widow_and_orphan),
-            ("page_break_before", page_break_before),
-            ("spacing_mode", spacing_mode),
-            ("shading_color", shading_color),
-        ]
-        if value is not None
+        for name, value in style_params.items()
+        if value is not None and name not in ("heading_level", "named_style_type")
     ]
     if detail_labels:
         summary_parts.append(", ".join(detail_labels))
@@ -2339,6 +2828,24 @@ async def update_paragraph_style(
 
     link = f"https://docs.google.com/document/d/{document_id}/edit"
     return f"Applied paragraph formatting ({', '.join(summary_parts)}) to range {start_index}-{end_index} in document {document_id}. Link: {link}"
+
+
+async def _download_checklist_export(request: Any, document_id: str) -> bytes | None:
+    # A timed-out worker must never share its connection with Drive comments.
+    try:
+        with closing(
+            google_auth_httplib2.AuthorizedHttp(
+                request.http.credentials,
+                http=httplib2.Http(timeout=get_google_api_timeout()),
+            )
+        ) as transport:
+            request.http = transport
+            return await download_media_bytes(request, file_id=document_id)
+    except Exception as exc:
+        logger.warning(
+            "Markdown export failed (%s), using strikethrough", type(exc).__name__
+        )
+        return None
 
 
 @server.tool(
@@ -2370,6 +2877,10 @@ async def get_doc_as_markdown(
     comment_mode: str = "inline",
     include_resolved: bool = False,
     suggestions_view_mode: str = "DEFAULT_FOR_CURRENT_ACCESS",
+    tab_id: Optional[str] = None,
+    include_colors: bool = False,
+    heading: Optional[str] = None,
+    heading_level: Optional[int] = None,
 ) -> str:
     """
     Reads a Google Doc and returns it as clean Markdown with optional comment context.
@@ -2383,7 +2894,9 @@ async def get_doc_as_markdown(
 
     Args:
         user_google_email: User's Google email address
-        document_id: ID of the Google Doc (or full URL)
+        document_id: ID of the Google Doc (or full URL). When a full URL is provided
+            and it contains a ?tab= query parameter, that tab is used automatically
+            unless tab_id is also specified (explicit tab_id takes precedence).
         include_comments: Whether to include comments (default: True)
         comment_mode: How to display comments:
             - "inline": Footnote-style references placed at the anchor text location (default)
@@ -2391,18 +2904,32 @@ async def get_doc_as_markdown(
             - "none": No comments included
         include_resolved: Whether to include resolved comments (default: False)
         suggestions_view_mode: How to render suggestions in the returned content:
-            - "DEFAULT_FOR_CURRENT_ACCESS": Default based on user's access level
-            - "SUGGESTIONS_INLINE": Suggested changes appear inline in the document
+            - "DEFAULT_FOR_CURRENT_ACCESS": SUGGESTIONS_INLINE with edit access,
+              PREVIEW_WITHOUT_SUGGESTIONS with view-only access
+            - "SUGGESTIONS_INLINE": Suggested changes appear inline, marked as
+              {++inserted text++} and {--deleted text--} with a legend at the top;
+              suggested text formatting is shown as if accepted
             - "PREVIEW_SUGGESTIONS_ACCEPTED": Preview as if all suggestions were accepted
             - "PREVIEW_WITHOUT_SUGGESTIONS": Preview as if all suggestions were rejected
+        tab_id: Optional ID of a single tab to read (from inspect_doc_structure).
+            When given, only that tab's content is rendered, without its child tabs
+            and without a tab heading, and comments are listed as document-wide.
+            When omitted, every tab is rendered. Pass "" to read every tab of a
+            URL that carries ?tab=. This filters output only: the whole document
+            is still fetched.
+        include_colors: Follow text that has an explicit RGB foreground color
+            with "[color: #rrggbb]" (default: False). Theme colors are not shown.
+        heading: Text of a body heading (case-insensitive, must match exactly one)
+            whose section to render instead of the whole document: the heading and
+            everything below it up to the next heading of equal or shallower level.
+            Comments are listed as document-wide. tab_id is required when the doc
+            has multiple tabs.
+        heading_level: Optional 1-6 heading level to narrow the heading match.
 
     Returns:
         str: The document content as Markdown, optionally with comments
     """
-    # Extract doc ID from URL if a full URL was provided
-    url_match = re.search(r"/d/([\w-]+)", document_id)
-    if url_match:
-        document_id = url_match.group(1)
+    document_id, tab_id, tab_from_url = _parse_doc_reference(document_id, tab_id)
 
     valid_modes = ("inline", "appendix", "none")
     if comment_mode not in valid_modes:
@@ -2413,7 +2940,7 @@ async def get_doc_as_markdown(
         return validation_error
 
     logger.info(
-        f"[get_doc_as_markdown] Doc={document_id}, comments={include_comments}, mode={comment_mode}"
+        f"[get_doc_as_markdown] Doc={document_id}, tab={tab_id}, comments={include_comments}, mode={comment_mode}"
     )
 
     # Fetch document content via Docs API (includeTabsContent for multi-tab docs)
@@ -2436,7 +2963,49 @@ async def get_doc_as_markdown(
             "The document may be too large or there may be a network issue. Please try again."
         )
 
-    markdown = convert_doc_to_markdown(doc)
+    notice = ""
+    if heading is not None:
+        tabs = doc.get("tabs", [])
+        doc = heading_section_document(doc, heading, heading_level, tab_id)
+        if tab_from_url:
+            notice = _url_tab_notice(tabs, _find_tab(tabs, tab_id), tab_id)
+    elif tab_id:
+        tabs = doc.get("tabs", [])
+        tab = _find_tab(tabs, tab_id)
+        if tab is None:
+            return f"Error: Tab {tab_id} not found in document."
+        if "documentTab" not in tab:
+            return f"Error: Tab {tab_id} is not a document tab and has no body content."
+        if tab_from_url:
+            notice = _url_tab_notice(tabs, tab, tab_id)
+        # Drop childTabs so only the named tab renders, and leave it as the sole
+        # tab so it renders without a tab heading.
+        doc = {**doc, "tabs": [{k: v for k, v in tab.items() if k != "childTabs"}]}
+
+    markdown = convert_doc_to_markdown(doc, include_colors=include_colors)
+    # Only the Drive markdown export knows which native checkboxes are ticked.
+    if re.search(r"^\s*- \[[ x]\] ", markdown, re.MULTILINE):
+        try:
+            request = drive_service.files().export_media(
+                fileId=document_id, mimeType="text/markdown"
+            )
+            # Let the worker close its transport after the last read, even on timeout.
+            exported = await asyncio.wait_for(
+                asyncio.shield(_download_checklist_export(request, document_id)),
+                timeout=30,
+            )
+            if exported is not None:
+                markdown = convert_doc_to_markdown(
+                    doc,
+                    include_colors=include_colors,
+                    checklist_states=parse_checklist_states(exported.decode("utf-8")),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Markdown export failed (%s), using strikethrough", type(exc).__name__
+            )
+    if notice:
+        markdown = f"*{notice}*\n\n{markdown}"
 
     if not include_comments or comment_mode == "none":
         return markdown
@@ -2471,23 +3040,27 @@ async def get_doc_as_markdown(
     if not comments:
         return markdown
 
-    if comment_mode == "inline":
+    # Drive comments carry no tab association, so with one tab selected they
+    # stay document-wide instead of being pinned to matching text in this tab.
+    partial = bool(tab_id) or heading is not None
+    if comment_mode == "inline" and not partial:
         return format_comments_inline(markdown, comments)
-    else:
-        appendix = format_comments_appendix(comments)
-        return markdown.rstrip("\n") + "\n\n" + appendix
+    appendix = format_comments_appendix(
+        comments, title="Comments (entire document)" if partial else "Comments"
+    )
+    return markdown.rstrip("\n") + "\n\n" + appendix
 
 
-def _find_tab_end_index(doc: dict, target_tab_id: str) -> Optional[int]:
-    """Walk the document tabs tree and return the end index of target tab's body.
+def _find_tab_last_element(doc: dict, target_tab_id: str) -> Optional[dict]:
+    """Walk the document tabs tree and return the last element of target tab's body.
 
     Returns:
-        The end index of the tab's body content, or ``None`` when the
+        The last body element (``{}`` for an empty body), or ``None`` when the
         *target_tab_id* does not exist in the document or when the matching tab
         has no ``documentTab``.
     """
 
-    def walk(tabs: list) -> Optional[int]:
+    def walk(tabs: list) -> Optional[dict]:
         for tab in tabs:
             tab_props = tab.get("tabProperties", {})
             if tab_props.get("tabId") == target_tab_id:
@@ -2496,9 +3069,7 @@ def _find_tab_end_index(doc: dict, target_tab_id: str) -> Optional[int]:
                 document_tab = tab.get("documentTab", {})
                 body = document_tab.get("body", {})
                 content = body.get("content", [])
-                if content:
-                    return content[-1].get("endIndex", 1)
-                return 1
+                return content[-1] if content else {}
             child_tabs = tab.get("childTabs", [])
             if child_tabs:
                 found = walk(child_tabs)
@@ -2689,13 +3260,19 @@ async def manage_doc_tab(
         service.documents().get(documentId=document_id, includeTabsContent=True).execute
     )
     try:
-        tab_end = _find_tab_end_index(doc, tab_id)
+        last_element = _find_tab_last_element(doc, tab_id)
     except ValueError as exc:
         raise UserInputError(str(exc))
-    if tab_end is None:
+    if last_element is None:
         raise UserInputError(f"'{tab_id}' not found in document")
+    tab_end = last_element.get("endIndex", 1)
 
     if replace_existing:
+        markdown_requests = markdown_to_docs_requests(markdown_text, tab_id=tab_id)
+        if markdown_text.strip() and not markdown_requests:
+            raise UserInputError(
+                "'markdown_text' rendered to no content; the tab was left unchanged."
+            )
         # tab_end includes the segment-terminating newline that Google Docs
         # refuses to delete, so we delete up to tab_end - 1. Empty tabs
         # (tab_end <= 2) have nothing to clear.
@@ -2711,13 +3288,17 @@ async def manage_doc_tab(
                     }
                 }
             )
-        all_requests.extend(markdown_to_docs_requests(markdown_text, tab_id=tab_id))
+        all_requests.extend(markdown_requests)
     else:
         # Append after existing content instead of prepending at index 1.
         insert_at = tab_end - 1 if tab_end > 2 else 1
         all_requests.extend(
-            markdown_to_docs_requests(
-                markdown_text, tab_id=tab_id, start_index=insert_at
+            build_markdown_insert_requests(
+                markdown_text,
+                insert_at,
+                tab_id=tab_id,
+                split_paragraph=last_element.get("startIndex", insert_at) < insert_at,
+                drop_bullet="bullet" in last_element.get("paragraph", {}),
             )
         )
 
@@ -2754,7 +3335,9 @@ async def manage_doc_tab(
 
 
 # Create comment management tools for documents
-_comment_tools = create_comment_tools("document", "document_id")
+_comment_tools = create_comment_tools(
+    "document", "document_id", insert_anchored_comment=insert_anchored_comment
+)
 
 # Extract and register the functions
 list_document_comments = _comment_tools["list_comments"]

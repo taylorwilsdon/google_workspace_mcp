@@ -6,7 +6,9 @@ to simplify the implementation of document editing tools.
 """
 
 import logging
+from datetime import datetime, timezone as dt_timezone
 from typing import Dict, Any, Optional, List
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,11 @@ VALID_SUGGESTIONS_VIEW_MODES = (
     "SUGGESTIONS_INLINE",
     "PREVIEW_SUGGESTIONS_ACCEPTED",
     "PREVIEW_WITHOUT_SUGGESTIONS",
+)
+
+VALID_WRITE_MODES = (
+    "EDIT",
+    "SUGGEST",
 )
 
 VALID_TEXT_BASELINE_OFFSETS = (
@@ -50,6 +57,23 @@ VALID_DASH_STYLES = (
     "DOT",
     "DASH",
 )
+
+# Border edge name -> ParagraphStyle/TableCellStyle field. Paragraphs additionally
+# support "between"; table cells do not.
+PARAGRAPH_BORDER_EDGE_MAP = {
+    "top": "borderTop",
+    "bottom": "borderBottom",
+    "left": "borderLeft",
+    "right": "borderRight",
+    "between": "borderBetween",
+}
+
+TABLE_BORDER_EDGE_MAP = {
+    "top": "borderTop",
+    "bottom": "borderBottom",
+    "left": "borderLeft",
+    "right": "borderRight",
+}
 
 VALID_SECTION_TYPES = (
     "CONTINUOUS",
@@ -98,6 +122,42 @@ def validate_suggestions_view_mode(suggestions_view_mode: str) -> Optional[str]:
     return (
         "Error: suggestions_view_mode must be one of "
         f"{', '.join(VALID_SUGGESTIONS_VIEW_MODES)}, got '{suggestions_view_mode}'"
+    )
+
+
+def validate_write_mode(write_mode: str) -> Optional[str]:
+    """Return an error message when write_mode is invalid."""
+    if write_mode in VALID_WRITE_MODES:
+        return None
+
+    return (
+        "Error: write_mode must be one of "
+        f"{', '.join(VALID_WRITE_MODES)}, got '{write_mode}'"
+    )
+
+
+def build_batch_update_body(
+    requests: List[Dict[str, Any]], write_mode: str = "EDIT"
+) -> Dict[str, Any]:
+    """Build a documents.batchUpdate body; SUGGEST records requests as suggestions."""
+    body: Dict[str, Any] = {"requests": requests}
+    if write_mode == "SUGGEST":
+        body["writeControl"] = {"writeMode": "SUGGEST"}
+    return body
+
+
+def suggestion_save_error(result: Dict[str, Any], write_mode: str) -> Optional[str]:
+    """Return an error when Docs reports a SUGGEST batch failed to save."""
+    if write_mode != "SUGGEST":
+        return None
+    if result.get("commentUpdateState") != "ALL_FAILED_UNKNOWN_REASON":
+        return None
+
+    return (
+        "Google Docs did not save these changes as suggestions "
+        "(commentUpdateState=ALL_FAILED_UNKNOWN_REASON). The document may have "
+        "been edited directly; check its version history before retrying, since "
+        "retrying could duplicate the change."
     )
 
 
@@ -209,7 +269,7 @@ def build_text_style(
     italic: bool = None,
     underline: bool = None,
     strikethrough: bool = None,
-    font_size: int = None,
+    font_size: float = None,
     font_family: str = None,
     font_weight: int = None,
     text_color: str = None,
@@ -324,6 +384,11 @@ def build_paragraph_style(
     page_break_before: Optional[bool] = None,
     spacing_mode: Optional[str] = None,
     shading_color: Optional[str] = None,
+    border_edges: Optional[List[str]] = None,
+    border_color: Optional[str] = None,
+    border_width: Optional[float] = None,
+    border_padding: Optional[float] = None,
+    border_dash: Optional[str] = None,
 ) -> tuple[Dict[str, Any], list[str]]:
     """
     Build paragraph style object for Google Docs API requests.
@@ -346,12 +411,20 @@ def build_paragraph_style(
         page_break_before: Always start paragraph on a new page
         spacing_mode: Paragraph spacing mode - NEVER_COLLAPSE or COLLAPSE_LISTS
         shading_color: Paragraph shading/background color as hex string "#RRGGBB"
+        border_edges: Border edges to update; omit for all four outer edges
+        border_color: Border color as hex string "#RRGGBB"
+        border_width: Border width in points
+        border_padding: Border padding in points
+        border_dash: Border dash style (SOLID, DOT, or DASH)
 
     Returns:
         Tuple of (paragraph_style_dict, list_of_field_names)
     """
     paragraph_style = {}
     fields = []
+
+    if border_edges is not None and not border_edges:
+        raise ValueError("border_edges must contain at least one edge")
 
     if named_style_type is not None:
         if named_style_type not in VALID_NAMED_STYLE_TYPES:
@@ -449,6 +522,50 @@ def build_paragraph_style(
         }
         fields.append("shading")
 
+    # ParagraphBorder requires color, width, padding and dashStyle all set.
+    if (
+        border_color is not None
+        or border_width is not None
+        or border_padding is not None
+        or border_dash is not None
+        or border_edges is not None
+    ):
+        dash = (border_dash or "SOLID").upper()
+        if dash not in VALID_DASH_STYLES:
+            raise ValueError(
+                f"border_dash must be one of {', '.join(VALID_DASH_STYLES)}, got '{border_dash}'"
+            )
+        para_border = {
+            "color": _build_optional_color(
+                border_color if border_color is not None else "#000000",
+                "border_color",
+            ),
+            "width": {
+                "magnitude": border_width if border_width is not None else 1,
+                "unit": "PT",
+            },
+            "padding": {
+                "magnitude": border_padding if border_padding is not None else 4,
+                "unit": "PT",
+            },
+            "dashStyle": dash,
+        }
+        edge_map = PARAGRAPH_BORDER_EDGE_MAP
+        if border_edges is not None:
+            selected = []
+            for edge in border_edges:
+                edge_key = str(edge).strip().lower()
+                if edge_key not in edge_map:
+                    raise ValueError(
+                        f"border_edges entries must be one of {sorted(edge_map)}, got '{edge}'"
+                    )
+                selected.append(edge_map[edge_key])
+        else:
+            selected = ["borderTop", "borderBottom", "borderLeft", "borderRight"]
+        for border_name in selected:
+            paragraph_style[border_name] = dict(para_border)
+            fields.append(border_name)
+
     return paragraph_style, fields
 
 
@@ -473,9 +590,10 @@ def build_document_style(
     fields: List[str] = []
 
     if background_color is not None:
-        document_style["background"] = _build_optional_color(
-            background_color, "background_color"
-        )
+        # DocumentStyle.background wraps an OptionalColor in a Background object.
+        document_style["background"] = {
+            "color": _build_optional_color(background_color, "background_color")
+        }
         fields.append("background")
 
     for value, field_name in (
@@ -617,6 +735,7 @@ def build_table_cell_style(
     padding_left: float = None,
     padding_right: float = None,
     content_alignment: str = None,
+    border_edges: Optional[List[str]] = None,
 ) -> tuple[Dict[str, Any], list[str]]:
     """
     Build a table cell style object for Google Docs API requests.
@@ -630,6 +749,7 @@ def build_table_cell_style(
         padding_left: Left padding in points
         padding_right: Right padding in points
         content_alignment: Vertical content alignment ("TOP", "MIDDLE", "BOTTOM")
+        border_edges: Border edges to update; omit for all four edges
 
     Returns:
         Tuple of (table_cell_style_dict, list_of_field_names)
@@ -637,17 +757,38 @@ def build_table_cell_style(
     table_cell_style = {}
     fields = []
 
-    if border_color is not None or border_width is not None:
-        border_style = {}
+    if border_edges is not None and not border_edges:
+        raise ValueError("border_edges must contain at least one edge")
 
-        if border_width is not None:
-            border_style["width"] = {"magnitude": border_width, "unit": "PT"}
+    if border_color is not None or border_width is not None or border_edges is not None:
+        # TableCellBorder requires color, width and dashStyle. Default missing
+        # members so color-only or width-only calls still form valid borders.
+        border_style = {"dashStyle": "SOLID"}
 
-        if border_color is not None:
-            rgb = _normalize_color(border_color, "border_color")
-            border_style["color"] = {"color": {"rgbColor": rgb}}
+        border_style["width"] = {
+            "magnitude": border_width if border_width is not None else 1,
+            "unit": "PT",
+        }
 
-        for border_name in ("borderTop", "borderBottom", "borderLeft", "borderRight"):
+        rgb = _normalize_color(
+            border_color if border_color is not None else "#000000", "border_color"
+        )
+        border_style["color"] = {"color": {"rgbColor": rgb}}
+
+        edge_map = TABLE_BORDER_EDGE_MAP
+        if border_edges is not None:
+            selected = []
+            for edge in border_edges:
+                edge_key = str(edge).strip().lower()
+                if edge_key not in edge_map:
+                    raise ValueError(
+                        f"border_edges entries must be one of {sorted(edge_map)}, got '{edge}'"
+                    )
+                selected.append(edge_map[edge_key])
+        else:
+            selected = list(edge_map.values())
+
+        for border_name in selected:
             table_cell_style[border_name] = border_style.copy()
             fields.append(border_name)
 
@@ -757,7 +898,7 @@ def create_format_text_request(
     italic: bool = None,
     underline: bool = None,
     strikethrough: bool = None,
-    font_size: int = None,
+    font_size: float = None,
     font_family: str = None,
     font_weight: int = None,
     text_color: str = None,
@@ -838,6 +979,11 @@ def create_update_paragraph_style_request(
     page_break_before: Optional[bool] = None,
     spacing_mode: Optional[str] = None,
     shading_color: Optional[str] = None,
+    border_edges: Optional[List[str]] = None,
+    border_color: Optional[str] = None,
+    border_width: Optional[float] = None,
+    border_padding: Optional[float] = None,
+    border_dash: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Create an updateParagraphStyle request for Google Docs API.
@@ -877,6 +1023,11 @@ def create_update_paragraph_style_request(
         page_break_before=page_break_before,
         spacing_mode=spacing_mode,
         shading_color=shading_color,
+        border_edges=border_edges,
+        border_color=border_color,
+        border_width=border_width,
+        border_padding=border_padding,
+        border_dash=border_dash,
     )
 
     if not paragraph_style:
@@ -974,6 +1125,7 @@ def create_update_table_cell_style_request(
     row_span: int = None,
     column_span: int = None,
     tab_id: Optional[str] = None,
+    border_edges: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Create an updateTableCellStyle request for Google Docs API.
@@ -1007,6 +1159,7 @@ def create_update_table_cell_style_request(
         padding_left=padding_left,
         padding_right=padding_right,
         content_alignment=content_alignment,
+        border_edges=border_edges,
     )
     if not table_cell_style:
         return None
@@ -1171,6 +1324,115 @@ def create_insert_image_request(
         request["insertInlineImage"]["objectSize"] = object_size
 
     return request
+
+
+def create_insert_person_request(
+    index: Optional[int],
+    email: str,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Create an insertPerson request that adds a person smart chip for ``email``."""
+    return {
+        "insertPerson": {
+            "personProperties": {"email": email},
+            **_build_location(
+                index=index,
+                tab_id=tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            ),
+        }
+    }
+
+
+def create_dropdown_definition_request(
+    title: str,
+    options: list[dict[str, Any]],
+    dropdown_definition_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a tab-scoped native dropdown definition without modifying document text."""
+    choices = []
+    for option in options:
+        choice = {"displayValue": option["display_value"]}
+        if option.get("option_id") is not None:
+            choice["optionId"] = option["option_id"]
+        style = {}
+        for source, target in (
+            ("text_color", "foregroundColor"),
+            ("background_color", "backgroundColor"),
+        ):
+            if option.get(source) is not None:
+                style[target] = _build_optional_color(option[source], source)
+        if style:
+            choice["textStyle"] = style
+        choices.append(choice)
+    definition = {"dropdownDefinitionProperties": {"title": title, "options": choices}}
+    if dropdown_definition_id is not None:
+        definition["dropdownDefinitionId"] = dropdown_definition_id
+    request = {"dropdownDefinition": definition}
+    if tab_id is not None:
+        request["tabId"] = tab_id
+    return {"createDropdownDefinition": request}
+
+
+def create_insert_dropdown_request(
+    index: Optional[int],
+    dropdown_definition_id: str,
+    selected_option_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Insert a native chip referencing a definition in the same tab."""
+    request = {
+        "dropdownDefinitionId": dropdown_definition_id,
+        **_build_location(index, tab_id, segment_id, end_of_segment),
+    }
+    if selected_option_id is not None:
+        request["selectedOptionId"] = selected_option_id
+    return {"insertDropdown": request}
+
+
+def create_insert_date_request(
+    index: Optional[int],
+    date: str,
+    date_format: Optional[str] = None,
+    time_format: Optional[str] = None,
+    timezone: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Create an insertDate request; a date-only value is sent as noon in ``timezone`` or UTC."""
+    moment = datetime.fromisoformat(date.replace("Z", "+00:00"))
+    if "T" not in date:
+        moment = moment.replace(
+            hour=12, tzinfo=ZoneInfo(timezone) if timezone else dt_timezone.utc
+        )
+    props: Dict[str, Any] = {
+        "timestamp": moment.astimezone(dt_timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "dateFormat": date_format or "DATE_FORMAT_MONTH_DAY_YEAR_ABBREVIATED",
+    }
+    if time_format:
+        props["timeFormat"] = time_format
+    if timezone:
+        props["timeZoneId"] = timezone
+    return {
+        "insertDate": {
+            "dateElementProperties": props,
+            **_build_location(
+                index=index,
+                tab_id=tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            ),
+        }
+    }
 
 
 def create_bullet_list_request(
@@ -1357,6 +1619,7 @@ def create_insert_section_break_request(
     index: Optional[int] = None,
     section_type: str = "NEXT_PAGE",
     end_of_segment: bool = False,
+    tab_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create an insertSectionBreak request."""
     section_type_upper = section_type.upper()
@@ -1366,7 +1629,7 @@ def create_insert_section_break_request(
         )
     request = {"insertSectionBreak": {"sectionType": section_type_upper}}
     request["insertSectionBreak"].update(
-        _build_location(index=index, end_of_segment=end_of_segment)
+        _build_location(index=index, tab_id=tab_id, end_of_segment=end_of_segment)
     )
     return request
 
@@ -1424,6 +1687,7 @@ def create_update_section_style_request(
     start_index: int,
     end_index: int,
     *,
+    tab_id: Optional[str] = None,
     margin_top: Optional[float] = None,
     margin_bottom: Optional[float] = None,
     margin_left: Optional[float] = None,
@@ -1459,7 +1723,7 @@ def create_update_section_style_request(
 
     return {
         "updateSectionStyle": {
-            "range": _build_range(start_index, end_index),
+            "range": _build_range(start_index, end_index, tab_id),
             "sectionStyle": section_style,
             "fields": ",".join(fields),
         }
@@ -1470,15 +1734,24 @@ def create_create_header_footer_request(
     section_type: str,
     header_footer_type: str = "DEFAULT",
     section_break_index: Optional[int] = None,
+    tab_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a createHeader/createFooter request."""
+    """Create a createHeader/createFooter request.
+
+    Only sectionBreakLocation carries a tab ID, so a tab-wide header or footer
+    points at the tab's first section break, which applies to its DocumentStyle.
+    """
     header_footer_type_upper = header_footer_type.upper()
     if header_footer_type_upper == "FIRST_PAGE_ONLY":
         header_footer_type_upper = "DEFAULT"
 
     request: Dict[str, Any] = {"type": header_footer_type_upper}
+    if tab_id and section_break_index is None:
+        section_break_index = 0
     if section_break_index is not None:
         request["sectionBreakLocation"] = {"index": section_break_index}
+        if tab_id:
+            request["sectionBreakLocation"]["tabId"] = tab_id
 
     if section_type == "header":
         return {"createHeader": request}
@@ -1664,6 +1937,87 @@ def create_update_table_column_properties_request(
     }
 
 
+def create_update_table_row_style_request(
+    table_start_index: int,
+    row_indices: list,
+    min_row_height: float = None,
+    tab_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build an updateTableRowStyle request. Returns None if no properties set.
+
+    Args:
+        table_start_index: Index of the table's start location.
+        row_indices: Zero-based row indices to style (e.g. [0] for the header row).
+        min_row_height: Minimum row height in points.
+        tab_id: Optional tab ID.
+
+    Note: ``tableHeader`` is exposed on TableRowStyle when reading a document,
+    but it cannot be updated through updateTableRowStyle. The Docs API rejects
+    that field on this request with a 400 error ("Unallowed field: tableHeader").
+    Use create_pin_table_header_rows_request instead.
+
+    Reference:
+        https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request#UpdateTableRowStyleRequest
+        https://developers.google.com/workspace/docs/api/reference/rest/v1/documents#TableRowStyle
+    """
+    location: Dict[str, Any] = {"index": table_start_index}
+    if tab_id:
+        location["tabId"] = tab_id
+
+    row_style: Dict[str, Any] = {}
+    fields = []
+
+    if min_row_height is not None:
+        row_style["minRowHeight"] = _build_dimension(min_row_height)
+        fields.append("minRowHeight")
+
+    if not fields:
+        return None
+
+    return {
+        "updateTableRowStyle": {
+            "tableStartLocation": location,
+            "rowIndices": row_indices,
+            "tableRowStyle": row_style,
+            "fields": ",".join(fields),
+        }
+    }
+
+
+def create_pin_table_header_rows_request(
+    table_start_index: int,
+    pinned_header_rows_count: int,
+    tab_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a pinTableHeaderRows request to repeat the leading table rows on each page.
+
+    This is a dedicated Docs API request distinct from updateTableRowStyle. Although
+    TableRowStyle reports whether a row is a header, the writable request sets the
+    number of leading rows to pin for the table as a whole (0 unpins all rows).
+
+    Args:
+        table_start_index: Index of the table's start location.
+        pinned_header_rows_count: Number of leading rows to pin as a repeating header.
+        tab_id: Optional tab ID.
+
+    Reference:
+        https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request#PinTableHeaderRowsRequest
+    """
+    if pinned_header_rows_count < 0:
+        raise ValueError("pinned_header_rows_count must be non-negative")
+
+    location: Dict[str, Any] = {"index": table_start_index}
+    if tab_id:
+        location["tabId"] = tab_id
+
+    return {
+        "pinTableHeaderRows": {
+            "tableStartLocation": location,
+            "pinnedHeaderRowsCount": pinned_header_rows_count,
+        }
+    }
+
+
 def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
     """
     Validate a batch operation dictionary.
@@ -1698,6 +2052,10 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "update_section_style": ["start_index", "end_index"],
         "create_header_footer": ["section_type"],
         "insert_image": ["image_uri"],
+        "insert_person": ["email"],
+        "create_dropdown_definition": ["title", "options"],
+        "insert_dropdown": ["dropdown_definition_id"],
+        "insert_date": ["date"],
         "insert_doc_tab": ["title", "index"],
         "delete_doc_tab": ["tab_id"],
         "update_doc_tab": ["tab_id", "title"],
@@ -1720,6 +2078,8 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
             "column_span",
         ],
         "update_table_column_properties": ["table_start_index", "column_indices"],
+        "update_table_row_style": ["table_start_index", "row_indices"],
+        "pin_table_header_rows": ["table_start_index", "pinned_header_rows_count"],
     }
 
     if op_type not in required_fields:
@@ -1735,30 +2095,117 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "insert_page_break",
         "insert_section_break",
         "insert_image",
+        "insert_person",
+        "insert_date",
+        "insert_dropdown",
     }:
-        end_of_segment = operation.get("end_of_segment", False)
-        if end_of_segment and "index" in operation:
+        provided = sum(
+            [operation.get("index") is not None, bool(operation.get("end_of_segment"))]
+            + [
+                operation.get(field) is not None
+                for field in ("after_heading", "before_heading", "anchor_text")
+            ]
+        )
+        if provided != 1:
             return (
                 False,
-                "Cannot specify both 'index' and 'end_of_segment=true'. Use one or the other.",
-            )
-        if (
-            not end_of_segment
-            and "index" not in operation
-            and op_type != "insert_image"
-        ):
-            return (
-                False,
-                "Missing required field: index (or set end_of_segment=true to append)",
-            )
-        if (
-            op_type == "insert_image"
-            and not end_of_segment
-            and "index" not in operation
-        ):
-            return (
-                False,
-                "Missing required field: index (or set end_of_segment=true to append)",
+                "Provide exactly one of 'index', 'end_of_segment=true', "
+                "'after_heading', 'before_heading' or 'anchor_text'.",
             )
 
     return True, ""
+
+
+# Unicode OBJECT REPLACEMENT CHARACTER. Stands in for a paragraph element that
+# occupies a document index but carries no text (inline object, page break,
+# horizontal rule, footnote reference, ...), so extracted text keeps the same
+# length as the document range it came from.
+OBJECT_PLACEHOLDER = "\ufffc"
+
+TAB_HEADER_FORMAT = "\n--- TAB: {tab_name} (ID: {tab_id}) ---\n"
+
+
+def utf16_length(text: str) -> int:
+    """Number of Google Docs index units in Unicode text (two for non-BMP characters)."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _paragraph_element_text(element: Dict[str, Any]) -> str:
+    """Text a single paragraph element contributes to index-aligned output.
+
+    A textRun contributes its content verbatim; convert Python search offsets
+    with utf16_length(text[:offset]) before constructing a Docs range. Every
+    other element type is matched by its own index span rather than by name: the Docs API can add
+    element types, and a type this code has not heard of still occupies indices,
+    so deriving the width from startIndex/endIndex keeps alignment correct
+    without a list to maintain.
+    """
+    text_run = element.get("textRun", {})
+    if text_run and "content" in text_run:
+        return text_run["content"]
+
+    span = element.get("endIndex", 0) - element.get("startIndex", 0)
+    return OBJECT_PLACEHOLDER * max(span, 0)
+
+
+def extract_text_from_elements(
+    elements: List[Dict[str, Any]],
+    tab_name: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    depth: int = 0,
+) -> str:
+    """Extract text from Google Docs structural elements, keeping indices aligned.
+
+    Empty paragraphs are preserved: a paragraph whose only content is a newline
+    still occupies an index, so dropping it shifts every subsequent offset and
+    silently corrupts any index computed by searching the result.
+
+    Search offsets are Python code points: use utf16_length(text[:offset])
+    to convert them to Docs UTF-16 units before adding the range start index.
+    A tab header, when requested, must be excluded from that conversion.
+
+    Table cell text is included but is not index-aligned; the table, row and cell
+    structure itself occupies indices that are not represented here.
+    """
+    if depth > 5:
+        return ""
+
+    text_lines = []
+    if tab_name:
+        text_lines.append(TAB_HEADER_FORMAT.format(tab_name=tab_name, tab_id=tab_id))
+
+    for element in elements:
+        if "paragraph" in element:
+            para_elements = element.get("paragraph", {}).get("elements", [])
+            text_lines.append(
+                "".join(_paragraph_element_text(pe) for pe in para_elements)
+            )
+        elif "table" in element:
+            for row in element.get("table", {}).get("tableRows", []):
+                for cell in row.get("tableCells", []):
+                    text_lines.append(
+                        extract_text_from_elements(
+                            cell.get("content", []), depth=depth + 1
+                        )
+                    )
+
+    return "".join(text_lines)
+
+
+def process_tab_hierarchy(tab: Dict[str, Any], level: int = 0) -> str:
+    """Extract text from a tab and its nested child tabs, depth-first."""
+    tab_text = ""
+
+    if "documentTab" in tab:
+        props = tab.get("tabProperties", {})
+        tab_title = props.get("title", "Untitled Tab")
+        tab_id = props.get("tabId", "Unknown ID")
+        if level > 0:
+            tab_title = "    " * level + f"{tab_title}"
+        tab_body = tab.get("documentTab", {}).get("body", {}).get("content", [])
+        tab_text += extract_text_from_elements(tab_body, tab_title, tab_id)
+
+    for child_tab in tab.get("childTabs", []):
+        tab_text += process_tab_hierarchy(child_tab, level + 1)
+
+    return tab_text
