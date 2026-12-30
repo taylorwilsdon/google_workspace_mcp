@@ -254,7 +254,7 @@ def create_comment_tools(
 
             Actions:
               - create: Create a new comment. Requires comment_content. Pass cell
-                (A1 notation, e.g. 'Sheet1!B2'; defaults to the first sheet) to
+                (A1 notation, e.g. 'Sheet1!B2'; defaults to the first visible sheet) to
                 anchor it to a cell; otherwise it is a file-level comment.
               - reply: Reply to a comment. Requires comment_id and comment_content.
               - resolve: Resolve a comment. Requires comment_id.

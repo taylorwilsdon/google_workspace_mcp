@@ -428,7 +428,7 @@ async def modify_sheet_values(
         chip_type (Optional[str]): Explicit chip type if passing raw strings in chips: "drive" (default for URLs/IDs) or "person" (default for emails).
         source_range (Optional[str]): A1 range in the same spreadsheet to copy into range_name, like the UI copy and
             paste: relative formula references shift and formatting comes along. Both ranges must be A1 notation (not
-            named ranges); one without a sheet name uses the first sheet. range_name may be just the top-left cell
+            named ranges); one without a sheet name uses the first visible sheet. range_name may be just the top-left cell
             (e.g., copy "Sheet1!A29:AO29" to "Sheet1!A30"). Use instead of values, chips, or clear_values.
         paste_type (str): What source_range pastes: "PASTE_NORMAL" (values, formulas, formatting), "PASTE_VALUES",
             "PASTE_FORMAT", "PASTE_NO_BORDERS", "PASTE_FORMULA", "PASTE_DATA_VALIDATION", or
@@ -615,7 +615,7 @@ async def _write_smart_chips(
         service.spreadsheets()
         .get(
             spreadsheetId=spreadsheet_id,
-            fields="sheets(properties(sheetId,title))",
+            fields="sheets(properties(sheetId,title,hidden))",
         )
         .execute
     )
@@ -873,7 +873,7 @@ async def _format_sheet_range_impl(
         service.spreadsheets()
         .get(
             spreadsheetId=spreadsheet_id,
-            fields="sheets(properties(sheetId,title))",
+            fields="sheets(properties(sheetId,title,hidden))",
         )
         .execute
     )
@@ -1054,7 +1054,7 @@ async def format_sheet_range(
 
     Colors accept hex strings (#RRGGBB). Number formats follow Sheets types
     (e.g., NUMBER, CURRENCY, DATE, PERCENT). If no sheet name is provided,
-    the first sheet is used.
+    the first visible sheet is used.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
@@ -1187,7 +1187,7 @@ async def manage_conditional_formatting(
             gradient points for a color scale. If provided, a gradient rule is created
             and boolean parameters are ignored. Used by "add" and "update".
         sheet_name (Optional[str]): Sheet name to locate the rule when range_name is
-            omitted. Defaults to the first sheet. Used by "update" and "delete".
+            omitted. Defaults to the first visible sheet. Used by "update" and "delete".
 
     Returns:
         str: Confirmation of the operation and the current rule state.
@@ -2065,7 +2065,7 @@ async def _resize_sheet_dimensions_impl(
     Args:
         service: Google Sheets API service client.
         spreadsheet_id: The ID of the spreadsheet.
-        sheet_name: Sheet name to target. Defaults to the first sheet.
+        sheet_name: Sheet name to target. Defaults to the first visible sheet.
         column_sizes: Dict mapping column letters to pixel widths.
         row_sizes: Dict mapping 1-based row numbers to pixel heights.
         auto_resize_columns: List of column letters to auto-resize to fit content.
@@ -2142,7 +2142,7 @@ async def _resize_sheet_dimensions_impl(
         service.spreadsheets()
         .get(
             spreadsheetId=spreadsheet_id,
-            fields="sheets(properties(sheetId,title))",
+            fields="sheets(properties(sheetId,title,hidden))",
         )
         .execute
     )
@@ -2745,7 +2745,7 @@ async def resize_sheet_dimensions(
         user_google_email (str): The user's Google email address. Required.
         spreadsheet_id (str): The ID of the spreadsheet. Required.
         sheet_name (Optional[str]): Sheet name to target. Defaults to the
-            first sheet if not provided.
+            first visible sheet if not provided.
         column_sizes (Optional[Union[str, dict]]): Dict mapping column letters
             to pixel widths. Example: {"A": 200, "C": 300}. Can be a JSON
             string or Python dict.
@@ -3041,7 +3041,7 @@ async def _manage_named_range_impl(
             service.spreadsheets()
             .get(
                 spreadsheetId=spreadsheet_id,
-                fields="sheets(properties(sheetId,title))",
+                fields="sheets(properties(sheetId,title,hidden))",
             )
             .execute
         )
@@ -3097,7 +3097,7 @@ async def _manage_named_range_impl(
             service.spreadsheets()
             .get(
                 spreadsheetId=spreadsheet_id,
-                fields="sheets(properties(sheetId,title)),namedRanges(namedRangeId,name,range)",
+                fields="sheets(properties(sheetId,title,hidden)),namedRanges(namedRangeId,name,range)",
             )
             .execute
         )
