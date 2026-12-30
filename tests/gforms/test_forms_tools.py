@@ -4,6 +4,7 @@ Unit tests for Google Forms MCP tools
 Tests the batch_update_form tool with mocked API responses
 """
 
+import json
 import pytest
 from googleapiclient.errors import HttpError
 from httplib2 import Response
@@ -689,3 +690,28 @@ async def test_create_form_description_failure_returns_created_form_id():
     assert "Form ID: form_999" in result
     assert "description was not applied" in result
     assert "batch_update_form on form ID form_999" in result
+
+
+@pytest.mark.asyncio
+async def test_get_form_structured_index_matches_location_index() -> None:
+    """The structured index must be usable as-is in deleteItem/moveItem."""
+    mock_service = Mock()
+    mock_service.forms().get().execute.return_value = {
+        "items": [
+            {"itemId": "first", "textItem": {}},
+            {"itemId": "second", "title": "B", "textItem": {}},
+        ]
+    }
+
+    result = await get_form.__wrapped__.__wrapped__(
+        mock_service, "user@example.com", "form123"
+    )
+
+    items = json.loads(result.split("- Items (structured):\n", 1)[1])
+    assert [(item["itemId"], item["index"]) for item in items] == [
+        ("first", 0),
+        ("second", 1),
+    ]
+    # The human-readable list and the untitled fallback stay one-based.
+    assert "  1. Question 1 [TEXT_ITEM]" in result
+    assert "  2. B [TEXT_ITEM]" in result
