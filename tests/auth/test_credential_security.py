@@ -175,6 +175,137 @@ class TestPathTraversal:
         assert cred_store.get_credential(owner).token == "owner"
         assert cred_store.get_credential(newcomer).token == "newcomer"
 
+    def test_get_credential_path_normalizes_case(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        """Differently capitalized spellings map to one lower-cased filename."""
+        expected = f"user@example.com{CredentialStore.FILE_EXTENSION}"
+
+        for spelling in (
+            "user@example.com",
+            "User@example.com",
+            "USER@EXAMPLE.COM",
+            "  User@Example.com  ",
+        ):
+            assert (
+                os.path.basename(cred_store._get_credential_path(spelling)) == expected
+            )
+
+    def test_get_credential_path_finds_existing_mixed_case_file(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        """Credentials stored before normalization stay readable."""
+        mixed_case_path = os.path.join(
+            cred_store.base_dir,
+            f"User@Example.com{CredentialStore.FILE_EXTENSION}",
+        )
+        os.makedirs(cred_store.base_dir, exist_ok=True)
+        with open(mixed_case_path, "w") as f:
+            json.dump({}, f)
+
+        assert os.path.samefile(
+            cred_store._get_credential_path("user@example.com"), mixed_case_path
+        )
+        assert os.path.samefile(
+            cred_store._get_credential_path("USER@EXAMPLE.COM"), mixed_case_path
+        )
+
+    def test_get_credential_path_prefers_normalized_over_mixed_case(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        """A normalized file wins when both spellings exist on disk."""
+        os.makedirs(cred_store.base_dir)
+        for name in ("%C3%89@example.com", "%C3%A9@example.com"):
+            with open(os.path.join(cred_store.base_dir, f"{name}.json"), "w") as f:
+                json.dump({"token": name}, f)
+        assert len(cred_store.list_users()) == 2
+
+        credential = cred_store.get_credential("\u00c9@example.com")
+
+        assert credential.token == "%C3%A9@example.com"
+
+    def test_mixed_case_encoded_file_is_found(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        """Percent-encoded characters are decoded before comparing case."""
+        stored = os.path.join(cred_store.base_dir, "%C3%89mile%2BWork@Example.com.json")
+        os.makedirs(cred_store.base_dir)
+        with open(stored, "w") as f:
+            json.dump({}, f)
+
+        path = cred_store._get_credential_path("\u00e9mile+work@example.com")
+
+        assert path == stored
+
+    @pytest.mark.parametrize("target", ["missing", "/outside/missing"])
+    def test_unusable_link_does_not_hide_or_keep_a_stored_file(
+        self, cred_store: LocalDirectoryCredentialStore, target: str
+    ) -> None:
+        os.makedirs(cred_store.base_dir)
+        link = os.path.join(cred_store.base_dir, "%C3%89%C3%80@example.com.json")
+        stored = os.path.join(cred_store.base_dir, "%C3%89%C3%A0@example.com.json")
+        os.symlink(target, link)
+        with open(stored, "w") as f:
+            json.dump({}, f)
+
+        assert cred_store._get_credential_path("\u00e9\u00e0@example.com") == stored
+        assert cred_store.delete_credential("\u00e9\u00e0@example.com")
+        assert not os.path.exists(stored)
+
+    @pytest.mark.parametrize(
+        "name", ["%c3%89+Work@Example.com", "%20%C3%89+work@example.com%20"]
+    )
+    def test_stored_filename_is_used_as_it_is_on_disk(
+        self, cred_store: LocalDirectoryCredentialStore, name: str
+    ) -> None:
+        os.makedirs(cred_store.base_dir)
+        stored = os.path.join(cred_store.base_dir, f"{name}.json")
+        with open(stored, "w") as f:
+            json.dump({}, f)
+
+        assert cred_store._get_credential_path("\u00e9+work@example.com") == stored
+
+    def test_mixed_case_lookup_never_matches_a_similar_address(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        assert cred_store.store_credential("O_Brien@corp.com", Credentials("owner"))
+
+        assert cred_store.get_credential("O'Brien@corp.com") is None
+
+    def test_unlistable_directory_only_limits_other_capitalizations(
+        self,
+        cred_store: LocalDirectoryCredentialStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        listdir = MagicMock(side_effect=PermissionError("not listable"))
+        monkeypatch.setattr("auth.credential_store.os.listdir", listdir)
+        user = "user@example.com"
+
+        assert cred_store.get_credential(user) is None
+        assert cred_store.store_credential(user, Credentials(token="token"))
+        assert cred_store.get_credential(user).token == "token"
+        assert not cred_store.delete_credential(user)
+        assert cred_store.get_credential(user) is None
+
+    def test_delete_removes_every_capitalization(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        """A leftover spelling must not be picked up after a delete."""
+        os.makedirs(cred_store.base_dir)
+        for name in ("%C3%89%C3%A0@example.com", "%C3%A9%C3%A0@example.com"):
+            with open(os.path.join(cred_store.base_dir, f"{name}.json"), "w") as f:
+                json.dump({"token": name}, f)
+        os.symlink(
+            "missing",
+            os.path.join(cred_store.base_dir, "%C3%89%C3%80@example.com.json"),
+        )
+        assert len(cred_store.list_users()) == 3
+
+        assert cred_store.delete_credential("\u00e9\u00e0@EXAMPLE.com")
+
+        assert cred_store.get_credential("\u00e9\u00e0@example.com") is None
+        assert os.listdir(cred_store.base_dir) == []
+
     def test_list_users_includes_legacy_filename_variants(self, cred_store):
         """Legacy sanitized filenames remain discoverable during migration."""
         os.makedirs(cred_store.base_dir, exist_ok=True)

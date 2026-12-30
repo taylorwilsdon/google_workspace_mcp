@@ -136,9 +136,10 @@ class LocalDirectoryCredentialStore(CredentialStore):
     def _get_credential_path(self, user_email: str) -> str:
         """Get the file path for a user's credentials.
 
-        URL-encodes user_email to prevent path traversal while preserving a
-        collision-free mapping from email address to filename. The resolved path
-        is validated to remain under base_dir.
+        The address is lower-cased, because Google treats every capitalization
+        as the same account, and URL-encoded to prevent path traversal while
+        keeping one file per account. A file stored under another capitalization
+        is used when there is no lower-case one.
         """
         if not user_email or not user_email.strip():
             raise ValueError("user_email must be a non-empty string")
@@ -147,8 +148,32 @@ class LocalDirectoryCredentialStore(CredentialStore):
             os.makedirs(self.base_dir, mode=0o700, exist_ok=True)
             logger.info(f"Created credentials directory: {self.base_dir}")
 
-        safe_email = quote(user_email, safe="@._-")
-        return self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
+        safe_email = quote(user_email.strip().lower(), safe="@._-")
+        creds_path = self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
+        if os.path.exists(creds_path):
+            return creds_path
+        try:
+            stored_paths = self._stored_paths(user_email)
+        except OSError as e:
+            logger.warning(f"Could not list credential files in {self.base_dir}: {e}")
+            return creds_path
+        return next(filter(os.path.exists, stored_paths), creds_path)
+
+    def _stored_paths(self, user_email: str) -> List[str]:
+        """Return the path of every stored capitalization of an address."""
+        normalized_email = user_email.strip().lower()
+        paths = []
+        for filename in sorted(os.listdir(self.base_dir)):
+            stored_name, extension = os.path.splitext(filename)
+            if (
+                extension == self.FILE_EXTENSION
+                and unquote(stored_name).strip().lower() == normalized_email
+            ):
+                try:
+                    paths.append(self._resolve_credential_path(filename))
+                except ValueError as e:
+                    logger.warning(f"Ignoring credential file {filename}: {e}")
+        return paths
 
     def get_credential(self, user_email: str) -> Optional[Credentials]:
         """Get credentials from local JSON file."""
@@ -230,24 +255,26 @@ class LocalDirectoryCredentialStore(CredentialStore):
                     os.unlink(tmp_path)
 
     def delete_credential(self, user_email: str) -> bool:
-        """Delete credential file for a user."""
-        creds_path = self._get_credential_path(user_email)
-
+        """Delete every stored capitalization of a user's credential file."""
+        paths = [self._get_credential_path(user_email)]
+        deleted = True
         try:
-            if os.path.exists(creds_path):
-                os.remove(creds_path)
-                logger.info(f"Deleted credentials for {user_email} from {creds_path}")
-                return True
-            else:
-                logger.debug(
-                    f"No credential file to delete for {user_email} at {creds_path}"
+            paths += self._stored_paths(user_email)
+        except OSError as e:
+            logger.error(f"Could not list credential files for {user_email}: {e}")
+            deleted = False
+        for path in dict.fromkeys(paths):
+            try:
+                os.remove(path)
+                logger.info(f"Deleted credentials for {user_email} from {path}")
+            except FileNotFoundError:
+                logger.debug(f"No credential file to delete for {user_email} at {path}")
+            except OSError as e:
+                logger.error(
+                    f"Error deleting credentials for {user_email} from {path}: {e}"
                 )
-                return True  # Consider it a success if file doesn't exist
-        except IOError as e:
-            logger.error(
-                f"Error deleting credentials for {user_email} from {creds_path}: {e}"
-            )
-            return False
+                deleted = False
+        return deleted
 
     def list_users(self) -> List[str]:
         """List all users with credential files."""
