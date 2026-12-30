@@ -475,7 +475,9 @@ async def get_doc_content(
             return str(e)
 
         try:
-            office_text = extract_office_xml_text(file_content_bytes, mime_type)
+            office_text = await asyncio.to_thread(
+                extract_office_xml_text, file_content_bytes, mime_type
+            )
         except OfficeXmlTooLargeError as e:
             # Not damaged, and not to be retried as raw text: say what happened.
             office_text = f"[Could not read '{mime_type}' file - {e}]"
