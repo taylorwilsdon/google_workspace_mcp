@@ -1,13 +1,20 @@
+import ntpath
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
+import fastmcp
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 import core.attachment_storage as attachment_storage
-from core.utils import _get_allowed_file_dirs, validate_file_path
+from core.utils import (
+    _get_allowed_file_dirs,
+    _is_disallowed_network_path,
+    validate_file_path,
+)
 
 
 def test_validate_file_path_allows_attachment_storage_by_default(tmp_path, monkeypatch):
@@ -122,7 +129,13 @@ def test_validate_file_path_blocks_dot_aws_anywhere(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(
     "rel_dir",
-    [".kube", ".gnupg", ".config/gcloud", ".google_workspace_mcp/credentials"],
+    [
+        ".kube",
+        ".gnupg",
+        ".config/gcloud",
+        ".google_workspace_mcp/credentials",
+        ".fastmcp/oauth-proxy",
+    ],
 )
 def test_validate_file_path_blocks_files_inside_sensitive_home_dirs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rel_dir: str
@@ -167,6 +180,102 @@ def test_validate_file_path_blocks_custom_credentials_dir(
 
     with pytest.raises(ValueError, match="commonly contains secrets or credentials"):
         validate_file_path(str(token_file))
+
+
+@pytest.mark.parametrize("source", ["fastmcp_home", "disk_directory"])
+def test_validate_file_path_blocks_custom_oauth_proxy_storage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str
+) -> None:
+    proxy_dir = tmp_path / "oauth-proxy"
+    proxy_dir.mkdir()
+    token_file = proxy_dir / "token.json"
+    token_file.write_text("{}", encoding="utf-8")
+    sibling = tmp_path / "report.txt"
+    sibling.write_text("report", encoding="utf-8")
+
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    if source == "fastmcp_home":
+        monkeypatch.setattr(fastmcp.settings, "home", tmp_path)
+    else:
+        monkeypatch.setenv("WORKSPACE_MCP_OAUTH_PROXY_DISK_DIRECTORY", str(proxy_dir))
+
+    with pytest.raises(ValueError, match="commonly contains secrets or credentials"):
+        validate_file_path(str(token_file))
+    assert validate_file_path(str(sibling)) == sibling.resolve()
+
+
+def test_validate_file_path_blocks_default_credentials_dir_when_overridden(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    creds_dir = tmp_path / ".google_workspace_mcp" / "credentials"
+    creds_dir.mkdir(parents=True)
+    token_file = creds_dir / "user@example.com.json"
+    token_file.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    monkeypatch.setenv("WORKSPACE_MCP_CREDENTIALS_DIR", str(tmp_path / "elsewhere"))
+
+    with pytest.raises(ValueError, match="commonly contains secrets or credentials"):
+        validate_file_path(str(token_file))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"\\files.example\share\a.pdf",
+        "//files.example/share/a.pdf",
+        r"\/files.example\share\a.pdf",
+        r"\\?\UNC\files.example\share\a.pdf",
+        r"\??\UNC\files.example\share\a.pdf",
+    ],
+)
+def test_validate_file_path_rejects_network_paths_before_resolving(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("ALLOWED_FILE_DIRS", raising=False)
+    touched: list[str] = []
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **k: touched.append(self))
+    monkeypatch.setattr(Path, "stat", lambda self, *a, **k: touched.append(self))
+
+    with pytest.raises(ValueError, match="Network and device paths"):
+        validate_file_path(path)
+
+    assert touched == []
+
+
+@pytest.mark.parametrize(
+    "path, disallowed",
+    [
+        (r"\\files.example\share\allowed\a.pdf", False),
+        ("//FILES.example/Share/allowed/a.pdf", False),
+        (r"\\files.example\share\allowed\..\other\a.pdf", True),
+        (r"\\other.example\share\allowed\a.pdf", True),
+        (r"C:\Users\me\a.pdf", False),
+    ],
+)
+def test_network_path_allowlist_uses_windows_semantics(
+    monkeypatch: pytest.MonkeyPatch, path: str, disallowed: bool
+) -> None:
+    allowed = PureWindowsPath(r"\\files.example\share\allowed")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("core.utils.os", SimpleNamespace(path=ntpath))
+    monkeypatch.setattr("core.utils.Path", PureWindowsPath)
+    monkeypatch.setattr("core.utils._get_allowed_file_dirs", lambda: [allowed])
+
+    assert _is_disallowed_network_path(path) is disallowed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX path semantics")
+def test_validate_file_path_accepts_posix_double_slash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(tmp_path))
+    file_path = tmp_path / "report.txt"
+    file_path.write_text("report", encoding="utf-8")
+
+    assert validate_file_path(f"/{file_path}") == file_path.resolve()
 
 
 def test_validate_file_path_blocks_differently_cased_sensitive_dir(
