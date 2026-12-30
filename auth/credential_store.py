@@ -9,7 +9,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import tempfile
 from abc import ABC, abstractmethod
 from datetime import datetime
@@ -122,11 +121,6 @@ class LocalDirectoryCredentialStore(CredentialStore):
             f"LocalDirectoryCredentialStore initialized with base_dir: {base_dir}"
         )
 
-    @staticmethod
-    def _legacy_safe_email(user_email: str) -> str:
-        """Return the pre-URL-encoding filename form for backward compatibility."""
-        return re.sub(r"[^a-zA-Z0-9@._-]", "_", user_email)
-
     def _resolve_credential_path(self, filename: str) -> str:
         """Resolve a credential filename under base_dir and enforce containment."""
         creds_path = os.path.join(self.base_dir, filename)
@@ -143,10 +137,8 @@ class LocalDirectoryCredentialStore(CredentialStore):
         """Get the file path for a user's credentials.
 
         URL-encodes user_email to prevent path traversal while preserving a
-        collision-free mapping from email address to filename. For backward
-        compatibility, pre-existing legacy filenames from the older regex-based
-        sanitization scheme are still discovered if the URL-encoded file does
-        not exist yet. The resolved path is validated to remain under base_dir.
+        collision-free mapping from email address to filename. The resolved path
+        is validated to remain under base_dir.
         """
         if not user_email or not user_email.strip():
             raise ValueError("user_email must be a non-empty string")
@@ -156,25 +148,7 @@ class LocalDirectoryCredentialStore(CredentialStore):
             logger.info(f"Created credentials directory: {self.base_dir}")
 
         safe_email = quote(user_email, safe="@._-")
-        creds_path = self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
-
-        if os.path.exists(creds_path):
-            return creds_path
-
-        legacy_safe_email = self._legacy_safe_email(user_email)
-        if legacy_safe_email != safe_email:
-            legacy_path = self._resolve_credential_path(
-                f"{legacy_safe_email}{self.FILE_EXTENSION}"
-            )
-            if os.path.exists(legacy_path):
-                logger.info(
-                    "Using legacy credential filename for %s at %s",
-                    user_email,
-                    legacy_path,
-                )
-                return legacy_path
-
-        return creds_path
+        return self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
 
     def get_credential(self, user_email: str) -> Optional[Credentials]:
         """Get credentials from local JSON file."""

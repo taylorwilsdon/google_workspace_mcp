@@ -9,6 +9,7 @@ import stat
 from unittest.mock import MagicMock
 
 import pytest
+from google.oauth2.credentials import Credentials
 
 from auth.credential_store import CredentialStore, LocalDirectoryCredentialStore
 
@@ -159,19 +160,20 @@ class TestPathTraversal:
 
         assert cred_store.list_users() == ["user+admin@example.com"]
 
-    def test_get_credential_path_falls_back_to_legacy_filename(self, cred_store):
-        """Existing legacy filenames remain readable after URL-encoding rollout."""
-        legacy_path = os.path.join(
-            cred_store.base_dir,
-            f"user_admin@example.com{CredentialStore.FILE_EXTENSION}",
-        )
-        os.makedirs(cred_store.base_dir, exist_ok=True)
-        with open(legacy_path, "w") as f:
-            json.dump({}, f)
+    @pytest.mark.parametrize("newcomer", ["o'brien@corp.com", "o+brien@corp.com"])
+    def test_similar_address_never_shares_a_credential(
+        self, cred_store: LocalDirectoryCredentialStore, newcomer: str
+    ) -> None:
+        """Characters that sanitize to "_" must not resolve to the "_" user's file."""
+        owner = "o_brien@corp.com"
+        assert cred_store.store_credential(owner, Credentials(token="owner"))
 
-        resolved = cred_store._get_credential_path("user+admin@example.com")
+        assert cred_store.get_credential(newcomer) is None
+        assert cred_store.delete_credential(newcomer)
+        assert cred_store.store_credential(newcomer, Credentials(token="newcomer"))
 
-        assert resolved == legacy_path
+        assert cred_store.get_credential(owner).token == "owner"
+        assert cred_store.get_credential(newcomer).token == "newcomer"
 
     def test_list_users_includes_legacy_filename_variants(self, cred_store):
         """Legacy sanitized filenames remain discoverable during migration."""
