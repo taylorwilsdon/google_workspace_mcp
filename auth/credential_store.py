@@ -152,7 +152,11 @@ class LocalDirectoryCredentialStore(CredentialStore):
         creds_path = self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
         if os.path.exists(creds_path):
             return creds_path
-        stored_paths = self._stored_paths(user_email)
+        try:
+            stored_paths = self._stored_paths(user_email)
+        except OSError as e:
+            logger.warning(f"Could not list credential files in {self.base_dir}: {e}")
+            return creds_path
         return next(filter(os.path.exists, stored_paths), creds_path)
 
     def _stored_paths(self, user_email: str) -> List[str]:
@@ -252,9 +256,14 @@ class LocalDirectoryCredentialStore(CredentialStore):
 
     def delete_credential(self, user_email: str) -> bool:
         """Delete every stored capitalization of a user's credential file."""
-        creds_path = self._get_credential_path(user_email)
+        paths = [self._get_credential_path(user_email)]
         deleted = True
-        for path in dict.fromkeys([creds_path, *self._stored_paths(user_email)]):
+        try:
+            paths += self._stored_paths(user_email)
+        except OSError as e:
+            logger.error(f"Could not list credential files for {user_email}: {e}")
+            deleted = False
+        for path in dict.fromkeys(paths):
             try:
                 os.remove(path)
                 logger.info(f"Deleted credentials for {user_email} from {path}")

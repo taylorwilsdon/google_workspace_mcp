@@ -272,6 +272,21 @@ class TestPathTraversal:
 
         assert cred_store.get_credential("O'Brien@corp.com") is None
 
+    def test_unlistable_directory_only_limits_other_capitalizations(
+        self,
+        cred_store: LocalDirectoryCredentialStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        listdir = MagicMock(side_effect=PermissionError("not listable"))
+        monkeypatch.setattr("auth.credential_store.os.listdir", listdir)
+        user = "user@example.com"
+
+        assert cred_store.get_credential(user) is None
+        assert cred_store.store_credential(user, Credentials(token="token"))
+        assert cred_store.get_credential(user).token == "token"
+        assert not cred_store.delete_credential(user)
+        assert cred_store.get_credential(user) is None
+
     def test_delete_removes_every_capitalization(
         self, cred_store: LocalDirectoryCredentialStore
     ) -> None:
