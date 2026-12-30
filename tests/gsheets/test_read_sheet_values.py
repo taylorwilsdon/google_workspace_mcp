@@ -67,6 +67,62 @@ async def test_read_sheet_values_tolerates_formula_fetch_failures():
 
 
 @pytest.mark.asyncio
+async def test_read_sheet_values_reports_a_skipped_grid_metadata_read():
+    rows = [["x"] * 26 for _ in range(200)]
+    service = _create_mock_service({"range": "Sheet1!A1:Z200", "values": rows})
+
+    result = await _call_read_sheet_values(
+        service,
+        range_name="Sheet1!A1:Z200",
+        include_hyperlinks=True,
+        include_notes=True,
+    )
+
+    assert (
+        "Not read for range 'Sheet1!A1:Z200' (hyperlinks, cell notes): "
+        "pass a range of at most 5000 cells."
+    ) in result
+    assert result.count("Not read") == 1
+    service.spreadsheets().get().execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_read_sheet_values_reports_a_failed_grid_metadata_read():
+    service = _create_mock_service({"range": "Sheet1!A1:A1", "values": [["1"]]})
+    service.spreadsheets().get().execute = Mock(side_effect=OSError("ssl reset"))
+
+    result = await _call_read_sheet_values(service, include_smart_chips=True)
+
+    assert "\n1\t1" in result
+    assert "Not read for range 'Sheet1!A1' (smart chips): the request failed." in result
+
+
+@pytest.mark.asyncio
+async def test_read_sheet_values_reports_an_unlocated_grid_metadata_range():
+    service = _create_mock_service({"range": "Sheet1!1:3", "values": [["1"]]})
+
+    result = await _call_read_sheet_values(
+        service, range_name="Sheet1!1:3", include_notes=True
+    )
+
+    assert (
+        "Not read for range 'Sheet1!1:3' (cell notes): "
+        "the populated cells could not be located."
+    ) in result
+    service.spreadsheets().get().execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_read_sheet_values_stays_quiet_about_metadata_not_requested():
+    rows = [["x"] * 26 for _ in range(200)]
+    service = _create_mock_service({"range": "Sheet1!A1:Z200", "values": rows})
+
+    result = await _call_read_sheet_values(service, range_name="Sheet1!A1:Z200")
+
+    assert "Not read" not in result
+
+
+@pytest.mark.asyncio
 async def test_read_sheet_values_renders_all_fetched_rows():
     # Regression: the formatter used to cap the display at 50 rows, silently
     # discarding data the caller fetched via range_name.

@@ -1725,10 +1725,21 @@ async def _fetch_grid_metadata(
 
     Returns:
         (hyperlink_section, notes_section, smart_chips_section) — each is an empty string when the
-        corresponding flag is ``False`` or no data was found.
+        corresponding flag is ``False`` or no data was found. When the data was not read, the
+        first one says so for every requested kind.
     """
     if not include_hyperlinks and not include_notes and not include_smart_chips:
         return "", "", ""
+
+    def unread(range_label: str, problem: str) -> tuple[str, str, str]:
+        """Report ``problem`` once, naming every requested kind of metadata."""
+        requested = (
+            ("hyperlinks", include_hyperlinks),
+            ("cell notes", include_notes),
+            ("smart chips", include_smart_chips),
+        )
+        kinds = ", ".join(name for name, wanted in requested if wanted)
+        return f"\n\nNot read for range '{range_label}' ({kinds}): {problem}", "", ""
 
     tight_range = _a1_range_for_values(resolved_range, values)
     if not tight_range:
@@ -1737,7 +1748,7 @@ async def _fetch_grid_metadata(
             "unable to determine tight bounds",
             resolved_range,
         )
-        return "", "", ""
+        return unread(resolved_range, "the populated cells could not be located.")
 
     cell_count = _a1_range_cell_count(tight_range) or sum(len(row) for row in values)
     if cell_count > MAX_GRID_METADATA_CELLS:
@@ -1748,7 +1759,9 @@ async def _fetch_grid_metadata(
             cell_count,
             MAX_GRID_METADATA_CELLS,
         )
-        return "", "", ""
+        return unread(
+            tight_range, f"pass a range of at most {MAX_GRID_METADATA_CELLS} cells."
+        )
 
     # Build a combined fields selector so we hit the API at most once.
     value_fields: list[str] = []
@@ -1781,7 +1794,7 @@ async def _fetch_grid_metadata(
             tight_range,
             exc,
         )
-        return "", "", ""
+        return unread(tight_range, "the request failed.")
 
     hyperlink_section = ""
     if include_hyperlinks:
