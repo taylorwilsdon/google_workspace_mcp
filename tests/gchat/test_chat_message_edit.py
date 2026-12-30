@@ -192,3 +192,46 @@ async def test_send_message_allows_edit_when_thread_params_coerced_to_null_strin
     )
     messages.create.assert_not_called()
     _assert_recycled(chat_service)
+
+
+@pytest.mark.asyncio
+async def test_send_message_passes_markup_syntax_on_create_and_patch(
+    chat_service: Mock,
+) -> None:
+    messages = chat_service.spaces.return_value.messages.return_value
+    messages.create.return_value.execute.return_value = {
+        "name": "spaces/S/messages/MD1",
+        "createTime": "2025-01-01T00:00:00Z",
+    }
+
+    public_fn = getattr(send_message, "fn", send_message)
+    await public_fn(
+        user_google_email="test@example.com",
+        space_id="spaces/S",
+        message_text="# Heading\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+        markup_syntax="MARKUP_SYNTAX_MARKDOWN",
+    )
+    messages.create.assert_called_once_with(
+        parent="spaces/S",
+        body={
+            "text": "# Heading\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+            "markupSyntax": "MARKUP_SYNTAX_MARKDOWN",
+        },
+    )
+
+    messages.patch.return_value.execute.return_value = {
+        "name": "spaces/S/messages/MD1",
+        "lastUpdateTime": "2025-01-01T00:01:00Z",
+    }
+    await public_fn(
+        user_google_email="test@example.com",
+        space_id="spaces/S",
+        message_text="**Edited**",
+        message_name="spaces/S/messages/MD1",
+        markup_syntax="MARKUP_SYNTAX_MARKDOWN",
+    )
+    messages.patch.assert_called_once_with(
+        name="spaces/S/messages/MD1",
+        updateMask="text",
+        body={"text": "**Edited**", "markupSyntax": "MARKUP_SYNTAX_MARKDOWN"},
+    )
