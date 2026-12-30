@@ -304,6 +304,17 @@ def _file_identity(path: Path) -> Optional[tuple[int, int]]:
     return stat_result.st_dev, stat_result.st_ino
 
 
+def _is_disallowed_network_path(file_path: str) -> bool:
+    """Return True for a UNC or device path outside the allowed directories.
+
+    Purely lexical: on Windows, resolving such a path contacts the named host.
+    """
+    if not file_path.replace("\\", "/").startswith(("//", "/??/")):
+        return False
+    absolute = Path(os.path.abspath(file_path))
+    return not any(absolute.is_relative_to(d) for d in _get_allowed_file_dirs())
+
+
 def validate_file_path(file_path: str) -> Path:
     """
     Validate that a file path is safe to read from the server filesystem.
@@ -329,6 +340,12 @@ def validate_file_path(file_path: str) -> Path:
             "Local file access is disabled on this server: file paths resolve "
             "on the server's filesystem, not the caller's. Provide the file by "
             "URL or as inline content instead."
+        )
+
+    if _is_disallowed_network_path(file_path):
+        raise ValueError(
+            "Network and device paths are not allowed outside the permitted "
+            "directories. Set ALLOWED_FILE_DIRS to adjust."
         )
 
     resolved = Path(file_path).resolve()
@@ -395,7 +412,13 @@ def _check_resolved_path(resolved: Path, on_disk: bool = False) -> Path:
             home / ".gnupg",
             home / ".docker" / "config.json",
             home / ".config" / "gcloud",
+            home / ".google_workspace_mcp" / "credentials",
             Path(get_default_credentials_dir()),
+            fastmcp.settings.home / "oauth-proxy",
+            Path(
+                os.getenv("WORKSPACE_MCP_OAUTH_PROXY_DISK_DIRECTORY", "").strip()
+                or home / ".fastmcp" / "oauth-proxy"
+            ),
         )
     } - {None}
     if any(
