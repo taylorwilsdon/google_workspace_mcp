@@ -545,7 +545,7 @@ async def list_docs_in_folder(
     rsp = await asyncio.to_thread(
         service.files()
         .list(
-            q=f"'{folder_id}' in parents and mimeType='application/vnd.google-apps.document' and trashed=false",
+            q=f"'{escape_drive_query_value(folder_id)}' in parents and mimeType='application/vnd.google-apps.document' and trashed=false",
             pageSize=page_size,
             pageToken=page_token,
             fields="nextPageToken, files(id, name, modifiedTime, webViewLink)",

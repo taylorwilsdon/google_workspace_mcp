@@ -131,6 +131,19 @@ async def test_list_docs_in_folder_single_page_with_token(files):
     assert result.startswith(f"Found {len(files)} Docs")
 
 
+@pytest.mark.asyncio
+async def test_list_docs_in_folder_escapes_folder_id():
+    service = Mock()
+    service.files().list().execute.return_value = {"files": []}
+
+    await inspect.unwrap(list_docs_in_folder)(
+        service=service, user_google_email="user@example.com", folder_id="a\\b'c"
+    )
+
+    q = service.files().list.call_args.kwargs["q"]
+    assert q.startswith("'a\\\\b\\'c' in parents and ")
+
+
 @pytest.mark.parametrize("name", ["search_docs", "list_spreadsheets"])
 def test_scope_parameters_are_optional_in_tool_schema(name):
     parameters = get_tool_components(server)[name].parameters
