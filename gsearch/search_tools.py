@@ -21,9 +21,13 @@ logger = logging.getLogger(__name__)
 async def _execute_search(
     service: Any, api_key: str, params: dict[str, Any]
 ) -> dict[str, Any]:
-    """Run a search, sending the API key as a header."""
+    """Run a search, sending the API key as a header.
+
+    Whitespace is removed because the HTTP client quotes an invalid header value,
+    here the key, in its error.
+    """
     request = service.cse().list(**params)
-    request.headers["x-goog-api-key"] = api_key
+    request.headers["x-goog-api-key"] = "".join(api_key.split())
     return await asyncio.to_thread(request.execute)
 
 

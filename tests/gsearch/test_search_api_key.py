@@ -29,6 +29,21 @@ def _search_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_line_breaks_are_removed_from_the_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_PSE_API_KEY", "operator-\nsecret-key\r\n")
+    http = HttpMockSequence([({"status": "200"}, "{}")])
+    service = build("customsearch", "v1", http=http, static_discovery=True)
+
+    await _undecorated(search_tools.search_custom)(
+        service, user_google_email="user@example.com", q="cats"
+    )
+
+    assert http.request_sequence[0][3]["x-goog-api-key"] == API_KEY
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
