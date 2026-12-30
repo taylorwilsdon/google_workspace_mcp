@@ -245,7 +245,25 @@ class TestAdvancedPublicToolWiring:
     @pytest.fixture()
     def service(self):
         mock_service = Mock()
-        mock_service.documents().batchUpdate().execute.return_value = {"replies": [{}]}
+        documents = mock_service.documents.return_value
+        documents.batchUpdate.return_value.execute.return_value = {"replies": [{}]}
+        documents.get.return_value.execute.return_value = {
+            "revisionId": "rev-1",
+            "body": {
+                "content": [
+                    {
+                        "startIndex": 1,
+                        "endIndex": 21,
+                        "paragraph": {
+                            "elements": [
+                                {"textRun": {"content": "Heading paragraph\n"}}
+                            ],
+                            "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        },
+                    }
+                ]
+            },
+        }
         return mock_service
 
     @pytest.mark.asyncio

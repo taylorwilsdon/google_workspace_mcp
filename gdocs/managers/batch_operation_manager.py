@@ -52,40 +52,13 @@ from gdocs.docs_helpers import (
     create_update_table_row_style_request,
     create_pin_table_header_rows_request,
     validate_operation,
+    select_document_segment,
+    snapshot_paragraph_range,
+    target_document_tab,
 )
 from gdocs.managers.validation_manager import ValidationManager
 
 logger = logging.getLogger(__name__)
-
-
-def _first_document_tab(tabs: list) -> dict | None:
-    """First documentTab anywhere in the tab tree."""
-    for tab in tabs:
-        if "documentTab" in tab:
-            return tab["documentTab"]
-        found = _first_document_tab(tab.get("childTabs", []))
-        if found:
-            return found
-    return None
-
-
-def _find_document_tab(tabs: list, target_tab_id: str) -> dict | None:
-    """documentTab for a given tab ID, anywhere in the tab tree."""
-    for tab in tabs:
-        if tab.get("tabProperties", {}).get("tabId") == target_tab_id:
-            return tab.get("documentTab")
-        found = _find_document_tab(tab.get("childTabs", []), target_tab_id)
-        if found:
-            return found
-    return None
-
-
-def _target_document_tab(doc: dict[str, Any], tab_id: str | None) -> dict | None:
-    """documentTab for tab_id, else the first tab, else a doc without tabs."""
-    tabs = doc.get("tabs", [])
-    if tab_id:
-        return _find_document_tab(tabs, tab_id)
-    return _first_document_tab(tabs) if tabs else doc
 
 
 class BatchOperationManager:
@@ -347,15 +320,7 @@ class BatchOperationManager:
         doc: dict[str, Any], tab_id: str | None, segment_id: str | None = None
     ) -> dict[str, Any] | None:
         """Select one tab and its body, header, footer or footnote coordinate space."""
-        tab = _target_document_tab(doc, tab_id)
-        if tab is None:
-            return None
-        if not segment_id:
-            return tab.get("body", {})
-        for kind in ("headers", "footers", "footnotes"):
-            if segment_id in tab.get(kind, {}):
-                return tab[kind][segment_id]
-        return None
+        return select_document_segment(doc, tab_id, segment_id)
 
     async def _get_revision_id(self, document_id: str) -> str | None:
         """Document revision before the batch, for correlating with version history."""
@@ -401,33 +366,7 @@ class BatchOperationManager:
         body_content: list[dict[str, Any]], start: int, end: int
     ) -> list[dict[str, Any]]:
         """Per-paragraph style and list membership for paragraphs overlapping a range."""
-        snapshot = []
-        for element in body_content:
-            paragraph = element.get("paragraph")
-            if paragraph is None:
-                continue
-            elem_start = element.get("startIndex", 0)
-            elem_end = element.get("endIndex", 0)
-            if elem_end <= start or elem_start >= end:
-                continue
-            text = "".join(
-                pe.get("textRun", {}).get("content", "")
-                for pe in paragraph.get("elements", [])
-            )
-            snapshot.append(
-                {
-                    "start_index": elem_start,
-                    "end_index": elem_end,
-                    "named_style": paragraph.get("paragraphStyle", {}).get(
-                        "namedStyleType"
-                    ),
-                    "in_list": "bullet" in paragraph,
-                    "text_preview": text[:80],
-                }
-            )
-            if len(snapshot) >= 20:
-                break
-        return snapshot
+        return snapshot_paragraph_range(body_content, start, end)
 
     async def _preflight_create_header_footer_operations(
         self, document_id: str, operations: list[dict[str, Any]]
@@ -462,7 +401,7 @@ class BatchOperationManager:
         }
 
         for op in create_ops:
-            tab = _target_document_tab(doc, op.get("tab_id"))
+            tab = target_document_tab(doc, op.get("tab_id"))
             if tab is None:
                 return f"Tab '{op.get('tab_id')}' not found in document {document_id}."
             section_breaks: dict[int, dict[str, Any]] = {

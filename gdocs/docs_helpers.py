@@ -5,10 +5,18 @@ This module provides utility functions for common Google Docs operations
 to simplify the implementation of document editing tools.
 """
 
+import asyncio
 import logging
+from contextlib import closing
 from datetime import datetime, timezone as dt_timezone
 from typing import Dict, Any, Optional, List
 from zoneinfo import ZoneInfo
+
+import google.auth.credentials
+import google_auth_httplib2
+import httplib2
+
+from auth.google_auth import get_google_api_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -2209,3 +2217,324 @@ def process_tab_hierarchy(tab: Dict[str, Any], level: int = 0) -> str:
         tab_text += process_tab_hierarchy(child_tab, level + 1)
 
     return tab_text
+
+
+# Narrow readback mask for standalone write receipts. Each paragraph entry
+# names only the fields snapshot_paragraph_range reads: index span, named style,
+# bullet presence, and text-run content. No document styles, named styles,
+# lists, tables, or per-run text styles are requested.
+_RECEIPT_PARAGRAPH_FIELDS = (
+    "paragraph(paragraphStyle(namedStyleType),bullet,elements(textRun(content)))"
+)
+_RECEIPT_CONTENT_FIELDS = f"content(startIndex,endIndex,{_RECEIPT_PARAGRAPH_FIELDS})"
+_RECEIPT_LEGACY_BODY_FIELDS = f"revisionId,body({_RECEIPT_CONTENT_FIELDS})"
+_RECEIPT_LEGACY_SEGMENT_FIELDS = "revisionId,headers,footers,footnotes"
+_RECEIPT_TAB_CHILD_LEVELS = 3
+_RECEIPT_MAX_PARAGRAPHS = 20
+_RECEIPT_PREVIEW_CHARS = 80
+
+
+def _receipt_tab_tree_fields(document_fields: str) -> str:
+    """Build a bounded tabs mask with three nested childTabs levels.
+
+    Google Docs supports up to three nested tab levels. Targets deeper than the
+    mask are treated as unavailable readbacks rather than failing the write.
+    """
+    node = f"tabProperties(tabId),documentTab({document_fields})"
+    for _ in range(_RECEIPT_TAB_CHILD_LEVELS):
+        node = f"tabProperties(tabId),documentTab({document_fields}),childTabs({node})"
+    return f"tabs({node})"
+
+
+def receipt_get_kwargs(
+    document_id: str,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return narrow documents.get kwargs for a post-write receipt.
+
+    Legacy top-level body/header/footer fields are safe only without tabs
+    fields in the same mask (issue #1108). Default and first-tab segment reads
+    therefore stay on the legacy first-tab view; explicit tab or segment
+    targets use includeTabsContent=True with a narrow tabs tree.
+    """
+    if not tab_id and not segment_id:
+        return {"documentId": document_id, "fields": _RECEIPT_LEGACY_BODY_FIELDS}
+    if not tab_id:
+        return {"documentId": document_id, "fields": _RECEIPT_LEGACY_SEGMENT_FIELDS}
+
+    document_fields = (
+        "headers,footers,footnotes"
+        if segment_id
+        else f"body({_RECEIPT_CONTENT_FIELDS})"
+    )
+    return {
+        "documentId": document_id,
+        "includeTabsContent": True,
+        "fields": f"revisionId,{_receipt_tab_tree_fields(document_fields)}",
+    }
+
+
+def _first_document_tab(tabs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """First documentTab anywhere in the tab tree."""
+    for tab in tabs:
+        if "documentTab" in tab:
+            return tab["documentTab"]
+        found = _first_document_tab(tab.get("childTabs", []))
+        if found:
+            return found
+    return None
+
+
+def _find_document_tab(
+    tabs: List[Dict[str, Any]], target_tab_id: str
+) -> Optional[Dict[str, Any]]:
+    """documentTab for a given tab ID, anywhere in the tab tree."""
+    for tab in tabs:
+        if tab.get("tabProperties", {}).get("tabId") == target_tab_id:
+            return tab.get("documentTab")
+        found = _find_document_tab(tab.get("childTabs", []), target_tab_id)
+        if found:
+            return found
+    return None
+
+
+def target_document_tab(
+    doc: Dict[str, Any], tab_id: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """documentTab for tab_id, else the first tab, else a doc without tabs."""
+    tabs = doc.get("tabs", [])
+    if tab_id:
+        return _find_document_tab(tabs, tab_id)
+    return _first_document_tab(tabs) if tabs else doc
+
+
+def select_document_segment(
+    doc: Dict[str, Any],
+    tab_id: Optional[str],
+    segment_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select one tab and its body, header, footer or footnote coordinate space."""
+    tab = target_document_tab(doc, tab_id)
+    if tab is None:
+        return None
+    if not segment_id:
+        return tab.get("body", {})
+    for kind in ("headers", "footers", "footnotes"):
+        if segment_id in tab.get(kind, {}):
+            return tab[kind][segment_id]
+    return None
+
+
+def snapshot_paragraph_range(
+    body_content: List[Dict[str, Any]], start: int, end: int
+) -> List[Dict[str, Any]]:
+    """Per-paragraph style and list membership for paragraphs overlapping a range."""
+    snapshot = []
+    for element in body_content:
+        paragraph = element.get("paragraph")
+        if paragraph is None:
+            continue
+        elem_start = element.get("startIndex", 0)
+        elem_end = element.get("endIndex", 0)
+        if elem_end <= start or elem_start >= end:
+            continue
+        text = "".join(
+            pe.get("textRun", {}).get("content", "")
+            for pe in paragraph.get("elements", [])
+        )
+        snapshot.append(
+            {
+                "start_index": elem_start,
+                "end_index": elem_end,
+                "named_style": paragraph.get("paragraphStyle", {}).get(
+                    "namedStyleType"
+                ),
+                "in_list": "bullet" in paragraph,
+                "text_preview": text[:_RECEIPT_PREVIEW_CHARS],
+            }
+        )
+        if len(snapshot) >= _RECEIPT_MAX_PARAGRAPHS:
+            break
+    return snapshot
+
+
+def request_receipt_range(
+    requests: List[Dict[str, Any]],
+    start_index: int,
+    end_index: int,
+    removed_leading_tabs: int = 0,
+) -> tuple[int, int]:
+    """Return the post-write paragraph range without widening it.
+
+    createParagraphBullets removes pre-existing leading tabs as well as any tabs
+    inserted for nesting, so request ranges can end after the final edited
+    paragraph. Callers that know how many pre-existing leading tabs were removed
+    can pass that count; otherwise the caller range remains best-effort without
+    adding an extra document read.
+    """
+    if removed_leading_tabs < 0:
+        removed_leading_tabs = 0
+    return start_index, max(start_index, end_index - removed_leading_tabs)
+
+
+def _service_http_credentials(
+    service: Any,
+) -> Optional[google.auth.credentials.Credentials]:
+    """Return credentials owned by the service HTTP object, when present."""
+    http = getattr(service, "_http", None)
+    credentials = getattr(http, "credentials", None)
+    if isinstance(credentials, google.auth.credentials.Credentials):
+        return credentials
+    return None
+
+
+def _execute_document_get(
+    service: Any,
+    get_kwargs: Dict[str, Any],
+    timeout: float,
+) -> Any:
+    """Execute one documents.get on a transport owned by this worker only."""
+    request = service.documents().get(**get_kwargs)
+    credentials = _service_http_credentials(service)
+    if credentials is None:
+        return request.execute()
+    with closing(
+        google_auth_httplib2.AuthorizedHttp(
+            credentials,
+            http=httplib2.Http(timeout=timeout),
+        )
+    ) as transport:
+        request.http = transport
+        return request.execute()
+
+
+async def _run_bounded_document_get(
+    service: Any,
+    get_kwargs: Dict[str, Any],
+    timeout: float,
+) -> Any:
+    """Run one bounded read; a timed-out worker closes its own transport."""
+    return await asyncio.wait_for(
+        asyncio.to_thread(_execute_document_get, service, get_kwargs, timeout),
+        timeout=timeout,
+    )
+
+
+async def get_document_revision(service: Any, document_id: str) -> Optional[str]:
+    """Read the pre-write revision with a timeout; never fail the write."""
+    try:
+        timeout = get_google_api_timeout()
+        doc = await _run_bounded_document_get(
+            service,
+            {"documentId": document_id, "fields": "revisionId"},
+            timeout,
+        )
+        if not isinstance(doc, dict):
+            raise TypeError("unexpected documents.get response")
+        return doc.get("revisionId")
+    except Exception as exc:
+        logger.warning(
+            "Pre-write revision read failed for document %s (%s)",
+            document_id,
+            type(exc).__name__,
+        )
+        return None
+
+
+async def read_paragraph_write_receipt(
+    service: Any,
+    document_id: str,
+    start: int,
+    end: int,
+    revision_before: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read a narrow post-write snapshot; never fail a successful write."""
+    metadata: Dict[str, Any] = {
+        "revision_before": revision_before,
+        "revision_after": None,
+        "tab_id": tab_id,
+        "segment_id": segment_id,
+        "document_length": None,
+        "affected_range": [],
+        "readback_available": False,
+    }
+    try:
+        timeout = get_google_api_timeout()
+        get_kwargs = receipt_get_kwargs(document_id, tab_id, segment_id)
+        doc = await _run_bounded_document_get(service, get_kwargs, timeout)
+        if not isinstance(doc, dict):
+            raise TypeError("unexpected documents.get response")
+        metadata["revision_after"] = doc.get("revisionId")
+        segment = select_document_segment(doc, tab_id, segment_id)
+        if segment is None or "content" not in segment:
+            logger.warning(
+                "Post-write receipt target not found for document %s "
+                "(tab=%s, segment=%s)",
+                document_id,
+                tab_id,
+                segment_id,
+            )
+            return metadata
+        content = segment.get("content", [])
+        metadata["document_length"] = content[-1].get("endIndex", 0) if content else 1
+        metadata["affected_range"] = snapshot_paragraph_range(content, start, end)
+        metadata["readback_available"] = True
+    except Exception as exc:
+        logger.warning(
+            "Post-write receipt read failed for document %s (%s)",
+            document_id,
+            type(exc).__name__,
+        )
+    return metadata
+
+
+def format_paragraph_style_receipt(
+    base_message: str, link: str, metadata: Dict[str, Any]
+) -> str:
+    """Append revision, target, and affected-range details to a write confirmation."""
+    parts = [base_message]
+    revision_before = metadata.get("revision_before")
+    revision_after = metadata.get("revision_after")
+    if revision_before or revision_after:
+        parts.append(
+            f" Revision: {revision_before or 'unknown'} -> "
+            f"{revision_after or 'unknown'}."
+        )
+    if not metadata.get("readback_available", False):
+        parts.append(
+            " Verification snapshot unavailable (post-write readback failed or "
+            "timed out); the write succeeded."
+        )
+        parts.append(f" Link: {link}")
+        return "".join(parts)
+
+    tab_id = metadata.get("tab_id")
+    segment_id = metadata.get("segment_id")
+    if tab_id or segment_id:
+        parts.append(
+            f"\nTarget tab: {tab_id or 'first'}, segment: {segment_id or 'body'}."
+        )
+    document_length = metadata.get("document_length")
+    if document_length is not None:
+        parts.append(f" Document length: {document_length}.")
+    affected = metadata.get("affected_range") or []
+    if affected:
+        parts.append("\nAffected range after edit:")
+        for entry in affected:
+            bullet = ", in list" if entry["in_list"] else ""
+            preview = entry["text_preview"].replace("\n", " ").strip()
+            parts.append(
+                f"\n  [{entry['start_index']}-{entry['end_index']}] "
+                f'{entry["named_style"] or "UNKNOWN"}{bullet}: "{preview}"'
+            )
+        parts.append("\n")
+    else:
+        parts.append(
+            "\nNo top-level paragraph snapshot available for this range "
+            "(table cells are not inspected)."
+        )
+    parts.append(f" Link: {link}")
+    return "".join(parts)
