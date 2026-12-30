@@ -444,7 +444,11 @@ class SecureFastMCP(FastMCP):
     def tool(
         self, name_or_fn: str | AnyFunction | None = None, **kwargs: Any
     ) -> AnyFunction | Callable[[F], F]:
-        """Register a tool described by its docstring above ``Args:``, or ``description``."""
+        """Register a tool described by its docstring above ``Args:``, or ``description``.
+
+        The tool publishes no output schema unless one is passed.
+        """
+        kwargs.setdefault("output_schema", None)
         register = super().tool
         if kwargs.get("description") is not None:
             return register(name_or_fn, **kwargs)
