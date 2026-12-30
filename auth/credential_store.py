@@ -151,7 +151,8 @@ class LocalDirectoryCredentialStore(CredentialStore):
         creds_path = self._encoded_path(user_email.strip().lower())
         if os.path.exists(creds_path):
             return creds_path
-        return next(iter(self._stored_paths(user_email)), creds_path)
+        stored_paths = self._stored_paths(user_email)
+        return next(filter(os.path.exists, stored_paths), creds_path)
 
     def _encoded_path(self, user_email: str) -> str:
         """Return the path for exactly this spelling of an address."""

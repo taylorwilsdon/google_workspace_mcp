@@ -175,7 +175,9 @@ class TestPathTraversal:
         assert cred_store.get_credential(owner).token == "owner"
         assert cred_store.get_credential(newcomer).token == "newcomer"
 
-    def test_get_credential_path_normalizes_case(self, cred_store) -> None:
+    def test_get_credential_path_normalizes_case(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
         """Differently capitalized spellings map to one lower-cased filename."""
         expected = f"user@example.com{CredentialStore.FILE_EXTENSION}"
 
@@ -190,7 +192,7 @@ class TestPathTraversal:
             )
 
     def test_get_credential_path_finds_existing_mixed_case_file(
-        self, cred_store
+        self, cred_store: LocalDirectoryCredentialStore
     ) -> None:
         """Credentials stored before normalization stay readable."""
         mixed_case_path = os.path.join(
@@ -209,7 +211,7 @@ class TestPathTraversal:
         )
 
     def test_get_credential_path_prefers_normalized_over_mixed_case(
-        self, cred_store
+        self, cred_store: LocalDirectoryCredentialStore
     ) -> None:
         """A normalized file wins when both spellings exist on disk."""
         os.makedirs(cred_store.base_dir, exist_ok=True)
@@ -239,6 +241,18 @@ class TestPathTraversal:
         path = cred_store._get_credential_path("\u00e9mile+work@example.com")
 
         assert path == stored
+
+    def test_dangling_link_does_not_hide_a_stored_file(
+        self, cred_store: LocalDirectoryCredentialStore
+    ) -> None:
+        os.makedirs(cred_store.base_dir)
+        dangling = cred_store._encoded_path("\u00c9\u00c0@example.com")
+        stored = cred_store._encoded_path("\u00c9\u00e0@example.com")
+        os.symlink(os.path.join(cred_store.base_dir, "missing"), dangling)
+        with open(stored, "w") as f:
+            json.dump({}, f)
+
+        assert cred_store._get_credential_path("\u00e9\u00e0@example.com") == stored
 
     def test_mixed_case_lookup_never_matches_a_similar_address(
         self, cred_store: LocalDirectoryCredentialStore
