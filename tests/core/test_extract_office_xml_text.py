@@ -8,8 +8,9 @@ is worse than no search — it produces a confident "not present" that is wrong.
 import io
 import struct
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 
@@ -1001,6 +1002,63 @@ class TestDeepNesting:
         shallow = self._calls(monkeypatch, build(100))
         deep = self._calls(monkeypatch, build(400))
         assert deep < shallow * 5
+
+    def test_nested_unselected_branches_are_visited_once(self) -> None:
+        visited = 0
+
+        class CountingElement(ElementTree.Element):
+            def iter(self, tag: str | None = None) -> Iterator[ElementTree.Element]:
+                nonlocal visited
+                for element in super().iter(tag):
+                    visited += 1
+                    yield element
+
+        depth = 200
+        parser = ElementTree.XMLParser(
+            target=ElementTree.TreeBuilder(element_factory=CountingElement)
+        )
+        root = ElementTree.fromstring(
+            f"<root {W_NS}>"
+            + '<mc:AlternateContent><mc:Choice Requires="future">' * depth
+            + "</mc:Choice></mc:AlternateContent>" * depth
+            + "</root>",
+            parser=parser,
+        )
+
+        skipped = utils._alternate_content_skip_set(root, {}, set())
+
+        assert len(skipped) == depth * 2 - 1
+        assert visited <= depth * 3
+
+    def test_header_references_are_not_compared_with_each_other(self) -> None:
+        comparisons = 0
+
+        class CountingId(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                nonlocal comparisons
+                comparisons += 1
+                return super().__eq__(other)
+
+        count = 200
+        word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        root = ElementTree.Element(f"{{{word}}}document")
+        for index in range(count):
+            ElementTree.SubElement(
+                root,
+                f"{{{word}}}headerReference",
+                {f"{{{REL_BASE}}}id": CountingId(f"r{index}")},
+            )
+        blob = _docx("", relationships=[("r1", "header", "h.xml")], references=[])
+
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            targets = utils._word_related_text_targets(
+                zf, root, utils._ExpansionBudget(10_000)
+            )
+
+        assert targets == ["word/h.xml"]
+        assert comparisons < count
 
 
 STRICT_SHEET_NS = 'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"'

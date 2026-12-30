@@ -783,7 +783,8 @@ def _word_related_text_targets(
         relationships.append((relationship_id, kind, resolved))
         relationships_by_id[relationship_id] = (kind, resolved)
 
-    active_header_footer_ids: dict[str, list[str]] = {"header": [], "footer": []}
+    # Dicts keep document order with constant-time lookups.
+    active_header_footer_ids: dict[str, dict[str, None]] = {"header": {}, "footer": {}}
     for element in document_root.iter():
         namespace, local_name = _xml_name(element.tag)
         if namespace not in _WORDPROCESSINGML_NAMESPACES or local_name not in {
@@ -793,8 +794,8 @@ def _word_related_text_targets(
             continue
         kind = "header" if local_name == "headerReference" else "footer"
         relationship_id = _relationship_id(element)
-        if relationship_id and relationship_id not in active_header_footer_ids[kind]:
-            active_header_footer_ids[kind].append(relationship_id)
+        if relationship_id:
+            active_header_footer_ids[kind][relationship_id] = None
 
     targets: list[str] = []
     seen: set[str] = set()
