@@ -82,7 +82,7 @@ Plugin users cannot pass CLI args directly. Use `WORKSPACE_MCP_TOOLS`, `WORKSPAC
 **Docker**:
 ```bash
 docker build -t workspace-mcp .
-docker run -p 8000:8000 -e GOOGLE_OAUTH_CLIENT_ID=... -e GOOGLE_OAUTH_CLIENT_SECRET=... workspace-mcp --transport streamable-http
+docker run -p 127.0.0.1:8000:8000 -e WORKSPACE_MCP_HOST=0.0.0.0 -e GOOGLE_OAUTH_CLIENT_ID=... -e GOOGLE_OAUTH_CLIENT_SECRET=... workspace-mcp
 ```
 
 ## Auth tool

@@ -3,8 +3,11 @@ services:
     build: .
     container_name: gws_mcp
     ports:
-      - "8000:8000"
+      # Legacy OAuth 2.0 mode does not authenticate requests: publish beyond
+      # loopback only with OAuth 2.1 or a trusted gateway.
+      - "${WORKSPACE_MCP_PUBLISH_HOST:-127.0.0.1}:8000:8000"
     environment:
+      - WORKSPACE_MCP_HOST=0.0.0.0
       - GOOGLE_MCP_CREDENTIALS_DIR=/app/store_creds
     volumes:
       - ./client_secret.json:/app/client_secret.json:ro
