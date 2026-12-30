@@ -214,20 +214,15 @@ class TestPathTraversal:
         self, cred_store: LocalDirectoryCredentialStore
     ) -> None:
         """A normalized file wins when both spellings exist on disk."""
-        os.makedirs(cred_store.base_dir, exist_ok=True)
-        normalized_path = os.path.join(
-            cred_store.base_dir, f"user@example.com{CredentialStore.FILE_EXTENSION}"
-        )
-        for path in (
-            normalized_path,
-            os.path.join(
-                cred_store.base_dir, f"User@Example.com{CredentialStore.FILE_EXTENSION}"
-            ),
-        ):
-            with open(path, "w") as f:
-                json.dump({}, f)
+        os.makedirs(cred_store.base_dir)
+        for name in ("%C3%89@example.com", "%C3%A9@example.com"):
+            with open(os.path.join(cred_store.base_dir, f"{name}.json"), "w") as f:
+                json.dump({"token": name}, f)
+        assert len(cred_store.list_users()) == 2
 
-        assert cred_store._get_credential_path("User@Example.com") == normalized_path
+        credential = cred_store.get_credential("\u00c9@example.com")
+
+        assert credential.token == "%C3%A9@example.com"
 
     def test_mixed_case_encoded_file_is_found(
         self, cred_store: LocalDirectoryCredentialStore
@@ -242,17 +237,33 @@ class TestPathTraversal:
 
         assert path == stored
 
-    def test_dangling_link_does_not_hide_a_stored_file(
-        self, cred_store: LocalDirectoryCredentialStore
+    @pytest.mark.parametrize("target", ["missing", "/outside/missing"])
+    def test_unusable_link_does_not_hide_or_keep_a_stored_file(
+        self, cred_store: LocalDirectoryCredentialStore, target: str
     ) -> None:
         os.makedirs(cred_store.base_dir)
-        dangling = cred_store._encoded_path("\u00c9\u00c0@example.com")
-        stored = cred_store._encoded_path("\u00c9\u00e0@example.com")
-        os.symlink(os.path.join(cred_store.base_dir, "missing"), dangling)
+        link = os.path.join(cred_store.base_dir, "%C3%89%C3%80@example.com.json")
+        stored = os.path.join(cred_store.base_dir, "%C3%89%C3%A0@example.com.json")
+        os.symlink(target, link)
         with open(stored, "w") as f:
             json.dump({}, f)
 
         assert cred_store._get_credential_path("\u00e9\u00e0@example.com") == stored
+        assert cred_store.delete_credential("\u00e9\u00e0@example.com")
+        assert not os.path.exists(stored)
+
+    @pytest.mark.parametrize(
+        "name", ["%c3%89+Work@Example.com", "%20%C3%89+work@example.com%20"]
+    )
+    def test_stored_filename_is_used_as_it_is_on_disk(
+        self, cred_store: LocalDirectoryCredentialStore, name: str
+    ) -> None:
+        os.makedirs(cred_store.base_dir)
+        stored = os.path.join(cred_store.base_dir, f"{name}.json")
+        with open(stored, "w") as f:
+            json.dump({}, f)
+
+        assert cred_store._get_credential_path("\u00e9+work@example.com") == stored
 
     def test_mixed_case_lookup_never_matches_a_similar_address(
         self, cred_store: LocalDirectoryCredentialStore
@@ -266,14 +277,19 @@ class TestPathTraversal:
     ) -> None:
         """A leftover spelling must not be picked up after a delete."""
         os.makedirs(cred_store.base_dir)
-        for name in ("user@example.com", "User@Example.com"):
+        for name in ("%C3%89%C3%A0@example.com", "%C3%A9%C3%A0@example.com"):
             with open(os.path.join(cred_store.base_dir, f"{name}.json"), "w") as f:
                 json.dump({"token": name}, f)
+        os.symlink(
+            "missing",
+            os.path.join(cred_store.base_dir, "%C3%89%C3%80@example.com.json"),
+        )
+        assert len(cred_store.list_users()) == 3
 
-        assert cred_store.delete_credential("USER@example.com")
+        assert cred_store.delete_credential("\u00e9\u00e0@EXAMPLE.com")
 
-        assert cred_store.get_credential("user@example.com") is None
-        assert cred_store.list_users() == []
+        assert cred_store.get_credential("\u00e9\u00e0@example.com") is None
+        assert os.listdir(cred_store.base_dir) == []
 
     def test_list_users_includes_legacy_filename_variants(self, cred_store):
         """Legacy sanitized filenames remain discoverable during migration."""

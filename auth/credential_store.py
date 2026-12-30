@@ -148,25 +148,28 @@ class LocalDirectoryCredentialStore(CredentialStore):
             os.makedirs(self.base_dir, mode=0o700, exist_ok=True)
             logger.info(f"Created credentials directory: {self.base_dir}")
 
-        creds_path = self._encoded_path(user_email.strip().lower())
+        safe_email = quote(user_email.strip().lower(), safe="@._-")
+        creds_path = self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
         if os.path.exists(creds_path):
             return creds_path
         stored_paths = self._stored_paths(user_email)
         return next(filter(os.path.exists, stored_paths), creds_path)
 
-    def _encoded_path(self, user_email: str) -> str:
-        """Return the path for exactly this spelling of an address."""
-        safe_email = quote(user_email, safe="@._-")
-        return self._resolve_credential_path(f"{safe_email}{self.FILE_EXTENSION}")
-
     def _stored_paths(self, user_email: str) -> List[str]:
         """Return the path of every stored capitalization of an address."""
         normalized_email = user_email.strip().lower()
-        return [
-            self._encoded_path(stored)
-            for stored in self.list_users()
-            if stored.lower() == normalized_email
-        ]
+        paths = []
+        for filename in sorted(os.listdir(self.base_dir)):
+            stored_name, extension = os.path.splitext(filename)
+            if (
+                extension == self.FILE_EXTENSION
+                and unquote(stored_name).strip().lower() == normalized_email
+            ):
+                try:
+                    paths.append(self._resolve_credential_path(filename))
+                except ValueError as e:
+                    logger.warning(f"Ignoring credential file {filename}: {e}")
+        return paths
 
     def get_credential(self, user_email: str) -> Optional[Credentials]:
         """Get credentials from local JSON file."""
@@ -250,18 +253,19 @@ class LocalDirectoryCredentialStore(CredentialStore):
     def delete_credential(self, user_email: str) -> bool:
         """Delete every stored capitalization of a user's credential file."""
         creds_path = self._get_credential_path(user_email)
-
-        try:
-            for path in [creds_path, *self._stored_paths(user_email)]:
-                if os.path.lexists(path):
-                    os.remove(path)
-                    logger.info(f"Deleted credentials for {user_email} from {path}")
-            return True  # Consider it a success if no file exists
-        except IOError as e:
-            logger.error(
-                f"Error deleting credentials for {user_email} from {creds_path}: {e}"
-            )
-            return False
+        deleted = True
+        for path in dict.fromkeys([creds_path, *self._stored_paths(user_email)]):
+            try:
+                os.remove(path)
+                logger.info(f"Deleted credentials for {user_email} from {path}")
+            except FileNotFoundError:
+                logger.debug(f"No credential file to delete for {user_email} at {path}")
+            except OSError as e:
+                logger.error(
+                    f"Error deleting credentials for {user_email} from {path}: {e}"
+                )
+                deleted = False
+        return deleted
 
     def list_users(self) -> List[str]:
         """List all users with credential files."""
