@@ -7,7 +7,7 @@ This module provides MCP tools for interacting with Google Programmable Search E
 import logging
 import asyncio
 import os
-from typing import Optional, Literal
+from typing import Any, Optional, Literal
 
 from mcp.types import ToolAnnotations
 
@@ -16,6 +16,15 @@ from core.server import server
 from core.utils import handle_http_errors, StringList
 
 logger = logging.getLogger(__name__)
+
+
+async def _execute_search(
+    service: Any, api_key: str, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Run a search, sending the API key as a header."""
+    request = service.cse().list(**params)
+    request.headers["x-goog-api-key"] = api_key
+    return await asyncio.to_thread(request.execute)
 
 
 @server.tool(
@@ -92,7 +101,6 @@ async def search_custom(
 
     # Build the request parameters
     params = {
-        "key": api_key,
         "cx": cx,
         "q": q,
         "num": num,
@@ -117,7 +125,7 @@ async def search_custom(
         params["cr"] = country
 
     # Execute the search request
-    result = await asyncio.to_thread(service.cse().list(**params).execute)
+    result = await _execute_search(service, api_key, params)
 
     # Extract search information
     search_info = result.get("searchInformation", {})
@@ -216,13 +224,12 @@ async def get_search_engine_info(service, user_google_email: str) -> str:
 
     # Perform a minimal search to get the search engine context
     params = {
-        "key": api_key,
         "cx": cx,
         "q": "test",  # Minimal query to get metadata
         "num": 1,
     }
 
-    result = await asyncio.to_thread(service.cse().list(**params).execute)
+    result = await _execute_search(service, api_key, params)
 
     # Extract context information
     context = result.get("context", {})
