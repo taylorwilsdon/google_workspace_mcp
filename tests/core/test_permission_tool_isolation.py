@@ -49,9 +49,12 @@ def _tools_left(permissions: dict[str, str]) -> set[str]:
     return set(get_tool_components(copy))
 
 
+@pytest.mark.parametrize("level", ["readonly", "readonly+readonly"])
 @pytest.mark.parametrize("other", ["docs", "sheets"])
-def test_drive_readonly_holds_when_another_service_is_full(other: str) -> None:
-    left = _tools_left({"drive": "readonly", other: "full"})
+def test_drive_readonly_holds_when_another_service_is_full(
+    other: str, level: str
+) -> None:
+    left = _tools_left({"drive": level, other: "full"})
 
     assert not left & DRIVE_WRITE_TOOLS
     assert "search_drive_files" in left

@@ -237,7 +237,7 @@ def filter_server_tools(server) -> int:
                 [
                     service
                     for service, level in (get_permissions() or {}).items()
-                    if level == "readonly"
+                    if set(level.split("+")) == {"readonly"}
                 ],
             )
         )
