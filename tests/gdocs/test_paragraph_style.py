@@ -280,7 +280,23 @@ class TestPublicToolWiring:
     @pytest.fixture()
     def service(self):
         mock_service = Mock()
-        mock_service.documents().batchUpdate().execute.return_value = {"replies": [{}]}
+        documents = mock_service.documents.return_value
+        documents.batchUpdate.return_value.execute.return_value = {"replies": [{}]}
+        documents.get.return_value.execute.return_value = {
+            "revisionId": "rev-1",
+            "body": {
+                "content": [
+                    {
+                        "startIndex": 1,
+                        "endIndex": 11,
+                        "paragraph": {
+                            "elements": [{"textRun": {"content": "Paragraph\n"}}],
+                            "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        },
+                    }
+                ]
+            },
+        }
         return mock_service
 
     @pytest.mark.asyncio
@@ -296,6 +312,7 @@ class TestPublicToolWiring:
         )
 
         assert result == "Error: border_width must be positive, got -1"
+        service.documents.return_value.get.assert_not_called()
         service.documents.return_value.batchUpdate.return_value.execute.assert_not_called()
 
     @pytest.mark.asyncio
@@ -328,4 +345,5 @@ class TestPublicToolWiring:
         )
 
         assert result.startswith("Error: bullet_preset requires list_type")
+        service.documents.return_value.get.assert_not_called()
         service.documents.return_value.batchUpdate.return_value.execute.assert_not_called()

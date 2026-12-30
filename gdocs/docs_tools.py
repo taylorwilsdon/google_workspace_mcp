@@ -64,6 +64,10 @@ from gdocs.docs_helpers import (
     process_tab_hierarchy,
     utf16_length,
     _normalize_body_start_index,
+    get_document_revision,
+    read_paragraph_write_receipt,
+    format_paragraph_style_receipt,
+    request_receipt_range,
 )
 
 # Import document structure and table utilities
@@ -2797,6 +2801,8 @@ async def update_paragraph_style(
     if not requests:
         return f"No paragraph style changes or list creation specified for document {document_id}"
 
+    revision_before = await get_document_revision(service, document_id)
+
     await asyncio.to_thread(
         service.documents()
         .batchUpdate(documentId=document_id, body={"requests": requests})
@@ -2827,7 +2833,21 @@ async def update_paragraph_style(
         summary_parts.append(list_desc)
 
     link = f"https://docs.google.com/document/d/{document_id}/edit"
-    return f"Applied paragraph formatting ({', '.join(summary_parts)}) to range {start_index}-{end_index} in document {document_id}. Link: {link}"
+    base_message = (
+        f"Applied paragraph formatting ({', '.join(summary_parts)}) to range "
+        f"{start_index}-{end_index} in document {document_id}."
+    )
+    receipt_start, receipt_end = request_receipt_range(requests, start_index, end_index)
+    metadata = await read_paragraph_write_receipt(
+        service,
+        document_id,
+        receipt_start,
+        receipt_end,
+        revision_before=revision_before,
+        tab_id=tab_id,
+        segment_id=segment_id,
+    )
+    return format_paragraph_style_receipt(base_message, link, metadata)
 
 
 async def _download_checklist_export(request: Any, document_id: str) -> bytes | None:
