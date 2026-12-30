@@ -239,6 +239,72 @@ class TestTextFormatting:
         md = convert_doc_to_markdown(SIMPLE_DOC)
         assert "*italic*" in md
 
+    @pytest.mark.parametrize(
+        "style, tags",
+        [
+            ({"bold": True}, ["strong"]),
+            ({"italic": True}, ["em"]),
+            ({"bold": True, "italic": True}, ["em", "strong"]),
+            ({"strikethrough": True}, ["s"]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "content", ["Note: ", " note", " note ", "note\u00a0", "note\t"]
+    )
+    def test_emphasis_renders_when_the_run_has_edge_whitespace(
+        self, content, style, tags
+    ):
+        """The whitespace stays in the text but outside the markers."""
+        doc = {
+            "body": {
+                "content": [
+                    {
+                        "paragraph": {
+                            "elements": [
+                                {"textRun": {"content": "See"}},
+                                {"textRun": {"content": content, "textStyle": style}},
+                                {"textRun": {"content": "this\n"}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+
+        markdown = convert_doc_to_markdown(doc)
+
+        parser = MarkdownIt().enable("strikethrough")
+        tokens = parser.parseInline(markdown.strip())[0].children
+        assert [token.tag for token in tokens if token.nesting == 1] == tags
+        assert "".join(token.content for token in tokens) == f"See{content}this"
+
+    def test_whitespace_only_run_gets_no_emphasis_markers(self):
+        doc = {
+            "body": {
+                "content": [
+                    {
+                        "paragraph": {
+                            "elements": [
+                                {"textRun": {"content": "one"}},
+                                {
+                                    "textRun": {
+                                        "content": " ",
+                                        "textStyle": {
+                                            "bold": True,
+                                            "strikethrough": True,
+                                        },
+                                    }
+                                },
+                                {"textRun": {"content": "two\n"}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+
+        assert convert_doc_to_markdown(doc) == "one two\n"
+
 
 class TestTextColors:
     """include_colors is opt-in and defaults to False (no behavior change)."""
