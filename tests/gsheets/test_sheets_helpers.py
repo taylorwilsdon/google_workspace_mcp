@@ -11,6 +11,7 @@ import pytest
 
 from core.utils import UserInputError
 from gsheets.sheets_helpers import (
+    _build_boolean_rule,
     _clamp_a1_read_rows,
     _column_to_index,
     _grid_range_to_a1,
@@ -55,6 +56,18 @@ def test_parse_a1_part_rejects_trailing_newline():
 def test_quote_sheet_title_quotes_titles_with_trailing_newline():
     assert _quote_sheet_title_for_a1("Sheet1") == "Sheet1"
     assert _quote_sheet_title_for_a1("Sheet1\n") == "'Sheet1\n'"
+
+
+@pytest.mark.parametrize("condition_type", ["NUMBER_BETWEEN", "NUMBER_NOT_BETWEEN"])
+def test_build_boolean_rule_accepts_number_ranges(condition_type: str) -> None:
+    rule, normalized = _build_boolean_rule(
+        [{"sheetId": 0}], condition_type, [1, 10], "#FF0000", None
+    )
+    assert normalized == condition_type
+    assert rule["booleanRule"]["condition"] == {
+        "type": condition_type,
+        "values": [{"userEnteredValue": "1"}, {"userEnteredValue": "10"}],
+    }
 
 
 @pytest.mark.parametrize(
