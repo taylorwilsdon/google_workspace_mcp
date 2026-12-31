@@ -260,7 +260,7 @@ def test_validate_file_path_blocks_aliased_home_docker_config(
 
 
 @pytest.fixture
-def tilde_home(tmp_path, monkeypatch):
+def tilde_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A home directory that ``~`` expands to, with nothing allowed by default."""
     storage_dir = tmp_path / "attachments"
     storage_dir.mkdir()
@@ -273,14 +273,16 @@ def tilde_home(tmp_path, monkeypatch):
     return home_dir
 
 
-def test_validate_file_path_expands_a_leading_tilde(tilde_home):
+def test_validate_file_path_expands_a_leading_tilde(tilde_home: Path) -> None:
     target = tilde_home / "shared" / "report.txt"
     target.write_text("report", encoding="utf-8")
 
     assert validate_file_path("~/shared/report.txt") == target.resolve()
 
 
-def test_validate_file_path_refuses_a_tilde_path_outside_allowed_dirs(tilde_home):
+def test_validate_file_path_refuses_a_tilde_path_outside_allowed_dirs(
+    tilde_home: Path,
+) -> None:
     (tilde_home / "private.txt").write_text("private", encoding="utf-8")
 
     with pytest.raises(ValueError, match="outside permitted directories"):
