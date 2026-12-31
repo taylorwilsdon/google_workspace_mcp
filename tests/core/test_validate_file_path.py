@@ -257,3 +257,45 @@ def test_validate_file_path_blocks_aliased_home_docker_config(
             ValueError, match="commonly contains secrets or credentials"
         ):
             validate_file_path(str(requested))
+
+
+@pytest.fixture
+def tilde_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home directory that ``~`` expands to, with nothing allowed by default."""
+    storage_dir = tmp_path / "attachments"
+    storage_dir.mkdir()
+    monkeypatch.setattr(attachment_storage, "STORAGE_DIR", storage_dir)
+    home_dir = tmp_path / "home"
+    (home_dir / "shared").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setenv("ALLOWED_FILE_DIRS", str(home_dir / "shared"))
+    return home_dir
+
+
+def test_validate_file_path_expands_a_leading_tilde(tilde_home: Path) -> None:
+    target = tilde_home / "shared" / "report.txt"
+    target.write_text("report", encoding="utf-8")
+
+    assert validate_file_path("~/shared/report.txt") == target.resolve()
+
+
+def test_validate_file_path_refuses_a_tilde_path_outside_allowed_dirs(
+    tilde_home: Path,
+) -> None:
+    (tilde_home / "private.txt").write_text("private", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="outside permitted directories"):
+        validate_file_path("~/private.txt")
+
+
+def test_validate_file_path_keeps_a_tilde_file_name_literal(
+    tilde_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_file = tilde_home / "shared" / "~$report.docx"
+    lock_file.write_text("lock", encoding="utf-8")
+    monkeypatch.chdir(lock_file.parent)
+
+    assert validate_file_path("~$report.docx") == lock_file.resolve()
+    with pytest.raises(FileNotFoundError):
+        validate_file_path("~nosuchuser/report.docx")
