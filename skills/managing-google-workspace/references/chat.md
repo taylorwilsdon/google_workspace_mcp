@@ -47,7 +47,7 @@ Searches for messages in Google Chat spaces by text content and/or time range.
 | max_spaces | integer | no | 10 | Spaces searched when space_id is omitted; pages through the space list until this many are found |
 
 ### send_message
-Sends a message to a Google Chat space. Can reply to existing threads, edit a message already sent, create a new named space to post into, and pin the sent or edited message.
+Sends a message to a Google Chat space. Can reply to existing threads, edit a message already sent, create a new named space to post into, attach local files, and pin the sent or edited message.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -60,6 +60,7 @@ Sends a message to a Google Chat space. Can reply to existing threads, edit a me
 | create_space_name | string | no | | Create a named space with this display name and send into it; cannot be combined with `space_id`, `message_name` or `thread_name`. Display names must be unique in the Workspace org. Needs the `chat.spaces` scope (in the default Chat scopes); if the first message then fails, the error names the new space so the retry can use `space_id` |
 | member_emails | list[string] | no | | With `create_space_name`: email addresses of people (not groups) to add to the new space, at most 49 (the caller is added automatically); Chat skips people you cannot add; verify with `list_spaces` (`space_id`) |
 | pin | boolean | no | false | Pin the sent or edited message; needs the `chat.spaces` scope; a pin failure is reported in the result without undoing the send |
+| attachment_paths | string[] | no | | Local files to attach to a new message (max 200 MB each); paths must sit in `ALLOWED_FILE_DIRS`. Local file access only; not with `message_name` |
 
 ---
 

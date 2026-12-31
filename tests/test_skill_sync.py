@@ -30,9 +30,15 @@ SKILL_DIR = Path(__file__).parent.parent / "skills" / "managing-google-workspace
 
 # Advertised only in some server modes: user_google_email is dropped under
 # OAuth 2.1, and core.utils.hide_local_file_args / hide_remote_only_args swap
-# file_path for return_upload_url when local file access is off. The skill
-# documents both modes, so these may appear in a table without being live.
-MODE_DEPENDENT_PARAMS = {"user_google_email", "file_path", "return_upload_url"}
+# file_path for return_upload_url when local file access is off (and drop
+# attachment_paths). The skill documents both modes, so these may appear in a
+# table without being live.
+MODE_DEPENDENT_PARAMS = {
+    "user_google_email",
+    "file_path",
+    "return_upload_url",
+    "attachment_paths",
+}
 
 TOOL_HEADING = re.compile(r"### `?([a-z][a-z0-9_]*)`?")
 HEADING_SPLIT = re.compile(r"^(#{1,6} .*)$", re.M)

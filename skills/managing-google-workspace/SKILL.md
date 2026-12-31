@@ -262,6 +262,7 @@ For parameters: [references/contacts.md](references/contacts.md)
 | Edit a message already sent | `send_message` (`message_name`) |
 | Create a space and post to it | `send_message` (`create_space_name`, `member_emails`) |
 | Pin a message | `send_message` (`pin=true`) |
+| Send a message with files attached | `send_message` (`attachment_paths`) |
 | React to message | `create_reaction` |
 | Download attachment | `download_chat_attachment` |
 
