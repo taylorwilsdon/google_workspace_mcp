@@ -964,3 +964,21 @@ async def test_this_and_following_rejects_before_writing(instance, recurrence, e
 
     events.patch.assert_not_called()
     events.insert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_event_reply_carries_the_event_id():
+    mock_service = _create_mock_service()
+    mock_service.events().insert().execute = Mock(
+        return_value={"id": "evt123", "htmlLink": "link", "summary": "Standup"}
+    )
+
+    reply = await _create_event_impl(
+        service=mock_service,
+        user_google_email="user@example.com",
+        summary="Standup",
+        start_time="2026-04-06T09:00:00Z",
+        end_time="2026-04-06T09:15:00Z",
+    )
+
+    assert "(ID: evt123)" in reply

@@ -506,7 +506,7 @@ async def _create_event_impl(
             )
         )
     link = created_event.get("htmlLink", "No link available")
-    confirmation_message = f"Successfully created event '{created_event.get('summary', summary)}' for {user_google_email}. Link: {link}"
+    confirmation_message = f"Successfully created event '{created_event.get('summary', summary)}' (ID: {created_event.get('id')}) for {user_google_email}. Link: {link}"
 
     confirmation_message += _saved_event_times(created_event)
 
