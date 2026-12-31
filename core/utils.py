@@ -331,7 +331,7 @@ def validate_file_path(file_path: str) -> Path:
             "URL or as inline content instead."
         )
 
-    resolved = Path(file_path).resolve()
+    resolved = Path(file_path).expanduser().resolve()
 
     if not resolved.exists():
         # Over HTTP the server may be on another machine, where a caller-side
