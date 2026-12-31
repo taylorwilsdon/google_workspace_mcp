@@ -967,7 +967,7 @@ async def test_this_and_following_rejects_before_writing(instance, recurrence, e
 
 
 @pytest.mark.asyncio
-async def test_create_event_reply_carries_the_event_id():
+async def test_create_event_reply_carries_the_event_id() -> None:
     mock_service = _create_mock_service()
     mock_service.events().insert().execute = Mock(
         return_value={"id": "evt123", "htmlLink": "link", "summary": "Standup"}
