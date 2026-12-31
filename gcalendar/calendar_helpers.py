@@ -991,8 +991,9 @@ def _truncate_recurrence(recurrence: List[str], split_at: EventBoundary) -> List
     if split_at.is_all_day:
         until = (split_at.local_date - datetime.timedelta(days=1)).strftime("%Y%m%d")
     else:
-        last_kept = split_at.moment - datetime.timedelta(seconds=1)
-        until = last_kept.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        # Subtract in UTC so a skipped or repeated local hour cannot shift the cutoff.
+        split_utc = split_at.moment.astimezone(datetime.timezone.utc)
+        until = (split_utc - datetime.timedelta(seconds=1)).strftime("%Y%m%dT%H%M%SZ")
     truncated = []
     for line in recurrence:
         if line.upper().startswith("RRULE:"):

@@ -779,6 +779,41 @@ async def test_manage_event_this_and_following_splits_series():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start, until",
+    [
+        ("2026-03-08T03:00:00-04:00", "20260308T065959Z"),
+        ("2026-11-01T01:30:00-05:00", "20261101T062959Z"),
+    ],
+)
+async def test_this_and_following_cuts_one_second_before_dst_boundary(
+    start: str, until: str
+) -> None:
+    instance = {**_INSTANCE, "originalStartTime": {"dateTime": start, "timeZone": _NY}}
+    # Set the daily series on the same local clock time as the target occurrence.
+    clock = start[11:16]
+    series = {
+        **_SERIES,
+        "start": {"dateTime": f"2026-01-05T{clock}:00-05:00", "timeZone": _NY},
+        "end": {"dateTime": f"2026-01-05T{clock}:30-05:00", "timeZone": _NY},
+        "recurrence": ["RRULE:FREQ=DAILY"],
+    }
+    service, events = _series_service(instance, series)
+
+    await _modify_event_impl(
+        service=service,
+        user_google_email="user@example.com",
+        event_id=instance["id"],
+        summary="Renamed",
+        this_and_following=True,
+    )
+
+    assert events.patch.call_args.kwargs["body"]["recurrence"] == [
+        f"RRULE:FREQ=DAILY;UNTIL={until}"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_this_and_following_moved_instance_keeps_series_slot():
     moved = {
         **_INSTANCE,
