@@ -287,3 +287,15 @@ def test_validate_file_path_refuses_a_tilde_path_outside_allowed_dirs(
 
     with pytest.raises(ValueError, match="outside permitted directories"):
         validate_file_path("~/private.txt")
+
+
+def test_validate_file_path_keeps_a_tilde_file_name_literal(
+    tilde_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_file = tilde_home / "shared" / "~$report.docx"
+    lock_file.write_text("lock", encoding="utf-8")
+    monkeypatch.chdir(lock_file.parent)
+
+    assert validate_file_path("~$report.docx") == lock_file.resolve()
+    with pytest.raises(FileNotFoundError):
+        validate_file_path("~nosuchuser/report.docx")
