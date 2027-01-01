@@ -451,68 +451,57 @@ def _parse_reminders_json(
 
     Args:
         reminders_input: JSON string containing reminder objects or list of reminder objects
-        function_name: Name of calling function for logging
+        function_name: Name of calling function for error context
 
     Returns:
         List of validated reminder objects
+
+    Raises:
+        UserInputError: If any reminder cannot be used, so none is silently left
+            off the event.
     """
     if not reminders_input:
         return []
 
-    # Handle both string (JSON) and list inputs
-    if isinstance(reminders_input, str):
-        try:
-            reminders = json.loads(reminders_input)
-            if not isinstance(reminders, list):
-                logger.warning(
-                    f"[{function_name}] Reminders must be a JSON array, got {type(reminders).__name__}"
-                )
-                return []
-        except json.JSONDecodeError as e:
-            logger.warning(f"[{function_name}] Invalid JSON for reminders: {e}")
-            return []
-    elif isinstance(reminders_input, list):
-        reminders = reminders_input
-    else:
-        logger.warning(
-            f"[{function_name}] Reminders must be a JSON string or list, got {type(reminders_input).__name__}"
-        )
-        return []
+    expected = (
+        "Expected a list of at most 5 objects such as "
+        '{"method": "popup", "minutes": 30}, with method "popup" or "email" and '
+        "minutes an integer from 0 to 40320; use [] for no reminders."
+    )
 
-    # Validate reminders
-    if len(reminders) > 5:
-        logger.warning(
-            f"[{function_name}] More than 5 reminders provided, truncating to first 5"
+    reminders = reminders_input
+    if isinstance(reminders, str):
+        try:
+            reminders = json.loads(reminders)
+        except json.JSONDecodeError as e:
+            raise UserInputError(
+                f"[{function_name}] reminders is not valid JSON: {e}. {expected}"
+            ) from e
+    if not isinstance(reminders, list):
+        raise UserInputError(
+            f"[{function_name}] reminders must be a list, got "
+            f"{type(reminders).__name__}. {expected}"
         )
-        reminders = reminders[:5]
+    if len(reminders) > 5:
+        raise UserInputError(
+            f"[{function_name}] Got {len(reminders)} reminders. {expected}"
+        )
 
     validated_reminders = []
     for reminder in reminders:
+        method = reminder.get("method") if isinstance(reminder, dict) else None
+        minutes = reminder.get("minutes") if isinstance(reminder, dict) else None
         if (
-            not isinstance(reminder, dict)
-            or "method" not in reminder
-            or "minutes" not in reminder
+            not isinstance(method, str)
+            or method.lower() not in ("popup", "email")
+            or type(minutes) is not int  # True is an int as well
+            or not 0 <= minutes <= 40320
         ):
-            logger.warning(
-                f"[{function_name}] Invalid reminder format: {reminder}, skipping"
+            raise UserInputError(
+                f"[{function_name}] Invalid reminder: method={method!r}, "
+                f"minutes={minutes!r}. {expected}"
             )
-            continue
-
-        method = reminder["method"].lower()
-        if method not in ["popup", "email"]:
-            logger.warning(
-                f"[{function_name}] Invalid reminder method '{method}', must be 'popup' or 'email', skipping"
-            )
-            continue
-
-        minutes = reminder["minutes"]
-        if not isinstance(minutes, int) or minutes < 0 or minutes > 40320:
-            logger.warning(
-                f"[{function_name}] Invalid reminder minutes '{minutes}', must be integer 0-40320, skipping"
-            )
-            continue
-
-        validated_reminders.append({"method": method, "minutes": minutes})
+        validated_reminders.append({"method": method.lower(), "minutes": minutes})
 
     return validated_reminders
 
@@ -523,14 +512,18 @@ def _apply_transparency_if_valid(
     function_name: str,
 ) -> None:
     """
-    Apply transparency to the event body if the provided value is valid.
+    Apply transparency to the event body if a value is provided.
 
     Args:
         event_body: Event payload being constructed.
         transparency: Provided transparency value.
         function_name: Name of the calling function for logging context.
+
+    Raises:
+        UserInputError: If the value is not one Google Calendar accepts.
     """
-    if transparency is None:
+    transparency = (transparency or "").strip().lower()
+    if not transparency:
         return
 
     valid_transparency_values = ["opaque", "transparent"]
@@ -538,8 +531,8 @@ def _apply_transparency_if_valid(
         event_body["transparency"] = transparency
         logger.info(f"[{function_name}] Set transparency to '{transparency}'")
     else:
-        logger.warning(
-            f"[{function_name}] Invalid transparency value '{transparency}', must be 'opaque' or 'transparent', skipping"
+        raise UserInputError(
+            f"[{function_name}] Invalid transparency '{transparency}'. Must be 'opaque' or 'transparent'."
         )
 
 
@@ -549,14 +542,18 @@ def _apply_visibility_if_valid(
     function_name: str,
 ) -> None:
     """
-    Apply visibility to the event body if the provided value is valid.
+    Apply visibility to the event body if a value is provided.
 
     Args:
         event_body: Event payload being constructed.
         visibility: Provided visibility value.
         function_name: Name of the calling function for logging context.
+
+    Raises:
+        UserInputError: If the value is not one Google Calendar accepts.
     """
-    if visibility is None:
+    visibility = (visibility or "").strip().lower()
+    if not visibility:
         return
 
     valid_visibility_values = ["default", "public", "private", "confidential"]
@@ -564,8 +561,8 @@ def _apply_visibility_if_valid(
         event_body["visibility"] = visibility
         logger.info(f"[{function_name}] Set visibility to '{visibility}'")
     else:
-        logger.warning(
-            f"[{function_name}] Invalid visibility value '{visibility}', must be 'default', 'public', 'private', or 'confidential', skipping"
+        raise UserInputError(
+            f"[{function_name}] Invalid visibility '{visibility}'. Must be 'default', 'public', 'private', or 'confidential'."
         )
 
 
