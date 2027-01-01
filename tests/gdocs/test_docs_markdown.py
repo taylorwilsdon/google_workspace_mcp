@@ -288,7 +288,44 @@ class TestSoftLineBreaks:
     def test_list_item_continues_at_its_content_column(self) -> None:
         doc = _numbered_list_doc([("First\v- note", 0), ("Detail\v\vmore", 1)])
         md = convert_doc_to_markdown(doc)
-        assert md == "1. First  \n   - note\n   1. Detail  \n        \n      more\n"
+        assert md == "1. First  \n   \\- note\n   1. Detail  \n      \\\n      more\n"
+        html = MarkdownIt().render(md)
+        assert "First<br />\n- note" in html
+        assert "Detail<br />\n<br />\nmore" in html
+
+    def test_consecutive_breaks_stay_in_the_paragraph(self) -> None:
+        link = {"link": {"url": "https://example.com"}}
+        md = convert_doc_to_markdown(_soft_break_doc([("one\v\vtwo\n", link)]))
+        assert md == "[one  \n\\\ntwo](https://example.com)\n"
+        assert "one<br />\n<br />\ntwo</a>" in MarkdownIt().render(md)
+
+    @pytest.mark.parametrize(
+        "line",
+        ["# a", "- a", "+ a", "* a", "-", "1. a", "1) a", "> a", "---", "===", "***"]
+        + [
+            "* * *",
+            "-- -",
+            "___",
+            "```",
+            "````",
+            "~~~ a",
+            "2. a",
+            "#a",
+            "-a",
+            "1.5",
+            "a # b",
+        ],
+    )
+    def test_next_line_does_not_start_a_block(self, line: str) -> None:
+        md = convert_doc_to_markdown(_soft_break_doc([(f"one\v{line}\n", {})]))
+        tokens = MarkdownIt("gfm-like", {"linkify": False}).parse(md)
+        assert [token.type for token in tokens] == [
+            "paragraph_open",
+            "inline",
+            "paragraph_close",
+        ]
+        text = [child.content for child in tokens[1].children if child.content]
+        assert "".join(text) == f"one{line}"
 
     def test_table_cell_stays_on_one_line(self) -> None:
         cells = [

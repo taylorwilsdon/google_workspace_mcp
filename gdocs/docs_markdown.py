@@ -30,6 +30,12 @@ MONO_FONTS = {"Courier New", "Consolas", "Roboto Mono", "Source Code Pro"}
 
 # A line break within a paragraph (Shift+Enter), as the Docs API returns it
 SOFT_LINE_BREAK = "\v"
+# What starts a heading, list item, quote, code fence, rule or underlined heading
+# in the middle of a paragraph. Numbered lists only do so if they start at 1.
+_BLOCK_START_RE = re.compile(
+    r"(#{1,6}|[-+*])(\s|$)|>|~{3}|`{3,}[^`]*$|(-+|=+|([-_*])(\s*\4){2,})\s*$"
+)
+_LIST_START_RE = re.compile(r"^(0*1)([.)])(?=\s|$)")
 
 HEADING_MAP = {
     "TITLE": "#",
@@ -263,8 +269,8 @@ def _convert_body_to_markdown(
                     " " * parent_column if parent_column is not None else default_indent
                 )
                 list_columns[nesting] = len(indent) + len(marker)
-                item_text = item_text.replace(
-                    SOFT_LINE_BREAK, "  \n" + " " * list_columns[nesting]
+                item_text = _render_soft_line_breaks(
+                    item_text, " " * list_columns[nesting]
                 )
                 lines.append(f"{indent}{marker}{item_text}")
                 prev_was_list = True
@@ -283,7 +289,7 @@ def _convert_body_to_markdown(
                     lines.append(f"{prefix} {text.replace(SOFT_LINE_BREAK, ' ')}")
                     lines.append("")
                 else:
-                    lines.append(text.replace(SOFT_LINE_BREAK, "  \n"))
+                    lines.append(_render_soft_line_breaks(text))
                     lines.append("")
 
         elif "table" in element:
@@ -314,6 +320,23 @@ def _convert_body_to_markdown(
 
     result = "\n".join(lines).rstrip("\n") + "\n"
     return result
+
+
+def _render_soft_line_breaks(text: str, indent: str = "") -> str:
+    """Turn soft line breaks into Markdown line breaks within one paragraph.
+
+    An empty line would end the paragraph, so it is written as a lone backslash,
+    which is a line break as well.
+    """
+    lines = text.split(SOFT_LINE_BREAK)
+    for i, line in enumerate(lines[1:], start=1):
+        if _BLOCK_START_RE.match(line):
+            lines[i] = f"\\{line}"
+        else:
+            lines[i] = _LIST_START_RE.sub(r"\1\\\2", line)
+    *broken, last = lines
+    broken = [f"{line}  " if line.strip() else "\\" for line in broken]
+    return f"\n{indent}".join([*broken, last])
 
 
 def _convert_paragraph_text(
