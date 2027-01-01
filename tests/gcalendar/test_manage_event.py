@@ -788,6 +788,13 @@ async def test_manage_event_accepts_usable_reminders(action, reminders, override
 
 
 @pytest.mark.asyncio
+async def test_manage_event_update_clears_custom_reminders_for_the_defaults():
+    body = await _write_event("update", use_default_reminders=True)
+
+    assert body["reminders"] == {"useDefault": True, "overrides": []}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["create", "update"])
 @pytest.mark.parametrize(
     "field, value, expected",

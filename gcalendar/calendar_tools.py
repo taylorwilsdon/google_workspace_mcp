@@ -623,6 +623,9 @@ async def _modify_event_impl(
             logger.info(
                 f"[modify_event] Updated reminders with {len(validated_reminders)} custom reminders"
             )
+        elif use_default_reminders:
+            # Google refuses the defaults while the event still has its own reminders.
+            reminder_data["overrides"] = []
 
         event_body["reminders"] = reminder_data
 
