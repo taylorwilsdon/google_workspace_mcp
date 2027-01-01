@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 MONO_FONTS = {"Courier New", "Consolas", "Roboto Mono", "Source Code Pro"}
 
+# A line break within a paragraph (Shift+Enter), as the Docs API returns it
+SOFT_LINE_BREAK = "\v"
+
 HEADING_MAP = {
     "TITLE": "#",
     "SUBTITLE": "##",
@@ -260,6 +263,9 @@ def _convert_body_to_markdown(
                     " " * parent_column if parent_column is not None else default_indent
                 )
                 list_columns[nesting] = len(indent) + len(marker)
+                item_text = item_text.replace(
+                    SOFT_LINE_BREAK, "  \n" + " " * list_columns[nesting]
+                )
                 lines.append(f"{indent}{marker}{item_text}")
                 prev_was_list = True
             else:
@@ -274,10 +280,10 @@ def _convert_body_to_markdown(
                 prefix = HEADING_MAP.get(named_style, "")
 
                 if prefix:
-                    lines.append(f"{prefix} {text}")
+                    lines.append(f"{prefix} {text.replace(SOFT_LINE_BREAK, ' ')}")
                     lines.append("")
                 else:
-                    lines.append(text)
+                    lines.append(text.replace(SOFT_LINE_BREAK, "  \n"))
                     lines.append("")
 
         elif "table" in element:
@@ -319,7 +325,11 @@ def _convert_paragraph_text(
     active_footnotes: set[str] | None = None,
     include_colors: bool = False,
 ) -> str:
-    """Convert paragraph elements to inline markdown text."""
+    """Convert paragraph elements to inline markdown text.
+
+    Soft line breaks are kept as SOFT_LINE_BREAK, as not every block can hold a
+    Markdown line break.
+    """
     parts: list[str] = []
     elements = para.get("elements", [])
     link_start = 0
@@ -444,7 +454,14 @@ def _convert_text_run(
     if not text:
         return ""
 
-    return _apply_text_style(text, style, skip_strikethrough)
+    # Style each line on its own: emphasis markers don't work next to a line
+    # break or the spaces around it, and a code span shows its lines as one.
+    indented = style.get("weightedFontFamily", {}).get("fontFamily") in MONO_FONTS
+    lines = re.split(r" *\v" if indented else r" *\v *", text)
+    return SOFT_LINE_BREAK.join(
+        _apply_text_style(line, style, skip_strikethrough) if line else ""
+        for line in lines
+    )
 
 
 def _effective_text_style(text_run: dict[str, Any]) -> dict[str, Any]:
@@ -600,7 +617,7 @@ def _convert_footnote_content(
             )
             if table_text.strip():
                 parts.append(table_text.replace("\n", " "))
-    return " ".join(parts)
+    return " ".join(parts).replace(SOFT_LINE_BREAK, " ")
 
 
 def _convert_auto_text(auto_text: dict[str, Any]) -> str:
@@ -793,7 +810,7 @@ def _extract_cell_text(
             )
             if text.strip():
                 parts.append(text.strip())
-    cell_text = " ".join(parts)
+    cell_text = " ".join(parts).replace(SOFT_LINE_BREAK, " ")
     return cell_text.replace("|", "\\|")
 
 
