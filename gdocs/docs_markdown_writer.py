@@ -5,9 +5,9 @@ a list of Docs API request dicts that, when applied in order, render the
 markdown into a document or a specific tab within a document.
 
 Supported constructs - headings H1-H6, paragraphs with inline bold/italic/
-code/links, ordered and unordered lists, fenced code blocks, blockquotes,
-horizontal rules, image alt text linked to the image URL, and GFM pipe
-tables (rendered as native Docs tables with bold header rows). Other
+code/links, ordered and unordered lists, fenced and indented code blocks,
+blockquotes, horizontal rules, image alt text linked to the image URL, and GFM
+pipe tables (rendered as native Docs tables with bold header rows). Other
 GFM-only features (strikethrough, task lists, autolinks) are not enabled;
 extend the parser config below if they become needed.
 
@@ -196,7 +196,7 @@ def _emit_requests(tokens, requests, tab_id, start_index):
             i = j + 1
             continue
 
-        if tok.type == "fence":
+        if tok.type in ("fence", "code_block"):
             content = tok.content
             start_idx = cursor[0]
             # Ensure exactly one trailing newline to end the code paragraph.

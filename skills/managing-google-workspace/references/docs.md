@@ -265,8 +265,8 @@ Create, rename, delete, or populate tabs from Markdown. Uses `action` to select 
 **Supported markdown** (populate_from_markdown action)
 
 Headings (H1-H6), paragraphs, bold/italic/code inline, links, ordered
-and unordered lists, fenced code blocks, blockquotes, horizontal rules,
-GFM pipe tables (native Docs tables with a bold header row), and images
+and unordered lists, fenced and indented code blocks, blockquotes, horizontal
+rules, GFM pipe tables (native Docs tables with a bold header row), and images
 rendered as linked alt text fallback.
 
 Not yet supported: embedded image insertion (images rendered as linked alt text fallback only), tables inside blockquotes or lists, or over 20 columns or 1000 rows (plain-text rows), footnotes, smart chips, equations.

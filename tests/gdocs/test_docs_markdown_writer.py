@@ -930,3 +930,25 @@ def test_decoded_entities_and_leading_tabs_keep_later_indexes(
 ) -> None:
     requests = markdown_to_docs_requests(markdown + "\n\nAfter")
     assert _replay(requests) == [*expected, (0, "After")]
+
+
+def test_top_level_indented_code_matches_fenced_code() -> None:
+    code = "def f():\n\n    return 1"
+    indented = "\n".join(f"    {line}" if line else "" for line in code.split("\n"))
+    requests = markdown_to_docs_requests(f"Before\n\n{indented}\n\nAfter", "t.1")
+
+    assert requests == markdown_to_docs_requests(
+        f"Before\n\n```\n{code}\n```\n\nAfter", "t.1"
+    )
+    assert _replay(requests) == [
+        (False, line) for line in ("Before", *code.split("\n"), "After")
+    ]
+    assert _styled_text(requests, "weightedFontFamily") == [code]
+
+
+def test_markdown_with_only_indented_code_renders_content() -> None:
+    requests = build_markdown_insert_requests("    pip install x", 5)
+    assert requests[0]["insertText"] == {
+        "location": {"index": 5},
+        "text": "pip install x\n",
+    }
