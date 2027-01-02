@@ -240,6 +240,104 @@ class TestTextFormatting:
         assert "*italic*" in md
 
 
+def _soft_break_doc(
+    runs: list[tuple[str, dict[str, Any]]], **paragraph: Any
+) -> dict[str, Any]:
+    """Build a doc with one paragraph from (text, text style) pairs."""
+    elements = [{"textRun": {"content": t, "textStyle": s}} for t, s in runs]
+    return {"body": {"content": [{"paragraph": {"elements": elements, **paragraph}}]}}
+
+
+class TestSoftLineBreaks:
+    """Shift+Enter in Google Docs, which the API returns as a vertical tab."""
+
+    BOLD = {"bold": True}
+    MONO = {"weightedFontFamily": {"fontFamily": "Courier New"}}
+
+    def test_paragraph(self) -> None:
+        doc = _soft_break_doc([("1 Main St\vSpringfield\n", {})])
+        md = convert_doc_to_markdown(doc)
+        assert md == "1 Main St  \nSpringfield\n"
+        assert "1 Main St<br />\nSpringfield" in MarkdownIt().render(md)
+
+    @pytest.mark.parametrize(
+        "runs, expected",
+        [
+            ([("one\vtwo\n", BOLD)], "**one**  \n**two**\n"),
+            ([("Name: \v", BOLD), ("Ann\n", {})], "**Name:**  \nAnn\n"),
+            ([("one", {}), ("\vtwo\n", BOLD)], "one  \n**two**\n"),
+            ([("if x:\v  f()\n", MONO)], "`if x:`  \n`  f()`\n"),
+            ([("x  \vy\n", MONO)], "`x  `  \n`y`\n"),
+            ([("one  \v  two\n", BOLD)], "**one**  \n**two**\n"),
+            ([("one\v\n", BOLD)], "**one**\n"),
+        ],
+    )
+    def test_styled_text(
+        self, runs: list[tuple[str, dict[str, Any]]], expected: str
+    ) -> None:
+        assert convert_doc_to_markdown(_soft_break_doc(runs)) == expected
+
+    def test_link(self) -> None:
+        link = {"link": {"url": "https://example.com"}}
+        md = convert_doc_to_markdown(_soft_break_doc([("one\vtwo\n", link)]))
+        assert md == "[one  \ntwo](https://example.com)\n"
+
+    def test_heading_stays_on_one_line(self) -> None:
+        style = {"namedStyleType": "HEADING_2"}
+        doc = _soft_break_doc([("Report\vDraft\n", {})], paragraphStyle=style)
+        assert convert_doc_to_markdown(doc) == "## Report Draft\n"
+
+    def test_list_item_continues_at_its_content_column(self) -> None:
+        doc = _numbered_list_doc([("First\v- note", 0), ("Detail\v\vmore", 1)])
+        md = convert_doc_to_markdown(doc)
+        assert md == "1. First  \n   \\- note\n   1. Detail  \n      \\\n      more\n"
+        html = MarkdownIt().render(md)
+        assert "First<br />\n- note" in html
+        assert "Detail<br />\n<br />\nmore" in html
+
+    def test_consecutive_breaks_stay_in_the_paragraph(self) -> None:
+        link = {"link": {"url": "https://example.com"}}
+        md = convert_doc_to_markdown(_soft_break_doc([("one\v\vtwo\n", link)]))
+        assert md == "[one  \n\\\ntwo](https://example.com)\n"
+        assert "one<br />\n<br />\ntwo</a>" in MarkdownIt().render(md)
+
+    @pytest.mark.parametrize(
+        "line",
+        ["# a", "- a", "+ a", "* a", "-", "1. a", "1) a", "> a", "---", "===", "***"]
+        + [
+            "* * *",
+            "-- -",
+            "___",
+            "```",
+            "````",
+            "~~~ a",
+            "2. a",
+            "#a",
+            "-a",
+            "1.5",
+            "a # b",
+        ],
+    )
+    def test_next_line_does_not_start_a_block(self, line: str) -> None:
+        md = convert_doc_to_markdown(_soft_break_doc([(f"one\v{line}\n", {})]))
+        tokens = MarkdownIt("gfm-like", {"linkify": False}).parse(md)
+        assert [token.type for token in tokens] == [
+            "paragraph_open",
+            "inline",
+            "paragraph_close",
+        ]
+        text = [child.content for child in tokens[1].children if child.content]
+        assert "".join(text) == f"one{line}"
+
+    def test_table_cell_stays_on_one_line(self) -> None:
+        cells = [
+            {"content": _soft_break_doc([(text, {})])["body"]["content"]}
+            for text in ("one\vtwo\n", "three\n")
+        ]
+        doc = {"body": {"content": [{"table": {"tableRows": [{"tableCells": cells}]}}]}}
+        assert "| one two | three |" in convert_doc_to_markdown(doc)
+
+
 class TestTextColors:
     """include_colors is opt-in and defaults to False (no behavior change)."""
 
