@@ -267,6 +267,8 @@ class TestSoftLineBreaks:
             ([("Name: \v", BOLD), ("Ann\n", {})], "**Name:**  \nAnn\n"),
             ([("one", {}), ("\vtwo\n", BOLD)], "one  \n**two**\n"),
             ([("if x:\v  f()\n", MONO)], "`if x:`  \n`  f()`\n"),
+            ([("x  \vy\n", MONO)], "`x  `  \n`y`\n"),
+            ([("one  \v  two\n", BOLD)], "**one**  \n**two**\n"),
             ([("one\v\n", BOLD)], "**one**\n"),
         ],
     )

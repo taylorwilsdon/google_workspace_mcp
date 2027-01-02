@@ -479,8 +479,13 @@ def _convert_text_run(
 
     # Style each line on its own: emphasis markers don't work next to a line
     # break or the spaces around it, and a code span shows its lines as one.
-    indented = style.get("weightedFontFamily", {}).get("fontFamily") in MONO_FONTS
-    lines = re.split(r" *\v" if indented else r" *\v *", text)
+    first, *rest = text.split(SOFT_LINE_BREAK)
+    is_code = style.get("weightedFontFamily", {}).get("fontFamily") in MONO_FONTS
+    if rest and not is_code:
+        *middle, last = rest
+        first = first.rstrip(" ")
+        rest = [*(line.strip(" ") for line in middle), last.lstrip(" ")]
+    lines = [first, *rest]
     return SOFT_LINE_BREAK.join(
         _apply_text_style(line, style, skip_strikethrough) if line else ""
         for line in lines
